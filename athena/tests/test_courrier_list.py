@@ -4,6 +4,7 @@ import io
 import os
 import sys
 import zipfile
+from datetime import date
 from unittest import mock
 
 import pytest
@@ -20,7 +21,7 @@ with mock.patch("google.cloud.firestore.Client"):
     import mcp.handlers as handlers
     from models import courrier as courrier_model
     from services import courrier as courrier_service
-    from utils import courrier_apercu, graph_courrier
+    from utils import courrier_apercu, deadlines, graph_courrier
 
 from tests._fake_firestore import install  # noqa: E402
 
@@ -705,3 +706,380 @@ def test_list_courriels_sent_items_depuis_and_input_validation(monkeypatch):
         handlers.list_courriels({"filtre": "inconnu"})
     with pytest.raises(handlers.ToolArgumentError, match="depuis"):
         handlers.list_courriels({"depuis": "2026-02-30"})
+
+
+def test_list_courriels_classes_rolling_window_nested_subfolders_est_envoi_and_skips(monkeypatch):
+    fake = install(monkeypatch, courrier_model)
+    monkeypatch.setattr(deadlines, "today_mtl", lambda: date(2026, 12, 2))
+
+    cle_classed = courrier_model.compute_cle("<already-cls@cabinet.example>")
+    fake.seed(
+        f"courrier_messages/{cle_classed}",
+        {
+            "cle": cle_classed,
+            "graph_id": "m-cls-done",
+            "etat": courrier_model.ETAT_CLASSE,
+            "dossier_id": "d1",
+            "dossier_numero": "2026-001",
+            "fichiers": [],
+            "legacy_ref": "",
+            "time_entry_id": "",
+            "outlook_folder_id": "fold-2026-001",
+            "saved_at": None,
+            "moved_at": None,
+            "expire_at": None,
+        },
+    )
+
+    seen_queries: list[tuple[str, dict]] = []
+    seen_cles_read: list[str] = []
+    byte_calls: list[str] = []
+
+    orig_strict_map = courrier_model.get_courrier_messages_map_strict
+
+    def spy_strict_map(cles, **kw):
+        batch = list(cles)
+        seen_cles_read.extend(batch)
+        return orig_strict_map(batch, **kw)
+
+    monkeypatch.setattr(courrier_model, "get_courrier_messages_map_strict", spy_strict_map)
+
+    raw_all_messages = [
+        {
+            "id": "m-inbox",
+            "internetMessageId": "<in-inbox@cabinet.example>",
+            "parentFolderId": "inbox-id",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-20T12:00:00Z",
+            "from": {"emailAddress": {"name": "Externe", "address": "ext@ex.com"}},
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-sent",
+            "internetMessageId": "<in-sent@cabinet.example>",
+            "parentFolderId": "sent-id",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-20T12:05:00Z",
+            "from": {"emailAddress": {"name": "Juriste", "address": "juriste@cabinet.example"}},
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-deleted",
+            "internetMessageId": "<in-deleted@cabinet.example>",
+            "parentFolderId": "deleted-id",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-20T12:10:00Z",
+            "from": {"emailAddress": {"name": "Externe", "address": "ext@ex.com"}},
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-archive-root",
+            "internetMessageId": "<in-arch-root@cabinet.example>",
+            "parentFolderId": "arch-id",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-20T12:15:00Z",
+            "from": {"emailAddress": {"name": "Externe", "address": "ext@ex.com"}},
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-admin-custom",
+            "internetMessageId": "<in-admin@cabinet.example>",
+            "parentFolderId": "fold-admin",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-20T12:20:00Z",
+            "from": {"emailAddress": {"name": "Admin", "address": "admin@ex.com"}},
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-draft-inside",
+            "internetMessageId": "<draft@cabinet.example>",
+            "parentFolderId": "fold-2026-001",
+            "isDraft": True,
+            "receivedDateTime": "2026-11-20T12:25:00Z",
+            "from": {"emailAddress": {"name": "Juriste", "address": "juriste@cabinet.example"}},
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-cls-done",
+            "internetMessageId": "<already-cls@cabinet.example>",
+            "parentFolderId": "fold-2026-001",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-20T12:30:00Z",
+            "from": {"emailAddress": {"name": "Client", "address": "client@ex.com"}},
+            "categories": [graph_courrier.CATEGORIE_CLASSE],
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-a-classer",
+            "internetMessageId": "<mismatch-held@cabinet.example>",
+            "parentFolderId": "fold-2026-001",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-20T12:35:00Z",
+            "from": {"emailAddress": {"name": "Client", "address": "client@ex.com"}},
+            "categories": [graph_courrier.CATEGORIE_A_CLASSER],
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-recu-2026-001",
+            "internetMessageId": "<recu-filed@cabinet.example>",
+            "conversationId": "conv-r1",
+            "parentFolderId": "fold-2026-001",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-21T15:00:00Z",
+            "from": {"emailAddress": {"name": "Me Adverse", "address": "adv@ex.com"}},
+            "toRecipients": [{"emailAddress": {"address": "juriste@cabinet.example"}}],
+            "subject": "Re: Mise en demeure",
+            "uniqueBody": {"contentType": "text", "content": "Voir pièce."},
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-envoi-nested",
+            "internetMessageId": "<sent-nested@cabinet.example>",
+            "conversationId": "conv-s1",
+            "parentFolderId": "fold-2026-001-sub",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-22T15:00:00Z",
+            "from": {"emailAddress": {"name": "Me Jason", "address": "JURISTE@CABINET.EXAMPLE"}},
+            "toRecipients": [{"emailAddress": {"address": "adv@ex.com"}}],
+            "subject": "Transmission procédure",
+            "uniqueBody": {"contentType": "text", "content": "Ci-joint."},
+            "hasAttachments": True,
+        },
+        {
+            "id": "m-in-actifs-parent",
+            "internetMessageId": "<in-actifs@cabinet.example>",
+            "conversationId": "conv-a1",
+            "parentFolderId": "st-actifs",
+            "isDraft": False,
+            "receivedDateTime": "2026-11-23T15:00:00Z",
+            "from": {"emailAddress": {"name": "Client", "address": "client@ex.com"}},
+            "subject": "À ranger",
+            "uniqueBody": {"contentType": "text", "content": "Déposé sous Actifs."},
+            "hasAttachments": False,
+        },
+    ]
+
+    def fake_get(path, *, params=None, immutable_id=True, prefer=(), follow_next=True):
+        del immutable_id, prefer, follow_next
+        if path.endswith("/messages") and params and "$orderby" in params:
+            seen_queries.append((path, dict(params)))
+            skip = int(params.get("$skip", 0))
+            top = int(params.get("$top", 50))
+            return {"value": raw_all_messages[skip : skip + top]}
+        if path.endswith("/attachments"):
+            msg_id = path.split("/messages/", 1)[1].split("/", 1)[0]
+            return {
+                "value": [
+                    {
+                        "id": f"att-{msg_id}",
+                        "name": f"{msg_id}.pdf",
+                        "contentType": "application/pdf",
+                        "size": 500,
+                        "isInline": False,
+                    }
+                ]
+            }
+        if path.endswith("/messages") and params and "$filter" in params:
+            return {"value": []}
+        if path.endswith("/mailFolders"):
+            return {
+                "value": [
+                    {"id": "arch-id", "displayName": "Archive"},
+                    {"id": "fold-admin", "displayName": "Admin"},
+                ]
+            }
+        if "/mailFolders/arch-id/childFolders" in path:
+            return {"value": [{"id": "doss-id", "displayName": "Dossiers"}]}
+        if "/mailFolders/doss-id/childFolders" in path:
+            return {
+                "value": [
+                    {"id": "st-actifs", "displayName": "Actifs"},
+                    {"id": "st-susp", "displayName": "Suspendu"},
+                    {"id": "st-sc", "displayName": "Services-conseils"},
+                ]
+            }
+        if "/mailFolders/st-actifs/childFolders" in path:
+            return {
+                "value": [
+                    {
+                        "id": "fold-2026-001",
+                        "displayName": "2026-001 - Client Test",
+                        "childFolderCount": 1,
+                    }
+                ]
+            }
+        if "/mailFolders/fold-2026-001/childFolders" in path:
+            return {
+                "value": [
+                    {
+                        "id": "fold-2026-001-sub",
+                        "displayName": "Sous-dossier",
+                        "childFolderCount": 0,
+                    }
+                ]
+            }
+        if "/childFolders" in path:
+            return {"value": []}
+        if path.endswith("/children"):
+            return {"value": [{"id": "od-2026-001", "name": "2026-001", "folder": {}}]}
+        if "/drive/root:/" in path:
+            return {"id": "od-root", "folder": {}}
+        raise AssertionError(f"unexpected {path}")
+
+    def fake_get_bytes(path, *, max_bytes, immutable_id=True):
+        del max_bytes, immutable_id
+        byte_calls.append(path)
+        return _pdf(["Aperçu pièce"])
+
+    monkeypatch.setattr(graph_courrier, "courrier_get", fake_get)
+    monkeypatch.setattr(graph_courrier, "courrier_get_bytes", fake_get_bytes)
+
+    res = handlers.list_courriels({
+        "premier": 0,
+        "nombre": 25,
+        "provenance": "classes",
+        "filtre": "nouveaux",
+    })
+
+    # Default 14-day Montreal cutoff from 2026-12-02 -> 2026-11-18 00:00 EST = 05:00Z
+    assert len(seen_queries) == 1
+    assert seen_queries[0][0].endswith("/messages")
+    assert seen_queries[0][1]["$filter"] == "receivedDateTime ge 2026-11-18T05:00:00Z"
+    assert seen_queries[0][1]["$orderby"] == "receivedDateTime asc"
+    assert seen_queries[0][1]["$top"] == 50
+
+    assert res["provenance"] == "classes"
+    assert res["filtre"] == "nouveaux"
+    assert res["suite"] is False
+    assert res["filtre_total"] == 3
+    assert [e["id"] for e in res["outlook"]["statuts"]["Actifs"]["dossiers"]] == [
+        "fold-2026-001"
+    ]
+    assert [m["id"] for m in res["messages"]] == [
+        "m-recu-2026-001",
+        "m-envoi-nested",
+        "m-in-actifs-parent",
+    ]
+    by_id = {m["id"]: m for m in res["messages"]}
+    assert by_id["m-recu-2026-001"]["dossier_outlook"] == "2026-001"
+    assert by_id["m-recu-2026-001"]["est_envoi"] is False
+    assert by_id["m-envoi-nested"]["dossier_outlook"] == "2026-001"
+    assert by_id["m-envoi-nested"]["est_envoi"] is True
+    assert by_id["m-in-actifs-parent"]["dossier_outlook"] is None
+    assert by_id["m-in-actifs-parent"]["est_envoi"] is False
+
+    # Skipped folders (Inbox, SentItems, DeletedItems, Archive root, Admin) and drafts
+    # never triggered Firestore registry lookups or attachment byte downloads.
+    skipped_cles = {
+        courrier_model.compute_cle(imid)
+        for imid in (
+            "<in-inbox@cabinet.example>",
+            "<in-sent@cabinet.example>",
+            "<in-deleted@cabinet.example>",
+            "<in-arch-root@cabinet.example>",
+            "<in-admin@cabinet.example>",
+            "<draft@cabinet.example>",
+        )
+    }
+    assert skipped_cles.isdisjoint(seen_cles_read)
+    assert len(byte_calls) == 2
+    assert all(
+        "/m-recu-2026-001/" in p or "/m-envoi-nested/" in p for p in byte_calls
+    )
+
+    # Explicit `depuis` overrides the 14-day default window.
+    seen_queries.clear()
+    handlers.list_courriels({
+        "premier": 0,
+        "nombre": 25,
+        "provenance": "classes",
+        "filtre": "tous",
+        "depuis": "2026-11-01",
+    })
+    # 2026-11-01 00:00 EDT (DST ends later that morning at 02:00) -> 04:00Z
+    assert seen_queries[0][1]["$filter"] == "receivedDateTime ge 2026-11-01T04:00:00Z"
+
+
+def test_list_courriels_classes_pagination_and_missing_dossiers_folder(monkeypatch):
+    install(monkeypatch, courrier_model)
+    monkeypatch.setattr(deadlines, "today_mtl", lambda: date(2026, 12, 2))
+
+    # 1. premier > 0 still filters Archive > Dossiers, while omitting outlook/onedrive maps.
+    def fake_get_page2(path, *, params=None, immutable_id=True, prefer=(), follow_next=True):
+        del immutable_id, prefer, follow_next
+        if path.endswith("/messages") and params and "$orderby" in params:
+            assert params["$skip"] == 50
+            return {
+                "value": [
+                    {
+                        "id": "m-outside",
+                        "internetMessageId": "<out-p2@cabinet.example>",
+                        "parentFolderId": "inbox-id",
+                        "isDraft": False,
+                        "receivedDateTime": "2026-11-25T15:00:00Z",
+                    },
+                    {
+                        "id": "m-inside-p2",
+                        "internetMessageId": "<in-p2@cabinet.example>",
+                        "parentFolderId": "fold-2026-002",
+                        "isDraft": False,
+                        "receivedDateTime": "2026-11-25T16:00:00Z",
+                        "from": {"emailAddress": {"name": "Client", "address": "c@ex.com"}},
+                        "uniqueBody": {"contentType": "text", "content": "Suite page 2"},
+                        "hasAttachments": False,
+                    },
+                ]
+            }
+        if path.endswith("/messages") and params and "$filter" in params:
+            return {"value": []}
+        if path.endswith("/mailFolders"):
+            return {"value": [{"id": "arch-id", "displayName": "Archive"}]}
+        if "/mailFolders/arch-id/childFolders" in path:
+            return {"value": [{"id": "doss-id", "displayName": "Dossiers"}]}
+        if "/mailFolders/doss-id/childFolders" in path:
+            return {"value": [{"id": "st-actifs", "displayName": "Actifs"}]}
+        if "/mailFolders/st-actifs/childFolders" in path:
+            return {
+                "value": [{"id": "fold-2026-002", "displayName": "2026-002", "childFolderCount": 0}]
+            }
+        if "/childFolders" in path:
+            return {"value": []}
+        raise AssertionError(f"unexpected {path}")
+
+    monkeypatch.setattr(graph_courrier, "courrier_get", fake_get_page2)
+    res_p2 = handlers.list_courriels({
+        "premier": 50,
+        "nombre": 10,
+        "provenance": "classes",
+        "filtre": "nouveaux",
+    })
+    assert res_p2["outlook"] is None
+    assert res_p2["onedrive"] is None
+    assert res_p2["suite"] is False
+    assert res_p2["prochain"] == 52
+    assert [m["id"] for m in res_p2["messages"]] == ["m-inside-p2"]
+    assert res_p2["messages"][0]["dossier_outlook"] == "2026-002"
+
+    # 2. Missing Archive > Dossiers returns empty list gracefully with warning (no /messages scan).
+    def fake_get_missing(path, *, params=None, immutable_id=True, prefer=(), follow_next=True):
+        del params, immutable_id, prefer, follow_next
+        if path.endswith("/mailFolders"):
+            return {"value": []}
+        if "/drive/root:/" in path:
+            return {"id": "od-root", "folder": {}}
+        if path.endswith("/children"):
+            return {"value": []}
+        raise AssertionError(f"unexpected {path}")
+
+    monkeypatch.setattr(graph_courrier, "courrier_get", fake_get_missing)
+    res_missing = handlers.list_courriels({
+        "premier": 0,
+        "nombre": 25,
+        "provenance": "classes",
+        "filtre": "nouveaux",
+    })
+    assert res_missing["messages"] == []
+    assert res_missing["suite"] is False
+    assert res_missing["filtre_total"] == 0
+    assert res_missing["prochain"] == 0
+    assert any("Archive" in w for w in res_missing["avertissements"])

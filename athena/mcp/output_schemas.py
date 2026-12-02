@@ -4837,7 +4837,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
     }),
 
     "list_courriels": _obj({
-        "provenance": {"type": "string", "enum": ["recus", "envoyes"]},
+        "provenance": {"type": "string", "enum": ["recus", "envoyes", "classes"]},
         "filtre": {"type": "string", "enum": ["tous", "nouveaux", "a_classer"]},
         "filtre_total": _nint(
             "Exact matching count when premier=0 and suite is false; null otherwise."
@@ -4898,6 +4898,12 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                 "enum": ["inventorie", "enregistre", "classe"],
             },
             "legacy_ref": _str("Linked time-entry reference (recep:...), or ''."),
+            "dossier_outlook": _nstr(
+                "Outlook dossier number AAAA-NNN when already filed under Archive > Dossiers; null otherwise."
+            ),
+            "est_envoi": _bool(
+                "True when sent by COURRIER_UPN or listed from SentItems."
+            ),
         })),
         "nombre_retourne": _int(),
         "boite_total": _int(),

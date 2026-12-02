@@ -6147,19 +6147,19 @@ TOOLS: dict[str, dict] = {
     "list_courriels": {
         "title": "Inventaire des courriels Courrier",
         "description": (
-            "Inventorie la boîte de réception (`provenance=\"recus\"`, défaut) "
-            "ou les Éléments envoyés (`provenance=\"envoyes\"`, bornable par "
-            "`depuis` AAAA-MM-JJ) du plus ancien au plus récent (`premier`, "
-            "`nombre` <= 25) sans rien écrire : `filtre=\"nouveaux\"` exclut "
-            "« Réception — à classer » et déjà classés sans télécharger les "
-            "aperçus ; `filtre=\"a_classer\"` liste les seuls retenus avec "
-            "métadonnées des pièces sans téléchargement. Retourne clé (`cle`), "
-            "id immuable (`id`), horodatage Montréal (`recu`), expéditeur, "
-            "destinataires, objet, texte (<= 1 500 car.), pièces (`apercu` "
-            "<= 400 car. sous `tous`/`nouveaux`), `fil`, `etat`, `legacy_ref` "
-            "et `filtre_total` (`outlook` et `onedrive` si `premier=0`). "
-            "Budget ~25 s (`suite`). Utiliser `list_dossiers` / `get_dossier` "
-            "pour rattacher."
+            "Inventorie la boîte de réception (`provenance=\"recus\"`, défaut), "
+            "les Éléments envoyés (`provenance=\"envoyes\"`) ou les dossiers "
+            "classés sous `Archive > Dossiers` (`provenance=\"classes\"`, 14 j "
+            "par défaut via `depuis` AAAA-MM-JJ), du plus ancien au plus récent "
+            "(`premier`, `nombre` <= 25) sans rien écrire : `filtre=\"nouveaux\"` "
+            "exclut « Réception — à classer » et déjà classés sans télécharger "
+            "les aperçus ; `filtre=\"a_classer\"` liste les seuls retenus sans "
+            "téléchargement. Retourne `cle`, `id`, `recu`, expéditeur, "
+            "destinataires, objet, texte (<= 1 500 car.), `pieces`, `fil`, "
+            "`etat`, `legacy_ref`, `dossier_outlook` (`AAAA-NNN` ou null), "
+            "`est_envoi` et `filtre_total` (`outlook` et `onedrive` si "
+            "`premier=0`). Budget ~25 s (`suite`). Utiliser `list_dossiers` / "
+            "`get_dossier` pour rattacher."
         ),
         "input_schema": {
             "type": "object",
@@ -6180,9 +6180,10 @@ TOOLS: dict[str, dict] = {
                 },
                 "provenance": {
                     "type": "string",
-                    "enum": ["recus", "envoyes"],
+                    "enum": ["recus", "envoyes", "classes"],
                     "description": (
-                        "`recus` (boîte de réception, défaut) ou `envoyes` (Éléments envoyés)."
+                        "`recus` (boîte de réception, défaut), `envoyes` "
+                        "(Éléments envoyés) ou `classes` (`Archive > Dossiers`, 14 j par défaut)."
                     ),
                 },
                 "filtre": {
@@ -6199,7 +6200,7 @@ TOOLS: dict[str, dict] = {
                     "maxLength": 10,
                     "description": (
                         "Optionnel : date minimale AAAA-MM-JJ (heure de Montréal), "
-                        "recommandée sur `envoyes`."
+                        "recommandée sur `envoyes` (sur `classes`, défaut 14 jours)."
                     ),
                 },
             },
@@ -6697,15 +6698,16 @@ TOOLS: dict[str, dict] = {
     "move_courriels": {
         "title": "Classer ou étiqueter des courriels dans Outlook",
         "description": (
-            "ÉCRITURE — Classe des courriels Outlook (boîte de réception ou "
-            "Éléments envoyés) sous `Archive > Dossiers > {Actifs, Suspendu, "
-            "Services-conseils}` (`action=\"classer\"`) ou pose l'étiquette "
-            "« Réception — à classer » (`action=\"laisser\"`). `classer` exige "
-            "d'abord l'état `enregistre` (ou `classe`) au registre Courrier, "
-            "vérifie la correspondance `cle` <-> `internetMessageId`, crée le "
-            "sous-dossier Outlook au besoin (`outlook_creer`), préserve l'état "
-            "non-lu (`isRead`), contrôle l'identifiant immuable après "
-            "déplacement et passe le registre à `classe`. Exige `idempotency_key`."
+            "ÉCRITURE — Classe des courriels Outlook (boîte de réception, "
+            "Éléments envoyés ou déjà sous `Archive > Dossiers`) dans "
+            "`Archive > Dossiers > {Actifs, Suspendu, Services-conseils}` "
+            "(`action=\"classer\"`, finalisé sur place s'il est déjà au bon "
+            "dossier) ou pose l'étiquette « Réception — à classer » "
+            "(`action=\"laisser\"`). `classer` exige d'abord l'état "
+            "`enregistre` (ou `classe`) au registre Courrier, vérifie `cle` "
+            "<-> `internetMessageId`, crée le sous-dossier au besoin "
+            "(`outlook_creer`), préserve `isRead`, contrôle l'id immuable et "
+            "passe le registre à `classe`. Exige `idempotency_key`."
         ),
         "input_schema": {
             "type": "object",

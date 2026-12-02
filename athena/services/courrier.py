@@ -13,7 +13,8 @@ import hmac
 import re
 import time
 import unicodedata
-from datetime import date, datetime, timezone
+from collections import deque
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -23,7 +24,7 @@ from models import document as document_model
 from models import dossier as dossier_model
 from models import folder as folder_model
 from tz import mtl_to_utc, to_mtl
-from utils import courrier_apercu, email_text, graph_courrier, storage_identity
+from utils import courrier_apercu, deadlines, email_text, graph_courrier, storage_identity
 from utils.logging_setup import log_courrier_event
 from utils.noms_fichiers import extraire_prefixe_dossier
 
@@ -32,11 +33,14 @@ MAX_NOMBRE = 25
 MAX_PREMIER = 10_000
 TEXTE_MAX_CHARS = 1500
 BUDGET_SECONDES = 25.0
+CLASSES_DEFAULT_LOOKBACK_DAYS = 14
+_CLASSES_RAW_PAGE_TOP = 50
+_MAX_NESTED_SUBFOLDER_DEPTH = 3
 
 MAX_MESSAGES_SAVE = 25
 MAX_MESSAGES_MOVE = 25
 VALID_MOVE_ACTIONS: tuple[str, ...] = ("classer", "laisser")
-VALID_PROVENANCES: tuple[str, ...] = ("recus", "envoyes")
+VALID_PROVENANCES: tuple[str, ...] = ("recus", "envoyes", "classes")
 VALID_FILTRES: tuple[str, ...] = ("tous", "nouveaux", "a_classer")
 _PROVENANCE_FOLDERS: dict[str, str] = {
     "recus": "Inbox",
@@ -90,6 +94,8 @@ _MESSAGE_SELECT = ",".join((
     "id",
     "internetMessageId",
     "conversationId",
+    "parentFolderId",
+    "isDraft",
     "receivedDateTime",
     "sentDateTime",
     "from",
@@ -106,6 +112,7 @@ _MESSAGE_SELECT = ",".join((
 
 __all__ = [
     "BUDGET_SECONDES",
+    "CLASSES_DEFAULT_LOOKBACK_DAYS",
     "CORRESPONDANCE_SOUS_DOSSIERS",
     "DEFAULT_NOMBRE",
     "EML_MAX_CHARS",
@@ -201,14 +208,61 @@ def _find_child_by_name(
     return None
 
 
+def _parcourir_sous_dossiers_enfants(
+    encoded_upn: str,
+    root_dossier_id: str,
+    numero: str,
+    statut: str,
+    folder_map: dict[str, str],
+    descendant_by_id: dict[str, dict[str, str]],
+) -> None:
+    """Walk nested Outlook subfolders under a dossier node up to _MAX_NESTED_SUBFOLDER_DEPTH."""
+    queue: deque[tuple[str, int]] = deque([(root_dossier_id, 1)])
+    seen: set[str] = {root_dossier_id}
+    while queue:
+        parent_id, depth = queue.popleft()
+        if depth > _MAX_NESTED_SUBFOLDER_DEPTH:
+            continue
+        res = graph_courrier.courrier_get(
+            f"/users/{encoded_upn}/mailFolders/{quote(parent_id, safe='')}/childFolders",
+            params={"$select": "id,displayName,childFolderCount", "$top": 100},
+            immutable_id=True,
+        )
+        for child in res.get("value") or []:
+            if not isinstance(child, dict):
+                continue
+            cid = str(child.get("id") or "")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            cname = str(child.get("displayName") or "").strip()
+            folder_map[cid] = numero
+            descendant_by_id[cid] = {
+                "id": cid,
+                "nom": cname,
+                "numero": numero,
+                "statut": statut,
+                "root_dossier_id": root_dossier_id,
+            }
+            raw_count = child.get("childFolderCount")
+            if (
+                depth < _MAX_NESTED_SUBFOLDER_DEPTH
+                and isinstance(raw_count, int)
+                and not isinstance(raw_count, bool)
+                and raw_count > 0
+            ):
+                queue.append((cid, depth + 1))
+
+
 def _lire_carte_outlook(
     encoded_upn: str,
-) -> tuple[dict[str, Any], dict[str, str], list[str]]:
+) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, str]], list[str]]:
     """Read ``Archive > Dossiers > {Actifs, Suspendu, Services-conseils}``."""
     statuts_payload: dict[str, dict[str, Any]] = {
         statut: {"id": "", "dossiers": []} for statut in OUTLOOK_STATUTS
     }
     folder_map: dict[str, str] = {}
+    descendant_by_id: dict[str, dict[str, str]] = {}
     warnings: list[str] = []
 
     top_res = graph_courrier.courrier_get(
@@ -222,6 +276,7 @@ def _lire_carte_outlook(
         return (
             {"archive_id": "", "dossiers_id": "", "statuts": statuts_payload},
             folder_map,
+            descendant_by_id,
             warnings,
         )
     archive_id = str(archive_node.get("id") or "")
@@ -237,6 +292,7 @@ def _lire_carte_outlook(
         return (
             {"archive_id": archive_id, "dossiers_id": "", "statuts": statuts_payload},
             folder_map,
+            descendant_by_id,
             warnings,
         )
     dossiers_id = str(dossiers_node.get("id") or "")
@@ -260,7 +316,7 @@ def _lire_carte_outlook(
 
         dossier_children = graph_courrier.courrier_get(
             f"/users/{encoded_upn}/mailFolders/{quote(statut_id, safe='')}/childFolders",
-            params={"$select": "id,displayName", "$top": 250},
+            params={"$select": "id,displayName,childFolderCount", "$top": 250},
             immutable_id=True,
         )
         entries: list[dict[str, str]] = []
@@ -274,6 +330,20 @@ def _lire_carte_outlook(
                 continue
             folder_map[sub_id] = numero
             entries.append({"numero": numero, "nom": sub_name, "id": sub_id})
+            raw_child_count = sub.get("childFolderCount")
+            if (
+                isinstance(raw_child_count, int)
+                and not isinstance(raw_child_count, bool)
+                and raw_child_count > 0
+            ):
+                _parcourir_sous_dossiers_enfants(
+                    encoded_upn,
+                    sub_id,
+                    numero,
+                    statut,
+                    folder_map,
+                    descendant_by_id,
+                )
         entries.sort(key=lambda item: (item["numero"], item["nom"]))
         statuts_payload[statut] = {"id": statut_id, "dossiers": entries}
 
@@ -284,6 +354,7 @@ def _lire_carte_outlook(
             "statuts": statuts_payload,
         },
         folder_map,
+        descendant_by_id,
         warnings,
     )
 
@@ -468,48 +539,104 @@ def inventorier_courriels(
     budget_secondes: float = BUDGET_SECONDES,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Inventory Inbox or SentItems oldest-first with filtering, previews, and threads."""
+    """Inventory Inbox, SentItems, or Archive > Dossiers oldest-first."""
     if not Config.courrier_configured():
         raise graph_courrier.CourrierNotConfigured(
             "Le module Courrier n'est pas configuré."
         )
     if provenance not in VALID_PROVENANCES:
-        raise ValueError("`provenance` doit être `recus` ou `envoyes`.")
+        raise ValueError("`provenance` doit être `recus`, `envoyes` ou `classes`.")
     if filtre not in VALID_FILTRES:
         raise ValueError("`filtre` doit être `tous`, `nouveaux` ou `a_classer`.")
     filter_expr = _parse_depuis_filter(depuis)
+    if provenance == "classes" and filter_expr is None:
+        cutoff = deadlines.today_mtl() - timedelta(days=CLASSES_DEFAULT_LOOKBACK_DAYS)
+        filter_expr = _parse_depuis_filter(cutoff.isoformat())
 
     started = clock()
     encoded_upn = quote(Config.COURRIER_UPN, safe="")
     racine_onedrive = Config.COURRIER_ONEDRIVE_ROOT or "Dossiers"
-    graph_folder = _PROVENANCE_FOLDERS[provenance]
-    source_label = "boite" if provenance == "recus" else "envoyes"
-
-    folder_meta = graph_courrier.courrier_get(
-        f"/users/{encoded_upn}/mailFolders/{graph_folder}",
-        params={"$select": "id,totalItemCount"},
-        immutable_id=True,
-    )
-    source_folder_id = str(folder_meta.get("id") or "")
-    raw_total = folder_meta.get("totalItemCount")
-    folder_total = (
-        raw_total
-        if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
-        else 0
-    )
+    upn_cf = str(Config.COURRIER_UPN or "").strip().casefold()
 
     outlook_payload: Optional[dict[str, Any]] = None
     onedrive_payload: Optional[dict[str, Any]] = None
     folder_map: Optional[dict[str, str]] = None
     warnings: list[str] = []
+    classes_folder_ids: set[str] = set()
 
-    if premier == 0:
-        outlook_map, folder_map, outlook_warnings = _lire_carte_outlook(encoded_upn)
+    if provenance == "classes":
+        outlook_map, folder_map, _descendant_by_id, outlook_warnings = _lire_carte_outlook(
+            encoded_upn
+        )
         warnings.extend(outlook_warnings)
-        outlook_payload = outlook_map
-        onedrive_payload = _lire_carte_onedrive(encoded_upn, racine_onedrive)
+        dossiers_id = str(outlook_map.get("dossiers_id") or "")
+        classes_folder_ids = (
+            ({dossiers_id} if dossiers_id else set()) | set(folder_map)
+        )
+        if premier == 0:
+            outlook_payload = outlook_map
+            onedrive_payload = _lire_carte_onedrive(encoded_upn, racine_onedrive)
+        if not classes_folder_ids:
+            filtre_total_empty: Optional[int] = 0 if premier == 0 else None
+            log_courrier_event(
+                "courrier_inventaire",
+                "success",
+                provenance=provenance,
+                filtre=filtre,
+                premier=premier,
+                nombre_retourne=0,
+                boite_total=0,
+                suite=False,
+                budget_atteint=False,
+            )
+            return {
+                "provenance": provenance,
+                "filtre": filtre,
+                "filtre_total": filtre_total_empty,
+                "messages": [],
+                "nombre_retourne": 0,
+                "boite_total": 0,
+                "premier": premier,
+                "prochain": premier,
+                "suite": False,
+                "budget_atteint": False,
+                "outlook": outlook_payload,
+                "onedrive": onedrive_payload,
+                "avertissements": warnings,
+            }
+        source_folder_id = ""
+        source_label = ""
+        folder_total = 0
+        messages_path = f"/users/{encoded_upn}/messages"
+        page_top = _CLASSES_RAW_PAGE_TOP
+    else:
+        graph_folder = _PROVENANCE_FOLDERS[provenance]
+        source_label = "boite" if provenance == "recus" else "envoyes"
 
-    page_top = nombre if filtre == "tous" else max(nombre, MAX_NOMBRE)
+        folder_meta = graph_courrier.courrier_get(
+            f"/users/{encoded_upn}/mailFolders/{graph_folder}",
+            params={"$select": "id,totalItemCount"},
+            immutable_id=True,
+        )
+        source_folder_id = str(folder_meta.get("id") or "")
+        raw_total = folder_meta.get("totalItemCount")
+        folder_total = (
+            raw_total
+            if isinstance(raw_total, int) and not isinstance(raw_total, bool) and raw_total >= 0
+            else 0
+        )
+
+        if premier == 0:
+            outlook_map, folder_map, _descendant_by_id, outlook_warnings = _lire_carte_outlook(
+                encoded_upn
+            )
+            warnings.extend(outlook_warnings)
+            outlook_payload = outlook_map
+            onedrive_payload = _lire_carte_onedrive(encoded_upn, racine_onedrive)
+
+        messages_path = f"/users/{encoded_upn}/mailFolders/{graph_folder}/messages"
+        page_top = nombre if filtre == "tous" else max(nombre, MAX_NOMBRE)
+
     a_classer_cf = graph_courrier.CATEGORIE_A_CLASSER.casefold()
     extract_previews = filtre != "a_classer"
 
@@ -535,7 +662,7 @@ def inventorier_courriels(
             page_params["$filter"] = filter_expr
 
         page_res = graph_courrier.courrier_get(
-            f"/users/{encoded_upn}/mailFolders/{graph_folder}/messages",
+            messages_path,
             params=page_params,
             immutable_id=True,
             prefer=('outlook.body-content-type="text"',),
@@ -548,12 +675,22 @@ def inventorier_courriels(
             exhausted = True
             break
 
-        page_cles: list[str] = []
+        page_cles: list[Optional[str]] = []
+        candidate_cles: list[str] = []
         for msg in raw_page:
+            if bool(msg.get("isDraft")):
+                page_cles.append(None)
+                continue
+            parent_fid_raw = str(msg.get("parentFolderId") or "").strip()
+            if provenance == "classes" and parent_fid_raw not in classes_folder_ids:
+                page_cles.append(None)
+                continue
             msg_id = str(msg.get("id") or "").strip()
             raw_imid = str(msg.get("internetMessageId") or "").strip()
-            page_cles.append(courrier_model.compute_cle(raw_imid or msg_id))
-        reg_map = courrier_model.get_courrier_messages_map_strict(page_cles)
+            cle_val = courrier_model.compute_cle(raw_imid or msg_id)
+            page_cles.append(cle_val)
+            candidate_cles.append(cle_val)
+        reg_map = courrier_model.get_courrier_messages_map_strict(candidate_cles)
 
         stopped_mid_page = False
         for msg, cle in zip(raw_page, page_cles):
@@ -566,6 +703,9 @@ def inventorier_courriels(
                 break
 
             raw_skip += 1
+            if cle is None:
+                continue
+
             raw_categories = msg.get("categories")
             categories = (
                 [str(c) for c in raw_categories if isinstance(c, str)]
@@ -590,10 +730,24 @@ def inventorier_courriels(
                 continue
 
             if folder_map is None:
-                _outlook_map, folder_map, outlook_warnings = _lire_carte_outlook(encoded_upn)
+                _outlook_map, folder_map, _descendant_by_id, outlook_warnings = (
+                    _lire_carte_outlook(encoded_upn)
+                )
                 warnings.extend(outlook_warnings)
 
             msg_id = str(msg.get("id") or "").strip()
+            parent_fid = str(msg.get("parentFolderId") or "").strip()
+            mapped_folder = folder_map.get(parent_fid)
+            dossier_outlook = (
+                mapped_folder
+                if (mapped_folder and _DOSSIER_STRICT_RE.match(mapped_folder))
+                else None
+            )
+            expediteur = _extract_expediteur(msg)
+            est_envoi = (provenance == "envoyes") or (
+                bool(upn_cf) and expediteur["adresse"].strip().casefold() == upn_cf
+            )
+
             flag_obj = msg.get("flag")
             drapeau = (
                 str(flag_obj.get("flagStatus") or "notFlagged")
@@ -628,7 +782,7 @@ def inventorier_courriels(
                 "recu": _parse_recu_mtl(
                     msg.get("receivedDateTime") or msg.get("sentDateTime")
                 ),
-                "expediteur": _extract_expediteur(msg),
+                "expediteur": expediteur,
                 "a": _extract_addresses(msg.get("toRecipients")),
                 "cc": _extract_addresses(msg.get("ccRecipients")),
                 "objet": str(msg.get("subject") or ""),
@@ -641,6 +795,8 @@ def inventorier_courriels(
                 "fil": fil,
                 "etat": etat,
                 "legacy_ref": legacy_ref,
+                "dossier_outlook": dossier_outlook,
+                "est_envoi": est_envoi,
             })
 
         if budget_atteint:
@@ -650,7 +806,10 @@ def inventorier_courriels(
             break
 
     prochain = raw_skip
-    if exhausted:
+    if provenance == "classes":
+        boite_total = prochain
+        suite = not exhausted
+    elif exhausted:
         if filter_expr is None:
             boite_total = max(folder_total, prochain) if raw_skip == premier else prochain
         else:
@@ -1649,6 +1808,9 @@ def _deplacer_un_courriel(
     by_outlook_id: dict[str, dict[str, str]],
     by_numero: dict[str, list[dict[str, str]]],
     statut_folder_ids: dict[str, str],
+    descendant_by_id: dict[str, dict[str, str]],
+    archive_dossiers_scope_ids: set[str],
+    ensure_outlook_map: Callable[[], None],
     batch_state: dict[str, Any],
     avertissements: list[str],
 ) -> dict[str, Any]:
@@ -1760,36 +1922,35 @@ def _deplacer_un_courriel(
                     raise
             batch_state["sent_items_id"] = sent_id
         in_source_folder = bool(sent_id) and parent_fid == sent_id
+    if not in_source_folder and parent_fid:
+        ensure_outlook_map()
+        in_source_folder = parent_fid in archive_dossiers_scope_ids
 
     if not in_source_folder:
-        already_classified_here = (
-            action == "classer"
-            and reg_doc is not None
-            and reg_doc.get("etat") == courrier_model.ETAT_CLASSE
-            and bool(parent_fid)
-            and parent_fid == str(reg_doc.get("outlook_folder_id") or "").strip()
-            and parent_fid in by_outlook_id
-        )
-        if not already_classified_here:
-            return {
-                "cle": cle,
-                "action": action,
-                "statut": "introuvable",
-                "dossier": dossier_num or None,
-                "statut_outlook_cible": None,
-                "outlook_folder_id": None,
-                "dossier_outlook_cree": False,
-                "id_immuable_verifie": False,
-                "erreur": None,
-            }
+        return {
+            "cle": cle,
+            "action": action,
+            "statut": "introuvable",
+            "dossier": dossier_num or None,
+            "statut_outlook_cible": None,
+            "outlook_folder_id": None,
+            "dossier_outlook_cree": False,
+            "id_immuable_verifie": False,
+            "erreur": None,
+        }
 
     target_folder_id: Optional[str] = None
     statut_cible: Optional[str] = None
     dossier_outlook_cree = False
 
     if action == "classer":
+        parent_entry = by_outlook_id.get(parent_fid) or descendant_by_id.get(parent_fid)
         if outlook_id_req:
-            entry = by_outlook_id.get(outlook_id_req)
+            entry = by_outlook_id.get(outlook_id_req) or (
+                descendant_by_id.get(outlook_id_req)
+                if outlook_id_req == parent_fid
+                else None
+            )
             if entry is None:
                 raise _MoveMessageError(
                     "Dossier cible Outlook introuvable sous Archive > Dossiers."
@@ -1800,6 +1961,13 @@ def _deplacer_un_courriel(
                 )
             target_folder_id = entry["id"]
             statut_cible = entry["statut"]
+        elif (
+            creer_spec is None
+            and parent_entry is not None
+            and parent_entry["numero"] == dossier_num
+        ):
+            target_folder_id = parent_entry["id"]
+            statut_cible = parent_entry["statut"]
         else:
             matches = by_numero.get(dossier_num, [])
             if len(matches) > 1:
@@ -1848,6 +2016,7 @@ def _deplacer_un_courriel(
                 }
                 by_outlook_id[new_id] = new_entry
                 by_numero.setdefault(dossier_num, []).append(new_entry)
+                archive_dossiers_scope_ids.add(new_id)
                 target_folder_id = new_id
                 statut_cible = statut_req
                 dossier_outlook_cree = was_created
@@ -1961,13 +2130,31 @@ def deplacer_courriels(
     by_outlook_id: dict[str, dict[str, str]] = {}
     by_numero: dict[str, list[dict[str, str]]] = {}
     statut_folder_ids: dict[str, str] = {}
+    descendant_by_id: dict[str, dict[str, str]] = {}
+    archive_dossiers_scope_ids: set[str] = set()
     avertissements: list[str] = []
+    batch_state: dict[str, Any] = {
+        "master_checked": False,
+        "sent_items_id": None,
+        "outlook_loaded": False,
+    }
 
-    if needs_map:
-        outlook_map, _folder_map, outlook_warnings = _lire_carte_outlook(encoded_upn)
+    def ensure_outlook_map() -> None:
+        if batch_state["outlook_loaded"]:
+            return
+        batch_state["outlook_loaded"] = True
+        outlook_map, _folder_map, loaded_descendants, outlook_warnings = (
+            _lire_carte_outlook(encoded_upn)
+        )
         avertissements.extend(outlook_warnings)
+        dossiers_id = str(outlook_map.get("dossiers_id") or "")
+        if dossiers_id:
+            archive_dossiers_scope_ids.add(dossiers_id)
         for statut, info in (outlook_map.get("statuts") or {}).items():
-            statut_folder_ids[statut] = str(info.get("id") or "")
+            sid = str(info.get("id") or "")
+            statut_folder_ids[statut] = sid
+            if sid:
+                archive_dossiers_scope_ids.add(sid)
             for entry in info.get("dossiers") or []:
                 fid = str(entry.get("id") or "")
                 num = str(entry.get("numero") or "")
@@ -1981,8 +2168,13 @@ def deplacer_courriels(
                     }
                     by_outlook_id[fid] = enriched
                     by_numero.setdefault(num, []).append(enriched)
+                    archive_dossiers_scope_ids.add(fid)
+        descendant_by_id.update(loaded_descendants)
+        archive_dossiers_scope_ids.update(loaded_descendants.keys())
 
-    batch_state: dict[str, Any] = {"master_checked": False, "sent_items_id": None}
+    if needs_map:
+        ensure_outlook_map()
+
     results: list[dict[str, Any]] = []
     classes = 0
     laisses = 0
@@ -2040,6 +2232,9 @@ def deplacer_courriels(
                 by_outlook_id=by_outlook_id,
                 by_numero=by_numero,
                 statut_folder_ids=statut_folder_ids,
+                descendant_by_id=descendant_by_id,
+                archive_dossiers_scope_ids=archive_dossiers_scope_ids,
+                ensure_outlook_map=ensure_outlook_map,
                 batch_state=batch_state,
                 avertissements=avertissements,
             )
