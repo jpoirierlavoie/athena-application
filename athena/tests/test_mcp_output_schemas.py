@@ -3612,6 +3612,103 @@ def test_list_courriels_conforms(monkeypatch):
     assert fake.commits == []
 
 
+def test_list_courriels_classes_conforms(monkeypatch):
+    from datetime import date
+
+    from config import Config
+    import models.courrier as courrier_model
+    from tests._fake_firestore import install
+    from utils import deadlines, graph_courrier
+
+    install(monkeypatch, courrier_model)
+    monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_ID", "cid")
+    monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_SECRET", "sec")
+    monkeypatch.setattr(Config, "GRAPH_TENANT_ID", "tid")
+    monkeypatch.setattr(Config, "COURRIER_UPN", "avocat@cabinet.example")
+    monkeypatch.setattr(Config, "COURRIER_ONEDRIVE_ROOT", "Dossiers")
+    monkeypatch.setattr(deadlines, "today_mtl", lambda: date(2026, 12, 2))
+
+    def fake_get(path, *, params=None, immutable_id=True, prefer=(), follow_next=True):
+        del immutable_id, prefer, follow_next
+        if path.endswith("/messages") and params and "$orderby" in params:
+            return {
+                "value": [
+                    {
+                        "id": "msg-cls-1",
+                        "internetMessageId": "<cls-1@cabinet.example>",
+                        "conversationId": "conv-cls-1",
+                        "parentFolderId": "fold-2026-001",
+                        "isDraft": False,
+                        "receivedDateTime": "2026-11-28T13:30:00Z",
+                        "from": {"emailAddress": {"name": "Me", "address": "avocat@cabinet.example"}},
+                        "toRecipients": [{"emailAddress": {"address": "client@ex.com"}}],
+                        "ccRecipients": [],
+                        "subject": "Transmission",
+                        "isRead": True,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "categories": [],
+                        "webLink": "https://outlook.office.com/mail/id/msg-cls-1",
+                        "uniqueBody": {"contentType": "text", "content": "Voir ci-joint."},
+                        "hasAttachments": False,
+                    },
+                    {
+                        "id": "msg-cls-2",
+                        "internetMessageId": "<cls-2@cabinet.example>",
+                        "conversationId": "conv-cls-2",
+                        "parentFolderId": "st-actifs",
+                        "isDraft": False,
+                        "receivedDateTime": "2026-11-29T14:00:00Z",
+                        "from": {"emailAddress": {"name": "Client", "address": "client@ex.com"}},
+                        "toRecipients": [{"emailAddress": {"address": "avocat@cabinet.example"}}],
+                        "ccRecipients": [],
+                        "subject": "Document",
+                        "isRead": False,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "categories": [],
+                        "webLink": "https://outlook.office.com/mail/id/msg-cls-2",
+                        "uniqueBody": {"contentType": "text", "content": "Bonjour Me."},
+                        "hasAttachments": False,
+                    },
+                ]
+            }
+        if path.endswith("/messages") and params and "$filter" in params:
+            return {"value": []}
+        if path.endswith("/mailFolders"):
+            return {"value": [{"id": "arch-1", "displayName": "Archive"}]}
+        if "/mailFolders/arch-1/childFolders" in path:
+            return {"value": [{"id": "doss-1", "displayName": "Dossiers"}]}
+        if "/mailFolders/doss-1/childFolders" in path:
+            return {
+                "value": [
+                    {"id": "st-actifs", "displayName": "Actifs"},
+                    {"id": "st-susp", "displayName": "Suspendu"},
+                    {"id": "st-cons", "displayName": "Services-conseils"},
+                ]
+            }
+        if "/mailFolders/st-actifs/childFolders" in path:
+            return {"value": [{"id": "fold-2026-001", "displayName": "2026-001 - Dossier A"}]}
+        if "/childFolders" in path:
+            return {"value": []}
+        if path.endswith("/children"):
+            return {"value": [{"id": "od-1", "name": "2026-001 - Dossier A", "folder": {"childCount": 1}}]}
+        if "/drive/root:/" in path:
+            return {"id": "od-root", "folder": {"childCount": 1}}
+        raise AssertionError(f"unexpected courrier_get {path}")
+
+    monkeypatch.setattr(graph_courrier, "courrier_get", fake_get)
+    res = handlers.list_courriels({
+        "premier": 0,
+        "nombre": 25,
+        "provenance": "classes",
+        "filtre": "nouveaux",
+    })
+    _conforms("list_courriels", res)
+    assert res["messages"][0]["dossier_outlook"] == "2026-001"
+    assert res["messages"][0]["est_envoi"] is True
+    assert res["messages"][1]["dossier_outlook"] is None
+    assert res["messages"][1]["est_envoi"] is False
+
+
 def test_save_courriels_conforms(monkeypatch):
     from contextlib import contextmanager
     from config import Config

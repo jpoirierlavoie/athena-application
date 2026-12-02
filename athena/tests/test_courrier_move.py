@@ -97,6 +97,16 @@ class _FakeGraphMail:
         }
         return node_id
 
+    def add_child_folder(self, parent_id: str, nom: str, *, fid: str | None = None) -> str:
+        node_id = fid or f"fld-sub-{self._seq}"
+        self._seq += 1
+        self.folders[node_id] = {
+            "id": node_id,
+            "displayName": nom,
+            "parent_id": parent_id,
+        }
+        return node_id
+
     def add_message(
         self,
         *,
@@ -135,7 +145,13 @@ def env(monkeypatch):
 
     def _children_of(parent_id: str) -> list[dict]:
         return [
-            {"id": f["id"], "displayName": f["displayName"]}
+            {
+                "id": f["id"],
+                "displayName": f["displayName"],
+                "childFolderCount": sum(
+                    1 for c in gm.folders.values() if c["parent_id"] == f["id"]
+                ),
+            }
             for f in gm.folders.values()
             if f["parent_id"] == parent_id
         ]
@@ -852,3 +868,423 @@ def test_number_only_outlook_dossier_names_supported(env):
     assert res_create["messages"][0]["dossier_outlook_cree"] is True
     assert gm.folders[created_fid]["displayName"] == "2026-016"
     assert gm.messages["imm-num-16"]["parentFolderId"] == created_fid
+
+
+def test_classer_in_place_for_manually_filed_and_nested_subfolder_skips_graph_move(env):
+    fake, gm = env
+    fid_dos = gm.add_dossier_folder("Actifs", "2026-001 - Client Actif", fid="fld-2026-001")
+    fid_nested = gm.add_child_folder(fid_dos, "Correspondance adverse", fid="fld-2026-001-sub")
+
+    cle_direct = gm.add_message(
+        msg_id="imm-manual-dir",
+        internet_message_id="<manual-dir@cabinet.example>",
+        parent_folder_id=fid_dos,
+        categories=[graph_courrier.CATEGORIE_A_CLASSER, "Urgent"],
+        is_read=False,
+    )
+    cle_nested = gm.add_message(
+        msg_id="imm-manual-nested",
+        internet_message_id="<manual-nested@cabinet.example>",
+        parent_folder_id=fid_nested,
+        categories=[],
+        is_read=True,
+    )
+    _seed_enregistre(fake, cle_direct, "imm-manual-dir", numero="2026-001")
+    _seed_enregistre(fake, cle_nested, "imm-manual-nested", numero="2026-001")
+
+    res = handlers.move_courriels({
+        "idempotency_key": "move-inplace-1",
+        "messages": [
+            {
+                "cle": cle_direct,
+                "id": "imm-manual-dir",
+                "action": "classer",
+                "dossier": "2026-001",
+            },
+            {
+                "cle": cle_nested,
+                "id": "imm-manual-nested",
+                "action": "classer",
+                "dossier": "2026-001",
+            },
+        ],
+    })
+    assert res["classes"] == 2 and res["echecs"] == 0 and res["introuvables"] == 0
+
+    # Zero /move Graph POST calls: both stay in their exact manual folders.
+    assert not any(
+        m == "POST" and p.endswith("/move") for m, p, _ in gm.write_calls
+    )
+    assert gm.messages["imm-manual-dir"]["parentFolderId"] == fid_dos
+    assert gm.messages["imm-manual-dir"]["isRead"] is False
+    assert gm.messages["imm-manual-dir"]["categories"] == [
+        "Urgent",
+        graph_courrier.CATEGORIE_CLASSE,
+    ]
+    assert gm.messages["imm-manual-nested"]["parentFolderId"] == fid_nested
+    assert gm.messages["imm-manual-nested"]["isRead"] is True
+    assert gm.messages["imm-manual-nested"]["categories"] == [
+        graph_courrier.CATEGORIE_CLASSE
+    ]
+
+    assert res["messages"][0]["outlook_folder_id"] == fid_dos
+    assert res["messages"][1]["outlook_folder_id"] == fid_nested
+
+    reg_dir = fake.peek(f"courrier_messages/{cle_direct}")
+    reg_nested = fake.peek(f"courrier_messages/{cle_nested}")
+    assert reg_dir["etat"] == courrier_model.ETAT_CLASSE
+    assert reg_dir["outlook_folder_id"] == fid_dos
+    assert reg_nested["etat"] == courrier_model.ETAT_CLASSE
+    assert reg_nested["outlook_folder_id"] == fid_nested
+
+
+def test_laisser_in_place_inside_archive_dossiers_keeps_deleted_and_archive_root_introuvable(env):
+    fake, gm = env
+    fid_dos = gm.add_dossier_folder("Actifs", "2026-001 - Client A", fid="fld-2026-001")
+    cle_mismatch = gm.add_message(
+        msg_id="imm-mismatch-filed",
+        internet_message_id="<mismatch@cabinet.example>",
+        parent_folder_id=fid_dos,
+        categories=[],
+        is_read=False,
+    )
+    cle_deleted = gm.add_message(
+        msg_id="imm-del-laisser",
+        internet_message_id="<del-laisser@cabinet.example>",
+        parent_folder_id=gm.deleted_id,
+    )
+    cle_arch_root = gm.add_message(
+        msg_id="imm-arch-laisser",
+        internet_message_id="<arch-laisser@cabinet.example>",
+        parent_folder_id=gm.archive_id,
+    )
+
+    res = handlers.move_courriels({
+        "idempotency_key": "move-laisser-inplace-1",
+        "messages": [
+            {"cle": cle_mismatch, "id": "imm-mismatch-filed", "action": "laisser"},
+            {"cle": cle_deleted, "id": "imm-del-laisser", "action": "laisser"},
+            {"cle": cle_arch_root, "id": "imm-arch-laisser", "action": "laisser"},
+        ],
+    })
+    assert res["laisses"] == 1 and res["introuvables"] == 2 and res["echecs"] == 0
+    assert res["messages"][0]["statut"] == "ok"
+    assert res["messages"][1]["statut"] == "introuvable"
+    assert res["messages"][2]["statut"] == "introuvable"
+    assert gm.messages["imm-mismatch-filed"]["parentFolderId"] == fid_dos
+    assert gm.messages["imm-mismatch-filed"]["isRead"] is False
+    assert gm.messages["imm-mismatch-filed"]["categories"] == [
+        graph_courrier.CATEGORIE_A_CLASSER
+    ]
+    assert fake.peek(f"courrier_messages/{cle_mismatch}")["etat"] == courrier_model.ETAT_INVENTORIE
+    assert fake.peek(f"courrier_messages/{cle_deleted}") is None
+    assert fake.peek(f"courrier_messages/{cle_arch_root}") is None
+
+
+def test_e2e_classes_save_and_move_in_place_then_skipped_by_nouveaux(monkeypatch):
+    from datetime import date
+
+    from models import document as document_model
+    from tests._fake_gcs import FakeBucket
+    from utils import deadlines, storage_identity
+    from utils.quickxorhash import quickxorhash_b64
+
+    graph_courrier._reset_token_cache_for_tests()
+    fake_db = install(monkeypatch, *_fake_modules())
+    bucket = FakeBucket()
+    monkeypatch.setattr(courrier_model.storage, "bucket", lambda: bucket)
+    monkeypatch.setattr(document_model.storage, "bucket", lambda: bucket)
+    monkeypatch.setattr(storage_identity, "owner_uid", lambda: "u1")
+    monkeypatch.setattr(deadlines, "today_mtl", lambda: date(2026, 12, 2))
+    monkeypatch.setattr(Config, "COURRIER_ACTIF", True)
+    monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_ID", "cid")
+    monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_SECRET", "sec")
+    monkeypatch.setattr(Config, "GRAPH_TENANT_ID", "tid")
+    monkeypatch.setattr(Config, "COURRIER_UPN", "avocat@cabinet.example")
+    monkeypatch.setattr(Config, "COURRIER_ONEDRIVE_ROOT", "Dossiers")
+
+    did = "a0000000-0000-4000-8000-000000000010"
+    fake_db.seed(
+        f"dossiers/{did}",
+        {
+            "id": did,
+            "file_number": "2026-001",
+            "title": "Dossier Manuel",
+            "status": "actif",
+            "clients": [],
+            "opposing_parties": [],
+            "other_parties": [],
+        },
+    )
+
+    od_root_id = "od-root"
+    od_dos_id = "od-2026-001"
+    od_folders = {
+        od_root_id: {"id": od_root_id, "name": "Dossiers", "parent_id": None, "children": {"2026-001": od_dos_id}},
+        od_dos_id: {"id": od_dos_id, "name": "2026-001", "parent_id": od_root_id, "children": {}},
+    }
+    od_files: dict[str, dict] = {}
+    seq = [1]
+
+    def _new_id(prefix: str) -> str:
+        val = f"{prefix}-{seq[0]}"
+        seq[0] += 1
+        return val
+
+    gm = _FakeGraphMail()
+    fid_2026_001 = gm.add_dossier_folder("Actifs", "2026-001", fid="fld-2026-001")
+
+    imid_recu = "<manual-recu@cabinet.example>"
+    imid_envoi = "<manual-envoi@cabinet.example>"
+    cle_recu = courrier_model.compute_cle(imid_recu)
+    cle_envoi = courrier_model.compute_cle(imid_envoi)
+
+    gm.messages["imm-m-recu"] = {
+        "id": "imm-m-recu",
+        "internetMessageId": imid_recu,
+        "conversationId": "c-r",
+        "parentFolderId": fid_2026_001,
+        "isDraft": False,
+        "receivedDateTime": "2026-11-28T15:00:00Z",
+        "from": {"emailAddress": {"name": "Me Adverse", "address": "adv@ex.com"}},
+        "toRecipients": [{"emailAddress": {"address": "avocat@cabinet.example"}}],
+        "ccRecipients": [],
+        "subject": "Lettre",
+        "isRead": True,
+        "flag": {"flagStatus": "notFlagged"},
+        "categories": [],
+        "webLink": "https://outlook.office.com/mail/id/imm-m-recu",
+        "uniqueBody": {"contentType": "text", "content": "Voir pièce."},
+        "hasAttachments": True,
+    }
+    gm.messages["imm-m-envoi"] = {
+        "id": "imm-m-envoi",
+        "internetMessageId": imid_envoi,
+        "conversationId": "c-e",
+        "parentFolderId": fid_2026_001,
+        "isDraft": False,
+        "receivedDateTime": "2026-11-29T16:00:00Z",
+        "from": {"emailAddress": {"name": "Me Jason", "address": "avocat@cabinet.example"}},
+        "toRecipients": [{"emailAddress": {"address": "adv@ex.com"}}],
+        "ccRecipients": [],
+        "subject": "Envoi procédure",
+        "isRead": True,
+        "flag": {"flagStatus": "notFlagged"},
+        "categories": [],
+        "webLink": "https://outlook.office.com/mail/id/imm-m-envoi",
+        "uniqueBody": {"contentType": "text", "content": "Veuillez recevoir."},
+        "hasAttachments": True,
+    }
+    raw_bytes = {
+        "imm-m-recu:eml": b"Subject: Lettre\r\n\r\nCorps.",
+        "imm-m-recu:att1": b"%PDF-1.4\n%recu-pdf\n",
+        "imm-m-envoi:eml": b"Subject: Envoi\r\n\r\nCorps.",
+        "imm-m-envoi:att2": b"%PDF-1.4\n%envoi-pdf\n",
+    }
+
+    encoded_upn = quote(Config.COURRIER_UPN, safe="")
+    prefix = f"https://graph.microsoft.com/v1.0/users/{encoded_upn}"
+
+    def _item_payload(item_id: str) -> dict:
+        if item_id in od_folders:
+            f = od_folders[item_id]
+            return {"id": f["id"], "name": f["name"], "folder": {"childCount": len(f["children"])}}
+        it = od_files[item_id]
+        return {
+            "id": it["id"],
+            "name": it["name"],
+            "size": len(it["bytes"]),
+            "file": {"hashes": {"quickXorHash": it["qxh"]}},
+        }
+
+    def fake_get(url, *, headers=None, params=None, timeout=30, stream=False):
+        del headers, timeout, stream
+        assert url.startswith(prefix), url
+        rel = url[len(prefix) :]
+        if rel == "/mailFolders/Inbox":
+            return _FakeResponse(200, {"id": gm.inbox_id})
+        if rel == "/mailFolders/SentItems":
+            return _FakeResponse(200, {"id": gm.sent_id})
+        if rel == "/mailFolders":
+            return _FakeResponse(200, {"value": [{"id": gm.archive_id, "displayName": "Archive"}]})
+        if rel.startswith("/mailFolders/") and rel.endswith("/childFolders"):
+            pid = rel.split("/")[2]
+            return _FakeResponse(
+                200,
+                {
+                    "value": [
+                        {
+                            "id": f["id"],
+                            "displayName": f["displayName"],
+                            "childFolderCount": sum(
+                                1 for c in gm.folders.values() if c["parent_id"] == f["id"]
+                            ),
+                        }
+                        for f in gm.folders.values()
+                        if f["parent_id"] == pid
+                    ]
+                },
+            )
+        if rel == "/outlook/masterCategories":
+            return _FakeResponse(200, {"value": list(gm.master_categories)})
+        if rel == "/messages":
+            filt = (params or {}).get("$filter", "")
+            if filt.startswith("conversationId"):
+                return _FakeResponse(200, {"value": []})
+            return _FakeResponse(200, {"value": list(gm.messages.values())})
+        if rel.startswith("/messages/") and rel.endswith("/attachments"):
+            mid = rel.split("/")[2]
+            att_id = "att1" if mid == "imm-m-recu" else "att2"
+            att_name = "lettre.pdf" if mid == "imm-m-recu" else "demande.pdf"
+            return _FakeResponse(
+                200,
+                {
+                    "value": [
+                        {
+                            "id": att_id,
+                            "name": att_name,
+                            "contentType": "application/pdf",
+                            "size": len(raw_bytes[f"{mid}:{att_id}"]),
+                            "isInline": False,
+                        }
+                    ]
+                },
+            )
+        if rel.startswith("/messages/") and "/attachments/" in rel and rel.endswith("/$value"):
+            parts = rel.split("/")
+            mid, att_id = parts[2], parts[4]
+            data = raw_bytes[f"{mid}:{att_id}"]
+            resp = _FakeResponse(200, headers={"Content-Length": str(len(data))})
+            resp.iter_content = lambda chunk_size=65536, d=data: iter([d])
+            return resp
+        if rel.startswith("/messages/") and rel.endswith("/$value"):
+            mid = rel.split("/")[2]
+            data = raw_bytes[f"{mid}:eml"]
+            resp = _FakeResponse(200, headers={"Content-Length": str(len(data))})
+            resp.iter_content = lambda chunk_size=65536, d=data: iter([d])
+            return resp
+        if rel.startswith("/messages/"):
+            mid = rel.split("/")[2]
+            return _FakeResponse(200, dict(gm.messages[mid]))
+        if rel.startswith("/drive/root:/") and rel.endswith(":/children"):
+            return _FakeResponse(200, {"value": [_item_payload(od_dos_id)]})
+        if rel.startswith("/drive/root:/"):
+            return _FakeResponse(200, _item_payload(od_root_id))
+        if rel.startswith("/drive/items/") and ":/" in rel:
+            from urllib.parse import unquote
+
+            pid, seg = rel[len("/drive/items/") :].split(":/", 1)
+            cur = pid
+            for part in unquote(seg).split("/"):
+                nxt = od_folders[cur]["children"].get(part.casefold())
+                if nxt is None:
+                    return _FakeResponse(404)
+                cur = nxt
+            return _FakeResponse(200, _item_payload(cur))
+        raise AssertionError(f"Unexpected GET {rel}")
+
+    def fake_post(url, *, headers=None, params=None, data=None, json=None, timeout=30):
+        del headers, params, data, timeout
+        if url.startswith("https://login.microsoftonline.com/"):
+            return _FakeResponse(200, {"access_token": "tok", "expires_in": 3600})
+        assert url.startswith(prefix), url
+        rel = url[len(prefix) :]
+        if rel == "/outlook/masterCategories":
+            created = {"id": _new_id("cat"), **(json or {})}
+            gm.master_categories.append(created)
+            return _FakeResponse(201, created)
+        if rel.startswith("/drive/items/") and rel.endswith("/children"):
+            pid = rel[len("/drive/items/") : -len("/children")]
+            name = str((json or {}).get("name") or "")
+            if name.casefold() in od_folders[pid]["children"]:
+                return _FakeResponse(409)
+            nid = _new_id("odf")
+            od_folders[nid] = {"id": nid, "name": name, "parent_id": pid, "children": {}}
+            od_folders[pid]["children"][name.casefold()] = nid
+            return _FakeResponse(201, _item_payload(nid))
+        raise AssertionError(f"Unexpected POST {rel}")
+
+    def fake_put(url, *, headers=None, params=None, data=None, timeout=30):
+        del headers, params, timeout
+        from urllib.parse import unquote
+
+        rel = url[len(prefix) :]
+        pid, rest = rel[len("/drive/items/") :].split(":/", 1)
+        name = unquote(rest[: -len(":/content")])
+        if name.casefold() in od_folders[pid]["children"]:
+            return _FakeResponse(409)
+        fid = _new_id("odfile")
+        payload = bytes(data or b"")
+        od_files[fid] = {"id": fid, "name": name, "parent_id": pid, "bytes": payload, "qxh": quickxorhash_b64(payload)}
+        od_folders[pid]["children"][name.casefold()] = fid
+        return _FakeResponse(201, _item_payload(fid))
+
+    def fake_patch(url, *, headers=None, params=None, data=None, json=None, timeout=30):
+        del headers, params, data, timeout
+        rel = url[len(prefix) :]
+        mid = rel.split("/")[2]
+        gm.messages[mid]["categories"] = list((json or {}).get("categories") or [])
+        return _FakeResponse(200, dict(gm.messages[mid]))
+
+    monkeypatch.setattr(graph_courrier._session, "get", fake_get)
+    monkeypatch.setattr(graph_courrier._session, "post", fake_post)
+    monkeypatch.setattr(graph_courrier._session, "put", fake_put)
+    monkeypatch.setattr(graph_courrier._session, "patch", fake_patch)
+
+    # 1. Discover both manually-filed emails via provenance="classes".
+    listed = handlers.list_courriels({
+        "premier": 0,
+        "nombre": 25,
+        "provenance": "classes",
+        "filtre": "nouveaux",
+    })
+    assert [m["cle"] for m in listed["messages"]] == [cle_recu, cle_envoi]
+    assert listed["messages"][0]["dossier_outlook"] == "2026-001"
+    assert listed["messages"][0]["est_envoi"] is False
+    assert listed["messages"][1]["dossier_outlook"] == "2026-001"
+    assert listed["messages"][1]["est_envoi"] is True
+
+    # 2. Save copies (.eml + attachments) to OneDrive and Athena.
+    saved = handlers.save_courriels({
+        "idempotency_key": "e2e-save-classes-1",
+        "messages": [
+            {
+                "cle": cle_recu,
+                "id": "imm-m-recu",
+                "dossier": "2026-001",
+                "dossier_onedrive": "2026-001",
+                "pieces": [{"rang": 1, "id": "att1", "sous_dossier": "Correspondance"}],
+            },
+            {
+                "cle": cle_envoi,
+                "id": "imm-m-envoi",
+                "dossier": "2026-001",
+                "dossier_onedrive": "2026-001",
+                "pieces": [{"rang": 1, "id": "att2", "sous_dossier": "Procédures"}],
+            },
+        ],
+    })
+    assert saved["traites"] == 2 and saved["echecs"] == 0
+    assert len(fake_db.peek_collection("documents")) == 4
+
+    # 3. Finalize in place in Outlook via move_courriels.
+    moved = handlers.move_courriels({
+        "idempotency_key": "e2e-move-classes-1",
+        "messages": [
+            {"cle": cle_recu, "id": "imm-m-recu", "action": "classer", "dossier": "2026-001"},
+            {"cle": cle_envoi, "id": "imm-m-envoi", "action": "classer", "dossier": "2026-001"},
+        ],
+    })
+    assert moved["classes"] == 2 and moved["echecs"] == 0
+    assert gm.messages["imm-m-recu"]["categories"] == [graph_courrier.CATEGORIE_CLASSE]
+    assert gm.messages["imm-m-envoi"]["categories"] == [graph_courrier.CATEGORIE_CLASSE]
+
+    # 4. Subsequent provenance="classes" scan skips both already-finalized messages.
+    listed_after = handlers.list_courriels({
+        "premier": 0,
+        "nombre": 25,
+        "provenance": "classes",
+        "filtre": "nouveaux",
+    })
+    assert listed_after["messages"] == []
+    assert listed_after["filtre_total"] == 0

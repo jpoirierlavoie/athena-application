@@ -4,8 +4,9 @@ Stores the processing state machine of emails handled by the Courrier MCP
 module in the top-level ``courrier_messages/{cle}`` collection:
 
 * ``inventorie`` — provisional triage/deferral marker carrying a 30-day
-  ``expire_at`` TTL (written when a message is explicitly deferred or left in
-  Inbox/SentItems; ``list_courriels`` is strictly read-only and never writes rows).
+  ``expire_at`` TTL (written when a message in ``Inbox``, ``SentItems``, or
+  ``Archive > Dossiers`` is explicitly deferred; ``list_courriels`` is
+  strictly read-only and never writes rows).
 * ``enregistre`` — permanent record written atomically once the raw ``.eml``
   and attachments have been saved to OneDrive and ingested into Athena
   (``expire_at`` is ``None`` so Firestore TTL never collects it).
