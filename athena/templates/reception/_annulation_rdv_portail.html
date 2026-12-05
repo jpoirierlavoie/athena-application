@@ -1,7 +1,17 @@
 {# Accusé d'annulation effectuée par le client sur le portail. #}
 {% extends "reception/_courriel_cadre.html" %}
-{% block email_kicker %}Rendez-vous annulé{% endblock %}
+{% set _en = (lang is defined and lang == 'en') %}
+{% block email_kicker %}{{ 'Appointment cancelled' if _en else 'Rendez-vous annulé' }}{% endblock %}
 {% block email_body %}
+{% if _en %}
+<p style="margin: 0 0 12px 0;">Hello,</p>
+
+<p style="margin: 0 0 12px 0; padding: 12px 14px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; color: #111827;">Your appointment scheduled for <strong>{{ quand_fr }}</strong>
+({{ display_label }}) has been cancelled at your request.</p>
+
+<p style="margin: 0 0 12px 0;">If you wish to schedule another meeting at a later date, please feel free
+to contact our firm.</p>
+{% else %}
 <p style="margin: 0 0 12px 0;">Bonjour,</p>
 
 <p style="margin: 0 0 12px 0; padding: 12px 14px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; color: #111827;">Votre rendez-vous prévu le <strong>{{ quand_fr }}</strong>
@@ -9,6 +19,7 @@
 
 <p style="margin: 0 0 12px 0;">Si vous souhaitez fixer une autre rencontre ultérieurement, n'hésitez pas
 à communiquer avec le cabinet.</p>
+{% endif %}
 
 {% if firm_name or firm_phone or firm_email %}
 <p style="margin: 16px 0 0 0; color: #4B5563;">

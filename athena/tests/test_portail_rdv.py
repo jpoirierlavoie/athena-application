@@ -197,7 +197,7 @@ def env(monkeypatch):
     monkeypatch.setattr(
         portail_emission,
         "_generer_lien",
-        lambda _email, inv_id: f"https://portail.example/entree?i={inv_id}&oob=fake",
+        lambda _email, inv_id, **_kw: f"https://portail.example/entree?i={inv_id}&oob=fake",
     )
 
     return main_db, portail_db, bucket, emails
@@ -680,7 +680,7 @@ def test_self_serve_reschedule_cancel_and_cutoff_enforcement(portal_app, main_ap
     mod_calls = []
     cancel_calls = []
     monkeypatch.setattr(graph_teams, "modifier_reunion_teams", lambda gid, **kw: mod_calls.append((gid, kw)))
-    monkeypatch.setattr(graph_teams, "annuler_reunion_teams", lambda gid, motif="": cancel_calls.append((gid, motif)))
+    monkeypatch.setattr(graph_teams, "annuler_reunion_teams", lambda gid, motif="", **_kw: cancel_calls.append((gid, motif)))
 
     assert _post_task(mc, {"event": "rdv_reporter", "invitation_id": "inv-ok", "batch": b_rep}).status_code == 200
     assert len(mod_calls) == 1 and mod_calls[0][0] == "EVT-OK"
@@ -839,7 +839,7 @@ def test_reception_portail_rdv_conflicts_overlap_confirm_and_refuse(main_app, en
     assert portail_db.peek("invitations/inv-c1")["etat_rdv"] == "confirme"
     assert main_db.peek("dav_sync/general") is not None
 
-    r_ref = mc.post("/reception/rdv/h-p2/refuser", data={"expected_etag": "e-p2"})
+    r_ref = mc.post("/reception/rdv/h-p2/refuser", data={"expected_etag": "e-p2", "langue": "fr"})
     assert r_ref.status_code == 302
     assert main_db.peek("hearings/h-p2")["confirmation"] == "refusée"
     inv_r1 = portail_db.peek("invitations/inv-r1")

@@ -480,6 +480,15 @@
 
       if (target.hasAttribute('data-feed-item-cb')) {
         syncBatchItems();
+        return;
+      }
+
+      if (target.hasAttribute('data-rdv-lang-radio')) {
+        var rdvId = target.getAttribute('data-rdv-lang-radio');
+        if (rdvId) {
+          var mirror = document.querySelector('[data-rdv-lang-mirror="' + rdvId + '"]');
+          if (mirror) { mirror.value = target.value || ''; }
+        }
       }
     });
 

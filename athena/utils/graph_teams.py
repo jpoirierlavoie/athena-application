@@ -83,24 +83,35 @@ def _escape_multiline(text: str) -> str:
 
 
 def construire_corps_html_reunion(
-    ordre_du_jour: str, points_discussion: str = ""
+    ordre_du_jour: str, points_discussion: str = "", *, lang: str = "fr"
 ) -> str:
     """Build an escaped HTML invite body carrying the timed agenda & notice."""
+    use_en = lang == "en"
     parts: list[str] = ["<div>"]
     agenda_html = _escape_multiline(ordre_du_jour)
     if agenda_html:
-        parts.append("<p><strong>Ordre du jour minuté</strong></p>")
+        heading = "Timed agenda" if use_en else "Ordre du jour minuté"
+        parts.append(f"<p><strong>{heading}</strong></p>")
         parts.append(f"<p>{agenda_html}</p>")
     points_html = _escape_multiline(points_discussion)
     if points_html:
-        parts.append("<p><strong>Points à aborder</strong></p>")
+        heading = "Discussion points" if use_en else "Points à aborder"
+        parts.append(f"<p><strong>{heading}</strong></p>")
         parts.append(f"<p>{points_html}</p>")
-    parts.append(
-        "<hr><p><em>Avis : l'enregistrement, la transcription et la prise de notes "
-        "assistée par intelligence artificielle (Microsoft Teams) démarrent "
-        "automatiquement lors de cette rencontre ; vous pouvez demander d'y mettre "
-        "fin en tout temps en début d'appel.</em></p>"
-    )
+    if use_en:
+        notice = (
+            "Notice: recording, transcription, and AI-assisted note-taking "
+            "(Microsoft Teams) start automatically during this meeting; you may "
+            "ask to stop them at any time at the start of the call."
+        )
+    else:
+        notice = (
+            "Avis : l'enregistrement, la transcription et la prise de notes "
+            "assistée par intelligence artificielle (Microsoft Teams) démarrent "
+            "automatiquement lors de cette rencontre ; vous pouvez demander d'y mettre "
+            "fin en tout temps en début d'appel."
+        )
+    parts.append(f"<hr><p><em>{notice}</em></p>")
     parts.append("</div>")
     return "".join(parts)
 
@@ -256,6 +267,7 @@ def creer_reunion_teams(
     courriels_invites: tuple[str, ...] = (),
     points_discussion: str = "",
     transaction_id: str = "",
+    lang: str = "fr",
 ) -> dict[str, Any]:
     """Create an Outlook/Teams calendar event and apply Teams meeting options."""
     if not Config.teams_configured():
@@ -271,7 +283,7 @@ def creer_reunion_teams(
         "body": {
             "contentType": "HTML",
             "content": construire_corps_html_reunion(
-                ordre_du_jour, points_discussion=points_discussion
+                ordre_du_jour, points_discussion=points_discussion, lang=lang
             ),
         },
         "start": _utc_graph_dt(debut_utc),
@@ -324,7 +336,7 @@ def creer_reunion_teams(
                     "allowRecording": True,
                     "allowTranscription": True,
                     "recordAutomatically": True,
-                    "meetingSpokenLanguageTag": "fr-ca",
+                    "meetingSpokenLanguageTag": "en-ca" if lang == "en" else "fr-ca",
                     "lobbyBypassSettings": {
                         "scope": "organizer",
                         "isDialInBypassEnabled": False,
@@ -370,7 +382,9 @@ def modifier_reunion_teams(
     )
 
 
-def annuler_reunion_teams(graph_event_id: str, motif: str = "") -> None:
+def annuler_reunion_teams(
+    graph_event_id: str, motif: str = "", *, lang: str = "fr"
+) -> None:
     """Cancel an Outlook/Teams event (notifying attendees); 404 is a no-op."""
     if not Config.teams_configured():
         raise GraphNotConfigured(
@@ -378,10 +392,11 @@ def annuler_reunion_teams(graph_event_id: str, motif: str = "") -> None:
         )
     encoded_upn = quote(Config.BOOKINGS_JURISTE_UPN.strip(), safe="")
     encoded_id = quote(graph_event_id.strip(), safe="")
+    default_motif = "Appointment cancelled." if lang == "en" else "Rendez-vous annulé."
     try:
         graph.graph_post(
             f"/users/{encoded_upn}/events/{encoded_id}/cancel",
-            {"Comment": motif or "Rendez-vous annulé."},
+            {"Comment": motif or default_motif},
         )
     except GraphError as exc:
         if _is_not_found(exc):

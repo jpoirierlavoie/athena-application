@@ -35,6 +35,7 @@ from services import disponibilites, portail_emission as emission
 from tz import to_mtl
 from utils import courriel, graph_teams
 from utils.cabinet import cabinet_dict
+from utils.format_en import format_datetime_en, format_size_en
 from utils.format_fr import format_date_fr
 from utils.graph import GraphError, GraphNotConfigured
 from utils.logging_setup import log_bookings_event, log_portail_event
@@ -123,7 +124,9 @@ def _composer_cabinet() -> dict:
 # `_CABINET` attribute so this cannot be reintroduced by a later hand.
 
 
-def _taille_lisible(octets: int) -> str:
+def _taille_lisible(octets: int, *, lang: str = "fr") -> str:
+    if lang == "en":
+        return format_size_en(octets)
     if octets >= 1024 * 1024:
         return f"{octets / (1024 * 1024):.1f} Mo".replace(".", ",")
     if octets >= 1024:
@@ -131,7 +134,7 @@ def _taille_lisible(octets: int) -> str:
     return f"{octets} o"
 
 
-def _adresse_lignes(partie: dict) -> list[str]:
+def _adresse_lignes(partie: dict, *, lang: str = "fr") -> list[str]:
     """3-line letter address (mirror of templates/parties/_address_letter).
 
     The BLOCK is chosen by ``template_fields.selected_address`` — the one
@@ -145,14 +148,24 @@ def _adresse_lignes(partie: dict) -> list[str]:
     def champ(suffixe: str) -> str:
         return adresse.get(suffixe, "")
 
-    provinces = {
-        "QC": "Québec", "ON": "Ontario", "BC": "Colombie-Britannique",
-        "AB": "Alberta", "MB": "Manitoba", "SK": "Saskatchewan",
-        "NB": "Nouveau-Brunswick", "NS": "Nouvelle-Écosse",
-        "PE": "Île-du-Prince-Édouard", "NL": "Terre-Neuve-et-Labrador",
-        "YT": "Yukon", "NT": "Territoires du Nord-Ouest", "NU": "Nunavut",
-    }
-    pays = {"CA": "Canada", "US": "États-Unis"}
+    if lang == "en":
+        provinces = {
+            "QC": "Quebec", "ON": "Ontario", "BC": "British Columbia",
+            "AB": "Alberta", "MB": "Manitoba", "SK": "Saskatchewan",
+            "NB": "New Brunswick", "NS": "Nova Scotia",
+            "PE": "Prince Edward Island", "NL": "Newfoundland and Labrador",
+            "YT": "Yukon", "NT": "Northwest Territories", "NU": "Nunavut",
+        }
+        pays = {"CA": "Canada", "US": "United States"}
+    else:
+        provinces = {
+            "QC": "Québec", "ON": "Ontario", "BC": "Colombie-Britannique",
+            "AB": "Alberta", "MB": "Manitoba", "SK": "Saskatchewan",
+            "NB": "Nouveau-Brunswick", "NS": "Nouvelle-Écosse",
+            "PE": "Île-du-Prince-Édouard", "NL": "Terre-Neuve-et-Labrador",
+            "YT": "Yukon", "NT": "Territoires du Nord-Ouest", "NU": "Nunavut",
+        }
+        pays = {"CA": "Canada", "US": "États-Unis"}
     street, unit = champ("street"), champ("unit")
     city = champ("city")
     prov = provinces.get(champ("province").upper(), champ("province"))
@@ -175,7 +188,9 @@ def _adresse_lignes(partie: dict) -> list[str]:
     return lignes
 
 
-def _client_expediteur(invitation: dict, partie: dict | None) -> dict:
+def _client_expediteur(
+    invitation: dict, partie: dict | None, *, lang: str = "fr"
+) -> dict:
     """Build the SENDER block. With a party → full contact; else name+email."""
     courriel_client = invitation.get("email", "")
     if partie is None:
@@ -198,7 +213,7 @@ def _client_expediteur(invitation: dict, partie: dict | None) -> dict:
     return {
         "nom": display_name(partie) or invitation.get("client_name") or courriel_client,
         "organisation": organisation or "",
-        "adresse_lignes": _adresse_lignes(partie),
+        "adresse_lignes": _adresse_lignes(partie, lang=lang),
         "telephone": format_phone_display(telephone) if telephone else "",
         "courriel": partie.get("email") or courriel_client,
     }
@@ -207,15 +222,25 @@ def _client_expediteur(invitation: dict, partie: dict | None) -> dict:
 def _corps_accuse(invitation: dict, fichiers: list[dict], quand_utc: datetime,
                   partie: dict | None, dossier: dict | None) -> tuple[str, str]:
     """Render the accusé « bordereau » email. Returns (objet, corps_html)."""
+    lang = pi.langue_de(invitation)
+    use_en = lang == "en"
     display_label = invitation.get("display_label", "")
-    objet = f"Accusé de réception — {display_label}"
+    objet = (
+        f"Acknowledgment of receipt — {display_label}"
+        if use_en
+        else f"Accusé de réception — {display_label}"
+    )
     local = to_mtl(quand_utc)
-    quand = f"{format_date_fr(local.date())} à {local.strftime('%H h %M')}"
+    quand = (
+        format_datetime_en(local)
+        if use_en
+        else f"{format_date_fr(local.date())} à {local.strftime('%H h %M')}"
+    )
 
     liste = [
         {
             "nom": f.get("name") or "",
-            "taille": _taille_lisible(int(f.get("size_gcs") or 0)),
+            "taille": _taille_lisible(int(f.get("size_gcs") or 0), lang=lang),
             "sha512": (f.get("sha512") or "").upper(),
         }
         for f in fichiers
@@ -232,8 +257,9 @@ def _corps_accuse(invitation: dict, fichiers: list[dict], quand_utc: datetime,
 
     corps = render_template(
         "reception/_accuse_bordereau.html",
+        lang=lang,
         quand=quand,
-        client=_client_expediteur(invitation, partie),
+        client=_client_expediteur(invitation, partie, lang=lang),
         cabinet=_composer_cabinet(),
         file_number=file_number,
         dossier=dossier_ctx,
@@ -457,7 +483,9 @@ def _enveloppe_intake_valide(envelope: dict) -> bool:
     )
 
 
-def _corps_confirmation_intake(quand_utc: datetime) -> tuple[str, str]:
+def _corps_confirmation_intake(
+    quand_utc: datetime, *, lang: str = "fr"
+) -> tuple[str, str]:
     """Gabarit A.3 — confirmation de RÉCEPTION, jamais d'ouverture.
 
     Le libellé est juridiquement chargé : accuser réception d'un formulaire ne
@@ -466,11 +494,21 @@ def _corps_confirmation_intake(quand_utc: datetime) -> tuple[str, str]:
     n'est reprise dans le courriel — la boîte du client n'est pas le lieu où
     faire circuler les noms qu'il vient de déclarer.
     """
+    use_en = lang == "en"
     local = to_mtl(quand_utc)
-    quand = f"{format_date_fr(local.date())} à {local.strftime('%H h %M')}"
-    objet = "Confirmation de réception — formulaire d'ouverture"
+    quand = (
+        format_datetime_en(local)
+        if use_en
+        else f"{format_date_fr(local.date())} à {local.strftime('%H h %M')}"
+    )
+    objet = (
+        "Confirmation of receipt — file opening form"
+        if use_en
+        else "Confirmation de réception — formulaire d'ouverture"
+    )
     corps = render_template(
         "reception/_confirmation_intake.html",
+        lang=lang,
         quand=quand, cabinet=_composer_cabinet(),
     )
     return objet, corps
@@ -526,7 +564,9 @@ def _traiter_intake(inv_id: str, batch: str, invitation: dict) -> None:
             quand = datetime.fromisoformat(envelope.get("submitted_at") or "")
         except ValueError:
             quand = datetime.now(timezone.utc)
-        objet, corps = _corps_confirmation_intake(quand)
+        objet, corps = _corps_confirmation_intake(
+            quand, lang=pi.langue_de(invitation)
+        )
         try:
             courriel.envoyer(
                 invitation.get("email", ""), objet, corps,
@@ -592,19 +632,26 @@ def _hearing_type_for_rdv_cle(cle: str, reglages: dict | None = None) -> str:
 def _corps_rdv_email(
     gabarit: str, objet: str, inv: dict, *, slot_debut_dt: datetime | None
 ) -> tuple[str, str]:
-    quand_fr = (
-        portail_dispo.formater_jour_heure_mtl(slot_debut_dt)
-        if slot_debut_dt is not None
-        else "créneau convenu"
-    )
+    lang = pi.langue_de(inv)
+    use_en = lang == "en"
+    if slot_debut_dt is not None:
+        quand_str = (
+            format_datetime_en(to_mtl(slot_debut_dt), with_weekday=True)
+            if use_en
+            else portail_dispo.formater_jour_heure_mtl(slot_debut_dt)
+        )
+    else:
+        quand_str = "scheduled time" if use_en else "créneau convenu"
     cab = cabinet_dict()
+    default_label = "Appointment" if use_en else "Rendez-vous"
     corps = render_template(
         gabarit,
-        display_label=inv.get("display_label") or inv.get("type_rdv_libelle") or "Rendez-vous",
-        quand_fr=quand_fr,
+        lang=lang,
+        display_label=inv.get("display_label") or inv.get("type_rdv_libelle") or default_label,
+        quand_fr=quand_str,
         duree_minutes=inv.get("duree_minutes"),
         preavis_h=int(inv.get("preavis_modification_heures") or 24),
-        url_secours=f"https://{PORTAIL_HOST}/entree?i={inv['id']}",
+        url_secours=f"https://{PORTAIL_HOST}/entree?i={inv['id']}&lang={lang}",
         firm_name=cab.get("nom", ""),
         firm_phone=cab.get("telephone", ""),
         firm_email=cab.get("courriel", ""),
@@ -639,10 +686,11 @@ def _creer_audience_retenue_portail(
     slot_debut_dt: datetime,
     slot_fin_dt: datetime,
 ) -> dict:
+    lang = pi.langue_de(inv)
     type_cle = str(inv.get("type_rdv_cle") or demande.get("type_rdv_cle") or "")
     reglages = get_rendez_vous_reglages()
     htype = _hearing_type_for_rdv_cle(type_cle, reglages)
-    default_agenda = default_agenda_for_hearing_type(reglages, htype)
+    default_agenda = default_agenda_for_hearing_type(reglages, htype, lang=lang)
     raw_phone = str(demande.get("telephone") or "").strip()
     phone = format_phone_display(raw_phone) or raw_phone
     adverses = [
@@ -668,6 +716,7 @@ def _creer_audience_retenue_portail(
         "client_nom": client_nom,
         "client_email": inv.get("email", ""),
         "client_telephone": phone,
+        "client_language": lang,
         "parties_adverses": adverses,
         "sujet_client": str(demande.get("sujet") or ""),
         "teams_agenda": default_agenda,
@@ -738,11 +787,15 @@ def _traiter_rdv_demande(req_id: str, batch: str) -> None:
                 invitation_id=req_id, reason="slot_invalid",
             )
             return
+        req_lang = "en" if payload.get("langue") == "en" else "fr"
         duree = int(cfg_type.get("duree_minutes") or payload.get("duree_minutes") or 30)
         slot_fin_dt = slot_debut_dt + timedelta(minutes=duree)
         preavis_h = int(reglages.get("preavis_modification_heures") or 24)
         type_libelle = str(
-            cfg_type.get("libelle") or payload.get("type_rdv_libelle") or "Consultation"
+            (cfg_type.get("libelle_en") if req_lang == "en" else cfg_type.get("libelle"))
+            or cfg_type.get("libelle")
+            or payload.get("type_rdv_libelle")
+            or "Consultation"
         )
 
         user_errors = emission.preparer_utilisateur_portail(email)
@@ -765,6 +818,7 @@ def _traiter_rdv_demande(req_id: str, batch: str) -> None:
             slot_debut_utc=slot_debut_dt,
             slot_fin_utc=slot_fin_dt,
             preavis_modification_heures=preavis_h,
+            langue=req_lang,
         )
         if errs or inv is None:
             if "existe déjà" in "".join(errs):
@@ -773,7 +827,9 @@ def _traiter_rdv_demande(req_id: str, batch: str) -> None:
                 raise RuntimeError("portail rdv invitation create failed")
 
     if inv is not None and not (inv.get("accuses") or {}).get("verif"):
-        lien = emission.generer_lien_connexion(inv["email"], req_id)
+        lien = emission.generer_lien_connexion(
+            inv["email"], req_id, langue=pi.langue_de(inv)
+        )
         objet, corps = emission.corps_invitation_pour(inv, lien)
         lien_manuel = emission.expedier_courriel(inv["email"], objet, corps, lien, req_id)
         if lien_manuel and Config.graph_configured():
@@ -827,10 +883,16 @@ def _traiter_rdv_retenir(inv_id: str) -> None:
     disponibilites.rafraichir_disponibilites_best_effort()
     log_portail_event("rdv_creneau_retenu", invitation_id=inv_id)
     if pi.poser_accuse(inv_id, "retenu"):
+        lang = pi.langue_de(inv)
         label = inv.get("display_label") or inv.get("type_rdv_libelle") or "Consultation"
+        objet_str = (
+            f"Appointment request received — {label}"
+            if lang == "en"
+            else f"Demande de rendez-vous reçue — {label}"
+        )
         objet, corps = _corps_rdv_email(
             "reception/_accuse_rdv_public.html",
-            f"Demande de rendez-vous reçue — {label}",
+            objet_str,
             inv,
             slot_debut_dt=slot_debut_dt,
         )
@@ -891,10 +953,16 @@ def _traiter_rdv_reserver(inv_id: str, batch: str) -> None:
         disponibilites.rafraichir_disponibilites_best_effort()
         log_portail_event("rdv_creneau_retenu", invitation_id=inv_id, batch=batch)
         if pi.poser_accuse(inv_id, f"retenu_{batch}"):
+            lang = pi.langue_de(inv)
             label = inv.get("display_label") or inv.get("type_rdv_libelle") or "Consultation"
+            objet_str = (
+                f"Appointment request received — {label}"
+                if lang == "en"
+                else f"Demande de rendez-vous reçue — {label}"
+            )
             objet, corps = _corps_rdv_email(
                 "reception/_accuse_rdv_public.html",
-                f"Demande de rendez-vous reçue — {label}",
+                objet_str,
                 inv,
                 slot_debut_dt=slot_debut_dt,
             )
@@ -904,18 +972,20 @@ def _traiter_rdv_reserver(inv_id: str, batch: str) -> None:
         return
 
     # Mode « invite » : confirmation immédiate + réunion Teams + DavX5
+    lang = pi.langue_de(inv)
     agenda_blob = _read_json_blob(bucket, f"submissions/{inv_id}/agenda.json") or {}
     type_cle = str(inv.get("type_rdv_cle") or "")
     reglages = get_rendez_vous_reglages()
     htype = _hearing_type_for_rdv_cle(type_cle, reglages)
     agenda = str(agenda_blob.get("ordre_du_jour") or "").strip() or (
-        default_agenda_for_hearing_type(reglages, htype)
+        default_agenda_for_hearing_type(reglages, htype, lang=lang)
     )
     points = str(payload.get("points_discussion") or "").strip()
     dossier = get_dossier(inv["dossier_id"]) if inv.get("dossier_id") else None
     partie = get_partie(inv["partie_id"]) if inv.get("partie_id") else None
     client_nom = display_name(partie) if partie else str(inv.get("client_name") or "").strip()
-    libelle = str(inv.get("type_rdv_libelle") or inv.get("display_label") or "Rendez-vous").strip()
+    default_lib = "Appointment" if lang == "en" else "Rendez-vous"
+    libelle = str(inv.get("type_rdv_libelle") or inv.get("display_label") or default_lib).strip()
     title = f"{libelle} — {client_nom}" if client_nom else libelle
 
     join_url = ""
@@ -933,6 +1003,7 @@ def _traiter_rdv_reserver(inv_id: str, batch: str) -> None:
                 courriels_invites=(inv.get("email", ""),),
                 points_discussion=points,
                 transaction_id=f"pallas-invite-{inv_id}-{batch}",
+                lang=lang,
             )
         except (GraphError, GraphNotConfigured):
             log_bookings_event(
@@ -974,6 +1045,7 @@ def _traiter_rdv_reserver(inv_id: str, batch: str) -> None:
         "partie_id": inv.get("partie_id") or "",
         "client_nom": client_nom,
         "client_email": inv.get("email", ""),
+        "client_language": lang,
         "sujet_client": points,
     }
     created, errors = hearing_model.create_hearing(hearing_payload)
@@ -1002,9 +1074,14 @@ def _traiter_rdv_reserver(inv_id: str, batch: str) -> None:
     )
     log_portail_event("rdv_invite_confirme", invitation_id=inv_id, batch=batch)
     if pi.poser_accuse(inv_id, f"conf_{batch}"):
+        objet_str = (
+            f"Appointment confirmed — {libelle}"
+            if lang == "en"
+            else f"Rendez-vous confirmé — {libelle}"
+        )
         objet, corps = _corps_rdv_email(
             "reception/_confirmation_rdv_portail.html",
-            f"Rendez-vous confirmé — {libelle}",
+            objet_str,
             inv,
             slot_debut_dt=slot_debut_dt,
         )
@@ -1041,10 +1118,16 @@ def _traiter_rdv_reporter(inv_id: str, batch: str) -> None:
     if cur_start == new_debut_dt:
         return
 
+    lang = pi.langue_de(inv)
+    use_en = lang == "en"
     if not rdv_validation.est_modifiable_avant_preavis(inv):
         pi.mettre_a_jour_rdv(
             inv_id,
-            dernier_report_echec="Le délai minimal pour déplacer ce rendez-vous est dépassé.",
+            dernier_report_echec=(
+                "The minimum notice period to reschedule this appointment has passed."
+                if use_en
+                else "Le délai minimal pour déplacer ce rendez-vous est dépassé."
+            ),
         )
         return
 
@@ -1066,7 +1149,9 @@ def _traiter_rdv_reporter(inv_id: str, batch: str) -> None:
         pi.mettre_a_jour_rdv(
             inv_id,
             dernier_report_echec=(
-                "Ce créneau vient d'être pris. Votre rendez-vous initial est maintenu."
+                "This time slot was just taken. Your original appointment remains unchanged."
+                if use_en
+                else "Ce créneau vient d'être pris. Votre rendez-vous initial est maintenu."
             ),
         )
         log_portail_event(
@@ -1123,13 +1208,22 @@ def _traiter_rdv_reporter(inv_id: str, batch: str) -> None:
     disponibilites.rafraichir_disponibilites_best_effort()
     log_portail_event("rdv_reporte", invitation_id=inv_id, batch=batch)
     if pi.poser_accuse(inv_id, f"report_{batch}"):
-        label = inv.get("display_label") or inv.get("type_rdv_libelle") or "Rendez-vous"
+        default_label = "Appointment" if use_en else "Rendez-vous"
+        label = inv.get("display_label") or inv.get("type_rdv_libelle") or default_label
         if inv.get("etat_rdv") == "confirme":
             gabarit = "reception/_confirmation_rdv_portail.html"
-            objet = f"Rendez-vous déplacé (confirmé) — {label}"
+            objet = (
+                f"Appointment rescheduled (confirmed) — {label}"
+                if use_en
+                else f"Rendez-vous déplacé (confirmé) — {label}"
+            )
         else:
             gabarit = "reception/_accuse_rdv_public.html"
-            objet = f"Créneau mis à jour (en attente de confirmation) — {label}"
+            objet = (
+                f"Time slot updated (awaiting confirmation) — {label}"
+                if use_en
+                else f"Créneau mis à jour (en attente de confirmation) — {label}"
+            )
         objet, corps = _corps_rdv_email(
             gabarit, objet, inv, slot_debut_dt=new_debut_dt
         )
@@ -1149,10 +1243,16 @@ def _traiter_rdv_annuler(inv_id: str, batch: str) -> None:
         return
     if inv.get("etat_rdv") not in ("a_confirmer", "confirme"):
         return
+    lang = pi.langue_de(inv)
+    use_en = lang == "en"
     if not rdv_validation.est_modifiable_avant_preavis(inv):
         pi.mettre_a_jour_rdv(
             inv_id,
-            dernier_report_echec="Le délai minimal d'annulation en ligne est dépassé.",
+            dernier_report_echec=(
+                "The minimum notice period for online cancellation has passed."
+                if use_en
+                else "Le délai minimal d'annulation en ligne est dépassé."
+            ),
         )
         return
 
@@ -1168,7 +1268,12 @@ def _traiter_rdv_annuler(inv_id: str, batch: str) -> None:
                 try:
                     graph_teams.annuler_reunion_teams(
                         hearing["graph_event_id"],
-                        motif="Rendez-vous annulé par le client via le portail.",
+                        motif=(
+                            "Appointment cancelled by the client via the portal."
+                            if use_en
+                            else "Rendez-vous annulé par le client via le portail."
+                        ),
+                        lang=lang,
                     )
                 except (GraphError, GraphNotConfigured):
                     log_bookings_event(
@@ -1205,10 +1310,16 @@ def _traiter_rdv_annuler(inv_id: str, batch: str) -> None:
     disponibilites.rafraichir_disponibilites_best_effort()
     log_portail_event("rdv_annule_client", invitation_id=inv_id, batch=batch)
     if pi.poser_accuse(inv_id, f"annul_{batch or '1'}"):
-        label = inv.get("display_label") or inv.get("type_rdv_libelle") or "Rendez-vous"
+        default_label = "Appointment" if use_en else "Rendez-vous"
+        label = inv.get("display_label") or inv.get("type_rdv_libelle") or default_label
+        objet_str = (
+            f"Cancellation confirmed — {label}"
+            if use_en
+            else f"Confirmation d'annulation — {label}"
+        )
         objet, corps = _corps_rdv_email(
             "reception/_annulation_rdv_portail.html",
-            f"Confirmation d'annulation — {label}",
+            objet_str,
             inv,
             slot_debut_dt=slot_dt,
         )

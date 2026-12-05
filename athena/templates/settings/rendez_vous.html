@@ -229,13 +229,6 @@
                      class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
             </div>
             <div>
-              <label class="block text-sm text-gray-700 mb-1">Libellé affiché</label>
-              <input type="text" name="type_{{ i }}_libelle"
-                     value="{{ slot.libelle }}"
-                     placeholder="Consultation initiale"
-                     class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
-            </div>
-            <div>
               <label class="block text-sm text-gray-700 mb-1">Type d'événement Athéna</label>
               <select name="type_{{ i }}_hearing_type"
                       class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
@@ -247,6 +240,20 @@
               </select>
             </div>
             <div>
+              <label class="block text-sm text-gray-700 mb-1">Libellé affiché (FR)</label>
+              <input type="text" name="type_{{ i }}_libelle"
+                     value="{{ slot.libelle }}"
+                     placeholder="Consultation initiale"
+                     class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
+            </div>
+            <div>
+              <label class="block text-sm text-gray-700 mb-1">Libellé affiché (EN)</label>
+              <input type="text" name="type_{{ i }}_libelle_en"
+                     value="{{ slot.libelle_en or '' }}"
+                     placeholder="Initial Consultation"
+                     class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
+            </div>
+            <div>
               <label class="block text-sm text-gray-700 mb-1">Durée (minutes)</label>
               <input type="number" name="type_{{ i }}_duree_minutes"
                      value="{{ slot.duree_minutes }}"
@@ -256,10 +263,16 @@
             </div>
           </div>
           <div>
-            <label class="block text-sm text-gray-700 mb-1">Ordre du jour minuté par défaut (Teams / Facilitateur)</label>
+            <label class="block text-sm text-gray-700 mb-1">Ordre du jour minuté par défaut — Français (FR)</label>
             <textarea name="type_{{ i }}_ordre_du_jour" rows="3"
                       placeholder="1. Ouverture (5 min)&#10;2. Discussion (20 min)&#10;3. Prochaines étapes (5 min)"
                       class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none">{{ slot.ordre_du_jour }}</textarea>
+          </div>
+          <div>
+            <label class="block text-sm text-gray-700 mb-1">Ordre du jour minuté par défaut — Anglais (EN)</label>
+            <textarea name="type_{{ i }}_ordre_du_jour_en" rows="3"
+                      placeholder="1. Opening (5 min)&#10;2. Discussion (20 min)&#10;3. Next steps (5 min)"
+                      class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none">{{ slot.ordre_du_jour_en or '' }}</textarea>
           </div>
         </div>
         {% endfor %}

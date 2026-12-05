@@ -14,7 +14,8 @@
             class="w-full text-left px-3 py-2 cursor-pointer hover:bg-gray-50 text-sm"
             data-partie-id="{{ p.id }}"
             data-partie-name="{{ p.name }}"
-            data-partie-email="{{ p.email }}">
+            data-partie-email="{{ p.email }}"
+            data-partie-language="{{ p.language }}">
       <span class="font-medium text-gray-900">{{ p.name }}</span>
       <span class="text-gray-500 ml-1">{{ role_labels.get(p.role, p.role) }}</span>
       {% if p.email %}<span class="text-gray-400 text-xs ml-1">· {{ p.email }}</span>{% endif %}

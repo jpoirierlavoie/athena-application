@@ -13,6 +13,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from client.services import invitations
+from utils.format_en import WEEKDAYS_EN, format_date_en, format_datetime_en, format_time_en
 from utils.format_fr import format_date_fr
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ def lire_disponibilites() -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-def types_publics(dispo: Optional[dict]) -> list[dict]:
+def types_publics(dispo: Optional[dict], *, lang: str = "fr") -> list[dict]:
     """Return public meeting types (``cle``, ``libelle``, ``duree_minutes``)."""
     if not isinstance(dispo, dict):
         return []
@@ -66,20 +67,27 @@ def types_publics(dispo: Optional[dict]) -> list[dict]:
         if not isinstance(item, dict) or not item.get("public"):
             continue
         cle = str(item.get("cle") or "").strip()
-        libelle = str(item.get("libelle") or "").strip()
+        if lang == "en":
+            libelle = str(item.get("libelle_en") or item.get("libelle") or "").strip()
+        else:
+            libelle = str(item.get("libelle") or "").strip()
         duree = item.get("duree_minutes")
         if cle and libelle and isinstance(duree, int) and not isinstance(duree, bool):
             out.append({"cle": cle, "libelle": libelle, "duree_minutes": duree})
     return out
 
 
-def formater_heure_mtl(dt_utc: datetime) -> str:
+def formater_heure_mtl(dt_utc: datetime, *, lang: str = "fr") -> str:
     local = dt_utc.astimezone(_MTL)
+    if lang == "en":
+        return format_time_en(local)
     return local.strftime("%H h %M")
 
 
-def formater_jour_heure_mtl(dt_utc: datetime) -> str:
+def formater_jour_heure_mtl(dt_utc: datetime, *, lang: str = "fr") -> str:
     local = dt_utc.astimezone(_MTL)
+    if lang == "en":
+        return format_datetime_en(local, with_weekday=True)
     jour = format_date_fr(local.date())
     return f"{_WEEKDAY_FR[local.weekday()]} {jour} à {local.strftime('%H h %M')}"
 
@@ -90,6 +98,7 @@ def formater_creneaux_par_jour(
     *,
     now_utc: Optional[datetime] = None,
     verifier_delai_minimum: bool = True,
+    lang: str = "fr",
 ) -> list[dict]:
     """Return sorted ``[{jour_iso, jour_label, creneaux: [{utc, heure_label}]}]``."""
     if not isinstance(dispo, dict):
@@ -107,14 +116,19 @@ def formater_creneaux_par_jour(
         local = dt.astimezone(_MTL)
         jour_iso = local.date().isoformat()
         if jour_iso not in by_day:
+            if lang == "en":
+                jour_label = f"{WEEKDAYS_EN[local.weekday()]}, {format_date_en(local.date())}"
+            else:
+                jour_label = f"{_WEEKDAY_FR[local.weekday()]} {format_date_fr(local.date())}"
             by_day[jour_iso] = {
                 "jour_iso": jour_iso,
-                "jour_label": f"{_WEEKDAY_FR[local.weekday()]} {format_date_fr(local.date())}",
+                "jour_label": jour_label,
                 "creneaux": [],
             }
+        heure_label = format_time_en(local) if lang == "en" else local.strftime("%H h %M")
         by_day[jour_iso]["creneaux"].append({
             "utc": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "heure_label": local.strftime("%H h %M"),
+            "heure_label": heure_label,
         })
     return [by_day[k] for k in sorted(by_day)]
 

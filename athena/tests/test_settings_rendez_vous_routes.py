@@ -91,17 +91,21 @@ def _valid_form(**over) -> dict[str, str]:
     form.update({
         "type_0_cle": "consultation",
         "type_0_libelle": "Consultation initiale",
+        "type_0_libelle_en": "Initial consultation",
         "type_0_hearing_type": "consultation",
         "type_0_duree_minutes": "30",
         "type_0_public": "on",
         "type_0_ordre_du_jour": "1. Accueil (5 min)\n2. Situation (25 min)",
+        "type_0_ordre_du_jour_en": "1. Welcome (5 min)\n2. Background (25 min)",
     })
     for idx in range(1, 5):
         form[f"type_{idx}_cle"] = ""
         form[f"type_{idx}_libelle"] = ""
+        form[f"type_{idx}_libelle_en"] = ""
         form[f"type_{idx}_hearing_type"] = "rencontre"
         form[f"type_{idx}_duree_minutes"] = ""
         form[f"type_{idx}_ordre_du_jour"] = ""
+        form[f"type_{idx}_ordre_du_jour_en"] = ""
     form.update(over)
     return form
 
@@ -222,8 +226,10 @@ def test_post_partial_slot_refuses_200_and_preserves_submitted_values(
         battement_minutes="42",
         type_1_cle="partiel",
         type_1_libelle="",
+        type_1_libelle_en="",
         type_1_duree_minutes="45",
         type_1_ordre_du_jour="1. Point",
+        type_1_ordre_du_jour_en="1. Item",
     )
     form.pop("plage_vendredi_actif")  # unchecked Friday must stay unchecked
 

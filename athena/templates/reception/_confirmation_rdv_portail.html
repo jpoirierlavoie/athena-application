@@ -1,7 +1,29 @@
 {# Confirmation ou report confirmé d'un rendez-vous Teams (portail Lot 2). #}
 {% extends "reception/_courriel_cadre.html" %}
-{% block email_kicker %}Rendez-vous confirmé{% endblock %}
+{% set _en = (lang is defined and lang == 'en') %}
+{% block email_kicker %}{{ 'Appointment confirmed' if _en else 'Rendez-vous confirmé' }}{% endblock %}
 {% block email_body %}
+{% if _en %}
+<p style="margin: 0 0 12px 0;">Hello,</p>
+
+<p style="margin: 0 0 12px 0;">Your Microsoft Teams videoconference appointment is confirmed:</p>
+
+<div style="margin: 14px 0; padding: 12px 14px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; color: #111827;">
+  <strong>{{ display_label }}</strong><br>
+  Date and time: {{ quand_fr }}{% if duree_minutes %} ({{ duree_minutes }} minutes){% endif %}
+</div>
+
+<p style="margin: 0 0 12px 0;">The calendar invitation containing your Teams meeting link and timed agenda
+is sent separately by email.</p>
+
+<p style="margin: 0 0 12px 0; padding: 10px 12px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; font-size: 13px; color: #4B5563;"><em>Notice: recording, transcription, and AI-assisted note-taking (Microsoft
+Teams) start automatically during this meeting; you may ask to stop them at
+any time at the start of the call.</em></p>
+
+<p style="margin: 0 0 12px 0;">If you need to reschedule or cancel this appointment (at least
+{{ preavis_h }} hours before the meeting), use the secure link:
+<a href="{{ url_secours }}" style="color: #4F46E5;">{{ url_secours }}</a>.</p>
+{% else %}
 <p style="margin: 0 0 12px 0;">Bonjour,</p>
 
 <p style="margin: 0 0 12px 0;">Votre rendez-vous est confirmé en visioconférence Microsoft Teams&nbsp;:</p>
@@ -22,6 +44,7 @@ d'appel.</em></p>
 <p style="margin: 0 0 12px 0;">Si vous devez déplacer ou annuler ce rendez-vous (au moins {{ preavis_h }}&nbsp;h
 avant la rencontre), utilisez le lien sécurisé&nbsp;:
 <a href="{{ url_secours }}" style="color: #4F46E5;">{{ url_secours }}</a>.</p>
+{% endif %}
 
 {% if firm_name or firm_phone or firm_email %}
 <p style="margin: 16px 0 0 0; color: #4B5563;">

@@ -517,7 +517,7 @@ def emissions(db, monkeypatch):
 
 
 def test_intake_coche_emet_une_invitation(client, emissions):
-    r = client.post("/reception/rdv/h1/confirmer", data={"intake": "on"})
+    r = client.post("/reception/rdv/h1/confirmer", data={"intake": "on", "langue": "fr"})
     assert r.status_code == 302
     assert emissions[0]["type"] == "intake"
     assert emissions[0]["email"] == "nouveau@exemple.com"
@@ -554,7 +554,7 @@ def test_intake_non_emis_quand_la_confirmation_est_refusee(client, db,
     moved.update(title="Consultation (déplacée)", etag="e-sync")
     db.external_write("hearings/h1", moved)
     client.post("/reception/rdv/h1/confirmer",
-                data={"intake": "on", "expected_etag": "e-h1"})
+                data={"intake": "on", "expected_etag": "e-h1", "langue": "fr"})
     assert emissions == []
 
 
@@ -569,7 +569,7 @@ def test_une_panne_d_emission_n_annule_pas_la_confirmation(client, db,
         mock.Mock(side_effect=RuntimeError("graph down")),
     )
     q = _query(client.post("/reception/rdv/h1/confirmer",
-                           data={"intake": "on"}))
+                           data={"intake": "on", "langue": "fr"}))
     assert "message" in q and "erreur" not in q
     assert _stored(db)["confirmation"] == ""
 
@@ -584,7 +584,7 @@ def test_refuse_cancels_outlook_with_the_fixed_text_then_writes(
 ):
     _booking(db)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert graph == [("EVT-h1", rendez_vous.REFUS_MOTIF)]
     stored = _stored(db)
     assert stored["confirmation"] == "refusée"
@@ -603,7 +603,7 @@ def test_a_stale_refusal_never_reaches_outlook(client, db, graph):
     db.external_write("hearings/h1", moved)
     before = _stored(db)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert graph == []
     assert q["erreur"] == reception._RDV_PERIME
     assert "Outlook n'a pas été touché" in q["erreur"]
@@ -626,7 +626,7 @@ def test_after_the_cancellation_the_write_is_unconditional(
     monkeypatch.setattr(rendez_vous.graph_calendrier, "annuler_reservation",
                         cancel_while_the_sync_writes)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert "erreur" not in q
     stored = _stored(db)
     assert stored["confirmation"] == "refusée"
@@ -643,7 +643,7 @@ def test_a_local_failure_after_the_cancellation_is_a_warned_success(
     _booking(db)
     failed = _fail_hearing_commits(db)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert graph == [("EVT-h1", rendez_vous.REFUS_MOTIF)]
     assert len(failed) == 2                 # the write, then its one retry
     assert q["erreur"] == rendez_vous.REFUS_NON_INSCRIT
@@ -664,7 +664,7 @@ def test_one_retry_rescues_a_blip_after_the_cancellation(client, db, graph):
     _booking(db)
     _fail_hearing_commits(db, times=1)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert "erreur" not in q
     assert _stored(db)["confirmation"] == "refusée"
 
@@ -681,7 +681,7 @@ def test_a_graph_failure_still_refuses_with_the_manual_warning(
     monkeypatch.setattr(rendez_vous.graph_calendrier, "annuler_reservation",
                         _boom)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert q["erreur"] == rendez_vous.ANNULATION_OUTLOOK_ECHOUEE
     assert _stored(db)["confirmation"] == "refusée"
 
@@ -691,7 +691,7 @@ def test_removing_a_client_cancelled_import_does_not_call_graph(
 ):
     _booking(db, confirmation="annulée_client")
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert graph == []                      # already cancelled client-side
     assert q["message"] == "Rendez-vous refusé."
     assert _stored(db)["confirmation"] == "refusée"
@@ -722,7 +722,7 @@ def test_refusing_a_live_import_outlook_cannot_reach_says_so(
     logs = _spy_refuse_log(monkeypatch)
     _booking(db)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert calls == []
     # Red, never the green « Rendez-vous refusé. » the old code printed.
     assert "message" not in q and "erreur" in q
@@ -761,7 +761,7 @@ def test_a_confirmed_rendez_vous_is_not_refused_here(client, db, graph):
     _booking(db, confirmation="")
     before = _stored(db)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert graph == []
     assert q["erreur"] == rendez_vous.DEJA_CONFIRME_NE_SE_REFUSE_PLUS
     assert _stored(db) == before
@@ -784,7 +784,7 @@ def test_a_refusal_racing_a_confirmation_tombstones_the_event(
     monkeypatch.setattr(rendez_vous.graph_calendrier, "annuler_reservation",
                         cancel_while_confirmed_elsewhere)
     _query(client.post("/reception/rdv/h1/refuser",
-                       data={"expected_etag": "e-h1"}))
+                       data={"expected_etag": "e-h1", "langue": "fr"}))
     assert _stored(db)["confirmation"] == "refusée"
     assert db.peek("dav_sync/general/tombstones/h1") is not None
     assert _ctag(db) != "c0"
@@ -803,10 +803,10 @@ def test_without_graph_the_write_is_guarded_by_the_version(db, monkeypatch):
 
 def test_refusing_twice_writes_nothing_the_second_time(client, db, graph):
     _booking(db)
-    client.post("/reception/rdv/h1/refuser", data={"expected_etag": "e-h1"})
+    client.post("/reception/rdv/h1/refuser", data={"expected_etag": "e-h1", "langue": "fr"})
     after = _stored(db)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": after["etag"]}))
+                           data={"expected_etag": after["etag"], "langue": "fr"}))
     assert q["message"] == "Ce rendez-vous était déjà refusé."
     assert graph == [("EVT-h1", rendez_vous.REFUS_MOTIF)]   # once
     assert _stored(db) == after
@@ -814,10 +814,10 @@ def test_refusing_twice_writes_nothing_the_second_time(client, db, graph):
 
 def test_a_double_click_on_refuse_never_calls_graph_twice(client, db, graph):
     _booking(db)
-    client.post("/reception/rdv/h1/refuser", data={"expected_etag": "e-h1"})
+    client.post("/reception/rdv/h1/refuser", data={"expected_etag": "e-h1", "langue": "fr"})
     after = _stored(db)
     q = _query(client.post("/reception/rdv/h1/refuser",
-                           data={"expected_etag": "e-h1"}))
+                           data={"expected_etag": "e-h1", "langue": "fr"}))
     assert q["message"] == "Ce rendez-vous était déjà refusé."
     assert len(graph) == 1
     assert _stored(db) == after

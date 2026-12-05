@@ -4,7 +4,7 @@ Pure — no Firestore, no Flask, no models — matching :mod:`utils.format_fr`
 for English-language templates and billing notices (Lot D, feature 1i).
 """
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
 
@@ -13,10 +13,40 @@ _ENGLISH_MONTHS = (
     "July", "August", "September", "October", "November", "December",
 )
 
+WEEKDAYS_EN = (
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+)
+
 
 def format_date_en(value: date) -> str:
     """Format a date in North-American English long form (``November 24, 2026``)."""
     return f"{_ENGLISH_MONTHS[value.month - 1]} {value.day}, {value.year}"
+
+
+def format_time_en(value: datetime) -> str:
+    """Format a datetime's wall time in 12-hour Canadian English (``1:30 p.m.``)."""
+    h12 = value.hour % 12 or 12
+    meridiem = "a.m." if value.hour < 12 else "p.m."
+    return f"{h12}:{value.minute:02d} {meridiem}"
+
+
+def format_datetime_en(value: datetime, *, with_weekday: bool = False) -> str:
+    """Format a localized datetime in English (optional weekday prefix)."""
+    date_part = format_date_en(value.date())
+    time_part = format_time_en(value)
+    if with_weekday:
+        return f"{WEEKDAYS_EN[value.weekday()]}, {date_part} at {time_part}"
+    return f"{date_part} at {time_part}"
+
+
+def format_size_en(size_bytes: int) -> str:
+    """Format a byte count in English units (MB, KB, B)."""
+    n = max(0, int(size_bytes or 0))
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{round(n / 1024)} KB"
+    return f"{n} B"
 
 
 def format_cents_en(cents: Optional[int]) -> str:

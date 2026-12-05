@@ -3837,6 +3837,14 @@ TOOLS: dict[str, dict] = {
                         "confirmer seulement (défaut true) : lie le contact au courriel exact du demandeur."
                     ),
                 },
+                "language": {
+                    "type": "string",
+                    "enum": ["fr", "en"],
+                    "description": (
+                        "Langue de l'avis ou de l'invitation Teams (« fr » ou « en ») ; "
+                        "par défaut celle du contact ou de la demande."
+                    ),
+                },
                 **_expected_etag_prop(_RENDEZ_VOUS_ETAG_READERS),
                 **_write_protocol_props(),
             },

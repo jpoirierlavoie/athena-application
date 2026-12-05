@@ -19,12 +19,17 @@ from __future__ import annotations
 
 __all__ = [
     "OCCUPATION_LABELS",
+    "OCCUPATION_LABELS_EN",
     "OCCUPATIONS",
     "ORGANIZATION_LABELS",
+    "ORGANIZATION_LABELS_EN",
     "ORGANIZATION_LABEL_DEFAULT",
+    "ORGANIZATION_LABEL_DEFAULT_EN",
     "WITHOUT_EMPLOYER",
     "occupation_label",
+    "occupation_labels_for",
     "organization_label",
+    "organization_labels_for",
 ]
 
 # key → French label, in the order the forms offer them.
@@ -38,6 +43,16 @@ OCCUPATION_LABELS: dict[str, str] = {
     "au_foyer": "Au foyer",
     "autre": "Autre",
 }
+OCCUPATION_LABELS_EN: dict[str, str] = {
+    "salarie": "Employee",
+    "travailleur_autonome": "Self-employed / entrepreneur",
+    "etudiant": "Student",
+    "retraite": "Retired",
+    "sans_emploi": "Unemployed",
+    "benevole": "Volunteer",
+    "au_foyer": "Homemaker",
+    "autre": "Other",
+}
 OCCUPATIONS: tuple[str, ...] = tuple(OCCUPATION_LABELS)
 
 # What the contact's ``organization`` field names, by occupation.
@@ -49,6 +64,14 @@ ORGANIZATION_LABELS: dict[str, str] = {
 }
 ORGANIZATION_LABEL_DEFAULT = "Employeur ou organisation"
 
+ORGANIZATION_LABELS_EN: dict[str, str] = {
+    "salarie": "Employer",
+    "travailleur_autonome": "Business",
+    "etudiant": "Educational institution",
+    "benevole": "Organization",
+}
+ORGANIZATION_LABEL_DEFAULT_EN = "Employer or organization"
+
 # Occupations with no current employer: the portal hides (and blanks) its
 # employer block for them.
 WITHOUT_EMPLOYER: frozenset[str] = frozenset({"retraite", "sans_emploi", "au_foyer"})
@@ -59,6 +82,18 @@ def occupation_label(occupation: str) -> str:
     return OCCUPATION_LABELS.get(occupation or "", "")
 
 
+def occupation_labels_for(lang: str = "fr") -> dict[str, str]:
+    """Return ordered occupation labels in ``'en'`` or ``'fr'``."""
+    return OCCUPATION_LABELS_EN if lang == "en" else OCCUPATION_LABELS
+
+
 def organization_label(occupation: str) -> str:
     """What to call the ``organization`` field for *occupation*."""
     return ORGANIZATION_LABELS.get(occupation or "", ORGANIZATION_LABEL_DEFAULT)
+
+
+def organization_labels_for(lang: str = "fr") -> tuple[dict[str, str], str]:
+    """Return ``(labels_by_occupation, default_label)`` in ``'en'`` or ``'fr'``."""
+    if lang == "en":
+        return ORGANIZATION_LABELS_EN, ORGANIZATION_LABEL_DEFAULT_EN
+    return ORGANIZATION_LABELS, ORGANIZATION_LABEL_DEFAULT

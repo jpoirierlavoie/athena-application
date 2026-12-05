@@ -457,10 +457,12 @@ def _rdv_slots_from_record(rec: dict) -> list[dict]:
         slots.append({
             "cle": "",
             "libelle": "",
+            "libelle_en": "",
             "hearing_type": default_ht,
             "duree_minutes": "",
             "public": False,
             "ordre_du_jour": "",
+            "ordre_du_jour_en": "",
         })
     return slots
 
@@ -535,20 +537,24 @@ def rendez_vous_update():
     for idx in range(MAX_MEETING_TYPES):
         cle = (f.get(f"type_{idx}_cle") or "").strip()
         libelle = (f.get(f"type_{idx}_libelle") or "").strip()
+        libelle_en = (f.get(f"type_{idx}_libelle_en") or "").strip()
         htype = (f.get(f"type_{idx}_hearing_type") or "").strip()
         duree = (f.get(f"type_{idx}_duree_minutes") or "").strip()
         public = f.get(f"type_{idx}_public") == "on"
         agenda = (f.get(f"type_{idx}_ordre_du_jour") or "")
+        agenda_en = (f.get(f"type_{idx}_ordre_du_jour_en") or "")
         slot_view = {
             "cle": cle,
             "libelle": libelle,
+            "libelle_en": libelle_en,
             "hearing_type": htype,
             "duree_minutes": duree,
             "public": public,
             "ordre_du_jour": agenda,
+            "ordre_du_jour_en": agenda_en,
         }
         submitted_slots.append(slot_view)
-        if not cle and not libelle:
+        if not cle and not libelle and not libelle_en:
             continue
         types_rdv.append(dict(slot_view))
 

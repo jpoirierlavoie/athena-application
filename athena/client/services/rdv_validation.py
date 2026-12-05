@@ -10,6 +10,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from client.i18n import tr
 from utils.validators import normalize_email
 
 _MAX_NOM = 150
@@ -73,10 +74,13 @@ def valider_demande_rdv_publique(
     payload: dict,
     dispo: Optional[dict],
     now_utc: Optional[datetime] = None,
+    *,
+    lang: str = "fr",
 ) -> tuple[Optional[dict], str]:
     """Validate an anonymous public ``POST /api/rdv/demander`` submission."""
+    l = "en" if lang == "en" else "fr"
     if not isinstance(payload, dict) or not isinstance(dispo, dict):
-        return None, "Les disponibilités ne sont pas accessibles pour le moment."
+        return None, tr("rdv_err_dispo_unavailable", l)
     now = _parse_utc(now_utc) or datetime.now(timezone.utc)
 
     type_cle = str(payload.get("type_rdv_cle") or "").strip()
@@ -86,25 +90,25 @@ def valider_demande_rdv_publique(
         if isinstance(t, dict) and t.get("public")
     }
     if type_cle not in public_types:
-        return None, "Veuillez choisir un type de rendez-vous offert."
+        return None, tr("rdv_err_invalid_type", l)
     cfg = public_types[type_cle]
     duree = int(cfg.get("duree_minutes") or 30)
 
     slot_dt = _parse_utc(payload.get("slot_debut_utc"))
     if slot_dt is None or not _slot_listed(dispo, duree, slot_dt, now):
-        return None, "Ce créneau n'est plus disponible. Veuillez en choisir un autre."
+        return None, tr("rdv_err_slot_unavailable", l)
 
     nom_complet, ok = _clean_text(payload.get("nom_complet", ""), _MAX_NOM)
     if not ok or not nom_complet:
-        return None, "Veuillez indiquer votre nom complet (sans chevrons)."
+        return None, tr("rdv_err_name", l)
 
     courriel = normalize_email(str(payload.get("courriel") or ""))
     if not courriel:
-        return None, "Veuillez indiquer une adresse courriel valide."
+        return None, tr("rdv_err_email", l)
 
     telephone, ok = _clean_text(payload.get("telephone", ""), _MAX_TEL)
     if not ok or not telephone:
-        return None, "Veuillez indiquer un numéro de téléphone valide."
+        return None, tr("rdv_err_phone", l)
 
     aucune_adverse = bool(payload.get("aucune_partie_adverse"))
     raw_adverses = payload.get("parties_adverses")
@@ -117,32 +121,31 @@ def valider_demande_rdv_publique(
         raw_list = []
 
     if len(raw_list) > _MAX_ADVERSES:
-        return None, f"Maximum {_MAX_ADVERSES} parties adverses peuvent être indiquées."
+        return None, tr("rdv_err_max_adverses", l, max=_MAX_ADVERSES)
     for item in raw_list:
         clean_adv, adv_ok = _clean_text(item, _MAX_ADVERSE)
         if not adv_ok or not clean_adv:
-            return None, "Nom de partie adverse invalide ou trop long."
+            return None, tr("rdv_err_adverse_invalid", l)
         adverses.append(clean_adv)
 
     if not aucune_adverse and not adverses:
-        return None, (
-            "Veuillez nommer l'autre partie concernée (pour la vérification des "
-            "conflits d'intérêts) ou cocher « Aucune partie adverse »."
-        )
+        return None, tr("rdv_err_adverse_required", l)
     if aucune_adverse:
         adverses = []
 
     sujet, ok = _clean_text(payload.get("sujet", ""), _MAX_SUJET)
     if not ok or not sujet:
-        return None, (
-            "Veuillez indiquer brièvement le sujet général de votre demande "
-            "(maximum 300 caractères, sans renseignements confidentiels)."
-        )
+        return None, tr("rdv_err_subject", l)
 
+    libelle = (
+        str(cfg.get("libelle_en") or cfg.get("libelle") or "Consultation")
+        if l == "en"
+        else str(cfg.get("libelle") or "Consultation")
+    )
     slot_fin = slot_dt + timedelta(minutes=duree)
     return {
         "type_rdv_cle": type_cle,
-        "type_rdv_libelle": str(cfg.get("libelle") or "Consultation"),
+        "type_rdv_libelle": libelle,
         "duree_minutes": duree,
         "slot_debut_utc": slot_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "slot_fin_utc": slot_fin.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -151,6 +154,7 @@ def valider_demande_rdv_publique(
         "telephone": telephone,
         "parties_adverses": adverses,
         "sujet": sujet,
+        "langue": l,
     }, ""
 
 
@@ -159,24 +163,24 @@ def valider_reservation_rdv(
     invitation: dict,
     dispo: Optional[dict],
     now_utc: Optional[datetime] = None,
+    *,
+    lang: str = "fr",
 ) -> tuple[Optional[dict], str]:
     """Validate slot pick for an authenticated RDV invitation (invite or public re-pick)."""
+    l = "en" if lang == "en" else "fr"
     if not isinstance(payload, dict) or not isinstance(dispo, dict):
-        return None, "Les disponibilités ne sont pas accessibles pour le moment."
+        return None, tr("rdv_err_dispo_unavailable", l)
     now = _parse_utc(now_utc) or datetime.now(timezone.utc)
     duree = int(invitation.get("duree_minutes") or 30)
     slot_dt = _parse_utc(payload.get("slot_debut_utc"))
     if slot_dt is None or not _slot_listed(dispo, duree, slot_dt, now):
-        return None, "Ce créneau n'est plus disponible. Veuillez en choisir un autre."
+        return None, tr("rdv_err_slot_unavailable", l)
 
     points = ""
     if "points_discussion" in payload and payload.get("points_discussion") is not None:
         cleaned_pts, ok = _clean_text(payload.get("points_discussion"), _MAX_POINTS)
         if not ok:
-            return None, (
-                f"Les points à aborder ne doivent pas dépasser {_MAX_POINTS} "
-                "caractères ni contenir de chevrons (< ou >)."
-            )
+            return None, tr("rdv_err_points", l, max=_MAX_POINTS)
         points = cleaned_pts
 
     slot_fin = slot_dt + timedelta(minutes=duree)

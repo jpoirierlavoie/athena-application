@@ -194,10 +194,12 @@ def test_rule_1_stored_truth_never_resurrects_removed_default_type(store):
         {
             "cle": "bref",
             "libelle": "Appel bref",
+            "libelle_en": "Brief call",
             "hearing_type": "conférence",
             "duree_minutes": 15,
             "public": True,
             "ordre_du_jour": "1. Point unique (15 min)",
+            "ordre_du_jour_en": "1. Single item (15 min)",
         }
     ]
     saved, errors = m.update_rendez_vous_reglages(_valid_payload(types_rdv=only_one))
@@ -219,10 +221,12 @@ def test_rule_2_presence_gated_merge_keeps_absent_top_level_fields(store):
         {
             "cle": "suivi",
             "libelle": "Suivi",
+            "libelle_en": "Follow-up",
             "hearing_type": "rencontre",
             "duree_minutes": 45,
             "public": False,
             "ordre_du_jour": "1. Point (45 min)",
+            "ordre_du_jour_en": "1. Topic (45 min)",
         }
     ]
     _, err1 = m.update_rendez_vous_reglages(

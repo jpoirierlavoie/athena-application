@@ -146,6 +146,34 @@
     </div>
 
     <div>
+      <label class="block text-sm font-medium text-gray-700 mb-1">Langue du client <span class="text-red-500">*</span></label>
+      {% set sel_lang = form.get('langue') if form.get('langue') is not none else langue_selection %}
+      <div class="flex gap-2">
+        <label class="flex-1">
+          <input type="radio" name="langue" value="fr" class="sr-only peer"
+                 {{ 'checked' if sel_lang == 'fr' }}>
+          <div class="text-center py-2.5 text-sm font-medium rounded-lg border cursor-pointer
+                      peer-checked:bg-gray-900 peer-checked:text-white peer-checked:border-gray-900
+                      border-gray-300 text-gray-700 hover:bg-gray-50">
+            Français (FR)
+          </div>
+        </label>
+        <label class="flex-1">
+          <input type="radio" name="langue" value="en" class="sr-only peer"
+                 {{ 'checked' if sel_lang == 'en' }}>
+          <div class="text-center py-2.5 text-sm font-medium rounded-lg border cursor-pointer
+                      peer-checked:bg-gray-900 peer-checked:text-white peer-checked:border-gray-900
+                      border-gray-300 text-gray-700 hover:bg-gray-50">
+            Anglais (EN)
+          </div>
+        </label>
+      </div>
+      <p class="mt-1 text-xs text-gray-400">
+        Détermine la langue des courriels sortants et de l'affichage initial du portail.
+      </p>
+    </div>
+
+    <div>
       <label for="dossier_id" class="block text-sm font-medium text-gray-700 mb-1">Dossier</label>
       <select id="dossier_id" name="dossier_id"
               class="w-full rounded-lg border border-gray-300 px-3 py-2.5 text-sm">
@@ -190,6 +218,7 @@
 
 {% block page_scripts %}
 <script id="rdv-types-data" type="application/json">{{ rdv_types|tojson }}</script>
+<script id="dossier-langues-data" type="application/json">{{ (dossier_langues or {})|tojson }}</script>
 <script nonce="{{ csp_nonce }}">
   'use strict';
   // Sélecteur de client : remplissage par écouteur délégué (CSP — jamais de
@@ -201,6 +230,72 @@
     var champNom = document.getElementById('client_name');
     var champEmail = document.getElementById('email');
     var effacer = document.getElementById('partie-effacer');
+    var selDossier = document.getElementById('dossier_id');
+    var champLabel = document.getElementById('display_label');
+    var langRadios = document.querySelectorAll('input[name="langue"]');
+    var langDataEl = document.getElementById('dossier-langues-data');
+    var dossierLangues = {};
+    if (langDataEl) {
+      try { dossierLangues = JSON.parse(langDataEl.textContent || '{}'); } catch (e) { dossierLangues = {}; }
+    }
+
+    function selectedLang() {
+      var checked = document.querySelector('input[name="langue"]:checked');
+      return checked ? checked.value : '';
+    }
+    function setLang(val) {
+      langRadios.forEach(function (r) {
+        r.checked = Boolean(val && r.value === val);
+      });
+      syncLangDefaults();
+    }
+
+    var blocRdv = document.getElementById('bloc-rdv');
+    var selTypeRdv = document.getElementById('type_rdv_cle');
+    var inputDuree = document.getElementById('duree_minutes');
+    var inputAgenda = document.getElementById('ordre_du_jour');
+    var dataEl = document.getElementById('rdv-types-data');
+    var typesRdv = [];
+    if (dataEl) {
+      try { typesRdv = JSON.parse(dataEl.textContent || '[]'); } catch (e) { typesRdv = []; }
+    }
+
+    function agendaFor(match, lang) {
+      if (!match) { return ''; }
+      if (lang === 'en') {
+        return match.ordre_du_jour_en || match.ordre_du_jour || '';
+      }
+      return match.ordre_du_jour || '';
+    }
+
+    function syncLangDefaults() {
+      var lang = selectedLang();
+      if (champLabel && selDossier) {
+        var opt = selDossier.options[selDossier.selectedIndex];
+        var txt = opt && opt.value ? opt.textContent.split('—')[0].trim() : '';
+        if (txt) {
+          champLabel.placeholder = (lang === 'en' ? 'File ' : 'Dossier ') + txt;
+        } else {
+          champLabel.placeholder = lang === 'en' ? 'e.g. File 2026-001' : 'p. ex. Dossier 2026-001';
+        }
+      }
+      if (selTypeRdv && inputAgenda) {
+        var match = typesRdv.find(function (t) { return t.cle === selTypeRdv.value; });
+        if (match) {
+          var frAgenda = agendaFor(match, 'fr');
+          var enAgenda = agendaFor(match, 'en');
+          var cur = (inputAgenda.value || '').trim();
+          if (!cur || cur === frAgenda.trim() || cur === enAgenda.trim()) {
+            inputAgenda.value = agendaFor(match, lang || 'fr');
+          }
+        }
+      }
+    }
+
+    langRadios.forEach(function (r) {
+      r.addEventListener('change', syncLangDefaults);
+    });
+
     if (boite && recherche) {
       function afficher() {
         if (boite.children.length) { boite.classList.remove('hidden'); }
@@ -223,8 +318,10 @@
         champId.value = btn.getAttribute('data-partie-id') || '';
         var nom = btn.getAttribute('data-partie-name') || '';
         var courriel = btn.getAttribute('data-partie-email') || '';
+        var pLang = btn.getAttribute('data-partie-language') || '';
         if (nom) { champNom.value = nom; }
         if (courriel) { champEmail.value = courriel; }
+        setLang(pLang);
         recherche.value = nom;
         effacer.classList.remove('hidden');
         masquer();
@@ -235,6 +332,7 @@
         champId.value = '';
         recherche.value = '';
         effacer.classList.add('hidden');
+        setLang(selDossier && selDossier.value ? (dossierLangues[selDossier.value] || '') : '');
         masquer();
       });
 
@@ -244,14 +342,17 @@
       });
     }
 
-    var blocRdv = document.getElementById('bloc-rdv');
-    var selTypeRdv = document.getElementById('type_rdv_cle');
-    var inputDuree = document.getElementById('duree_minutes');
-    var inputAgenda = document.getElementById('ordre_du_jour');
-    var dataEl = document.getElementById('rdv-types-data');
+    if (selDossier) {
+      selDossier.addEventListener('change', function () {
+        if (!champId || !champId.value) {
+          setLang(selDossier.value ? (dossierLangues[selDossier.value] || '') : '');
+        } else {
+          syncLangDefaults();
+        }
+      });
+    }
+
     if (blocRdv && dataEl) {
-      var typesRdv = [];
-      try { typesRdv = JSON.parse(dataEl.textContent || '[]'); } catch (e) { typesRdv = []; }
       var radios = document.querySelectorAll('input[name="type"]');
       function syncBlocRdv() {
         var checked = document.querySelector('input[name="type"]:checked');
@@ -267,12 +368,13 @@
           var match = typesRdv.find(function (t) { return t.cle === cle; });
           if (!match) { return; }
           if (inputDuree && match.duree_minutes) { inputDuree.value = match.duree_minutes; }
-          if (inputAgenda && typeof match.ordre_du_jour === 'string') {
-            inputAgenda.value = match.ordre_du_jour;
+          if (inputAgenda) {
+            inputAgenda.value = agendaFor(match, selectedLang() || 'fr');
           }
         });
       }
     }
+    syncLangDefaults();
   })();
 </script>
 {% endblock %}

@@ -13,12 +13,104 @@
      fichiers     : [{nom, taille, sha512}, …]
 #}
 {% extends "reception/_courriel_cadre.html" %}
-{% block email_kicker %}Accusé de réception — Bordereau technique{% endblock %}
-{% block email_footer %}Accusé technique automatique — à conserver au dossier.{% endblock %}
+{% set _en = (lang is defined and lang == 'en') %}
+{% block email_kicker %}{{ 'Acknowledgment of receipt — Technical transmittal' if _en else 'Accusé de réception — Bordereau technique' }}{% endblock %}
+{% block email_footer %}{{ 'Automatic technical acknowledgment — keep for your records.' if _en else 'Accusé technique automatique — à conserver au dossier.' }}{% endblock %}
 {% block email_body %}
+{% if _en %}
 <div style="font-size: 12px; color: #333;">
   <div style="text-align: center; border-bottom: 2px solid #000; padding-bottom: 5px; margin-bottom: 15px;">
-    <h2 style="margin: 0; font-size: 16px;">ACCUSÉ DE RÉCEPTION / ACKNOWLEDGMENT OF RECEIPT</h2>
+    <h2 style="margin: 0; font-size: 16px;">ACKNOWLEDGMENT OF RECEIPT</h2>
+  </div>
+
+  <p style="margin: 0 0 10px 0;">We acknowledge receipt, on {{ quand }}, of the following files.</p>
+
+  <p style="font-size: 11px; color: #444; margin: 0 0 15px 0; text-align: justify;">
+    This acknowledgment confirms only the <strong>technical receipt</strong>
+    of the listed files; it does not constitute an opinion on their contents,
+    their filing in the record, or the formation or modification of a mandate.
+  </p>
+
+  <table width="100%" cellspacing="0" cellpadding="0" style="border-collapse: collapse; margin-bottom: 15px; table-layout: fixed;">
+    <tr>
+      <td style="padding-right: 10px; vertical-align: top;">
+        <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse: collapse; border: 1px solid #000;">
+          <tr style="background-color: #e0e0e0;">
+            <td style="border-bottom: 1px solid #000;"><strong>SENDER</strong></td>
+          </tr>
+          <tr>
+            <td width="50%" style="border: 1px solid #000; vertical-align: top;">
+              {{ client.nom }}<br>
+              {% if client.organisation %}<strong style="text-transform: uppercase;">{{ client.organisation }}</strong><br>{% endif %}
+              {% for ligne in client.adresse_lignes %}{{ ligne }}<br>{% endfor %}
+              {% if client.telephone %}Phone: {{ client.telephone }}<br>{% endif %}
+              {% if client.courriel %}Email: {{ client.courriel }}{% endif %}
+            </td>
+          </tr>
+        </table>
+      </td>
+      <td style="padding-left: 10px; vertical-align: top;">
+        <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse: collapse; border: 1px solid #000;">
+          <tr style="background-color: #e0e0e0;">
+            <td style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">RECIPIENT</strong></td>
+          </tr>
+          <tr>
+            <td width="50%" style="border: 1px solid #000; vertical-align: top;">
+              {{ cabinet.nom }}<br>
+              {% if cabinet.organisation %}<strong style="text-transform: uppercase;">{{ cabinet.organisation }}</strong><br>{% endif %}
+              {% for ligne in cabinet.adresse_lignes %}{{ ligne }}<br>{% endfor %}
+              {% if cabinet.telephone %}Phone: {{ cabinet.telephone }}<br>{% endif %}
+              {% if cabinet.telecopieur %}Fax: {{ cabinet.telecopieur }}<br>{% endif %}
+              {% if file_number %}Our reference: {{ file_number }}{% endif %}
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+
+  {% if dossier %}
+  <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse: collapse; margin-bottom: 15px; border: 1px solid #000;">
+    <tr style="background-color: #e0e0e0;">
+      <td colspan="2" style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">JUDICIAL FILE</strong></td>
+    </tr>
+    <tr>
+      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">File No.:</td>
+      <td style="border-bottom: 1px solid #eee;">{{ dossier.court_file_number }}</td>
+    </tr>
+    <tr>
+      <td width="30%" style="width: 30%;">Style of cause:</td>
+      <td>{{ dossier.title }}</td>
+    </tr>
+  </table>
+  {% endif %}
+
+  <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse: collapse; margin-bottom: 15px; border: 1px solid #000;">
+    <tr style="background-color: #e0e0e0;">
+      <td colspan="2" style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">TRANSMITTED FILES</strong></td>
+    </tr>
+    {% for f in fichiers %}
+    <tr>
+      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">File:</td>
+      <td style="border-bottom: 1px solid #eee; word-break: break-word;">{{ f.nom }}</td>
+    </tr>
+    <tr>
+      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">Size:</td>
+      <td style="border-bottom: 1px solid #eee;">{{ f.taille }}</td>
+    </tr>
+    <tr>
+      <td width="30%" style="width: 30%; {% if not loop.last %}border-bottom: 1px solid #000;{% endif %}">Fingerprint:</td>
+      <td style="word-break: break-all; overflow-wrap: anywhere; {% if not loop.last %}border-bottom: 1px solid #000;{% endif %}">SHA2-512: {{ f.sha512 }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+
+  <div style="font-size: 10px; color: #666; text-align: justify; border-top: 1px solid #000; padding-top: 10px;"><strong>CONFIDENTIALITY NOTICE: </strong>This document is intended solely for the individual or entity to whom it is addressed. The information contained in this document is legally privileged and confidential. If you are not the intended recipient or the person responsible for delivering it to the intended recipient, you are hereby advised that you are strictly prohibited from reading, using, copying or disseminating the contents of this document.</div>
+</div>
+{% else %}
+<div style="font-size: 12px; color: #333;">
+  <div style="text-align: center; border-bottom: 2px solid #000; padding-bottom: 5px; margin-bottom: 15px;">
+    <h2 style="margin: 0; font-size: 16px;">ACCUSÉ DE RÉCEPTION</h2>
   </div>
 
   {# ── Ligne d'accusé (date de réception) ─────────────────────────── #}
@@ -37,7 +129,7 @@
       <td style="padding-right: 10px; vertical-align: top;">
         <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse: collapse; border: 1px solid #000;">
           <tr style="background-color: #e0e0e0;">
-            <td style="border-bottom: 1px solid #000;"><strong>EXPÉDITEUR / SENDER</strong></td>
+            <td style="border-bottom: 1px solid #000;"><strong>EXPÉDITEUR</strong></td>
           </tr>
           <tr>
             <td width="50%" style="border: 1px solid #000; vertical-align: top;">
@@ -53,7 +145,7 @@
       <td style="padding-left: 10px; vertical-align: top;">
         <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse: collapse; border: 1px solid #000;">
           <tr style="background-color: #e0e0e0;">
-            <td style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">DESTINATAIRE / RECIPIENT</strong></td>
+            <td style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">DESTINATAIRE</strong></td>
           </tr>
           <tr>
             <td width="50%" style="border: 1px solid #000; vertical-align: top;">
@@ -74,14 +166,14 @@
   {% if dossier %}
   <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse: collapse; margin-bottom: 15px; border: 1px solid #000;">
     <tr style="background-color: #e0e0e0;">
-      <td colspan="2" style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">DOSSIER JUDICIAIRE / JUDICIAL FILE</strong></td>
+      <td colspan="2" style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">DOSSIER JUDICIAIRE</strong></td>
     </tr>
     <tr>
-      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">N° de dossier / File N° :</td>
+      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">N° de dossier :</td>
       <td style="border-bottom: 1px solid #eee;">{{ dossier.court_file_number }}</td>
     </tr>
     <tr>
-      <td width="30%" style="width: 30%;">Intitulé / Style :</td>
+      <td width="30%" style="width: 30%;">Intitulé :</td>
       <td>{{ dossier.title }}</td>
     </tr>
   </table>
@@ -90,25 +182,26 @@
   {# ── Fichiers transmis (un bloc par fichier) ────────────────────── #}
   <table width="100%" cellspacing="0" cellpadding="5" style="border-collapse: collapse; margin-bottom: 15px; border: 1px solid #000;">
     <tr style="background-color: #e0e0e0;">
-      <td colspan="2" style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">FICHIERS TRANSMIS / TRANSMITTED FILES</strong></td>
+      <td colspan="2" style="border-bottom: 1px solid #000;"><strong style="text-transform: uppercase;">FICHIERS TRANSMIS</strong></td>
     </tr>
     {% for f in fichiers %}
     <tr>
-      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">Fichier / File :</td>
+      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">Fichier :</td>
       <td style="border-bottom: 1px solid #eee; word-break: break-word;">{{ f.nom }}</td>
     </tr>
     <tr>
-      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">Taille / Size :</td>
+      <td width="30%" style="width: 30%; border-bottom: 1px solid #eee;">Taille :</td>
       <td style="border-bottom: 1px solid #eee;">{{ f.taille }}</td>
     </tr>
     <tr>
-      <td width="30%" style="width: 30%; {% if not loop.last %}border-bottom: 1px solid #000;{% endif %}">Empreinte / Fingerprint :</td>
+      <td width="30%" style="width: 30%; {% if not loop.last %}border-bottom: 1px solid #000;{% endif %}">Empreinte :</td>
       <td style="word-break: break-all; overflow-wrap: anywhere; {% if not loop.last %}border-bottom: 1px solid #000;{% endif %}">SHA2-512 : {{ f.sha512 }}</td>
     </tr>
     {% endfor %}
   </table>
 
   {# ── Avis de confidentialité (pied du bordereau) ────────────────── #}
-  <div style="font-size: 10px; color: #666; text-align: justify; border-top: 1px solid #000; padding-top: 10px;"><strong>AVIS DE CONFIDENTIALITÉ : </strong>Ce document est destiné uniquement à la personne ou à l'entité à qui il est adressé. L'information apparaissant dans ce document est de nature légalement privilégiée et confidentielle. Si vous n'êtes pas le destinataire visé ou la personne chargée de le remettre à son destinataire, vous êtes, par la présente, avisé que toute lecture, usage, copie ou communication du contenu de ce document est strictement interdit. / <strong>CONFIDENTIALITY NOTICE : </strong>This document is intended solely for the individual or entity to whom it is addressed. The information contained in this document is legally privileged and confidential. If you are not the intended recipient or the person responsible for delivering it to the intended recipient, you are hereby advised that you are strictly prohibited from reading, using, copying or disseminating the contents of this document.</div>
+  <div style="font-size: 10px; color: #666; text-align: justify; border-top: 1px solid #000; padding-top: 10px;"><strong>AVIS DE CONFIDENTIALITÉ : </strong>Ce document est destiné uniquement à la personne ou à l'entité à qui il est adressé. L'information apparaissant dans ce document est de nature légalement privilégiée et confidentielle. Si vous n'êtes pas le destinataire visé ou la personne chargée de le remettre à son destinataire, vous êtes, par la présente, avisé que toute lecture, usage, copie ou communication du contenu de ce document est strictement interdit.</div>
 </div>
+{% endif %}
 {% endblock %}

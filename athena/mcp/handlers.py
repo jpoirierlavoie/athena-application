@@ -9813,16 +9813,24 @@ def _decide_rendez_vous_impl(args: dict) -> dict:
             "`lier_partie` ne s'applique qu'à « confirmer ». Rien n'a été "
             "écrit."
         )
+    language = None
+    if "language" in args:
+        language = args.get("language")
+        if language not in ("fr", "en"):
+            raise ToolArgumentError(
+                "« language » : « fr » ou « en ». Rien n'a été écrit."
+            )
     existing = _read_rendez_vous(hearing_id)
     expected = str(args.get("expected_etag") or "")
     if action == "confirmer":
         written, errors, report = rendez_vous_service.confirmer(
             hearing_id, lier_partie=bool(args.get("lier_partie", True)),
             expected_etag=expected,
+            language=language,
         )
     else:
         written, errors, report = rendez_vous_service.refuser(
-            hearing_id, expected_etag=expected,
+            hearing_id, expected_etag=expected, language=language,
         )
     if errors:
         _raise_if_stale(
@@ -9922,7 +9930,7 @@ def _decide_payload(action: str, doc: dict, report: dict) -> dict:
         "graph_cancelled": graph_cancelled,
         "client_notified": client_notified,
         "cancellation_message": (
-            rendez_vous_service.REFUS_MOTIF
+            report.get("cancellation_message") or rendez_vous_service.REFUS_MOTIF
             if (graph_cancelled and not is_portail)
             else None
         ),

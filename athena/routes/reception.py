@@ -109,6 +109,12 @@ from utils import (
     storage_identity,
 )
 from utils.accuse_reception_pdf import build_accuse_reception_pdf
+from utils.client_lang import (
+    CLIENT_LANGUAGE_REQUIRED,
+    VALID_CLIENT_LANGUAGES,
+    normalize_client_language,
+    resolve_parties_client_language,
+)
 from utils.logging_setup import log_bookings_event, log_portail_event, log_unexpected
 
 logger = logging.getLogger(__name__)
@@ -879,6 +885,34 @@ def _email_du_dossier(dossier: dict) -> str:
     return ""
 
 
+def _dossier_languages_map(dossiers: list[dict]) -> dict[str, str]:
+    """Map each active dossier id to its unambiguous FR/EN client language (or '')."""
+    cache: dict[str, Optional[dict]] = {}
+    out: dict[str, str] = {}
+    for d in dossiers:
+        did = d.get("id")
+        if not did:
+            continue
+        pids = [
+            c.get("id", "")
+            for c in (d.get("clients") or [])
+            if isinstance(c, dict) and c.get("id")
+        ] or [pid for pid in (d.get("client_ids") or []) if pid]
+        parties = []
+        for pid in pids:
+            if pid not in cache:
+                cache[pid] = get_partie(pid)
+            parties.append(cache[pid])
+        out[did] = resolve_parties_client_language(parties)
+    return out
+
+
+def _langue_du_dossier(dossier: Optional[dict]) -> str:
+    if not dossier:
+        return ""
+    return _dossier_languages_map([dossier]).get(dossier.get("id", ""), "")
+
+
 def _rdv_inviter_context() -> dict:
     """Meeting types + default duration/agenda for the inviter form."""
     reglages = get_rendez_vous_reglages()
@@ -892,6 +926,9 @@ def _rdv_inviter_context() -> dict:
         "rdv_type_defaut": str(first.get("cle") or ""),
         "rdv_duree_defaut": int(first.get("duree_minutes") or 30),
         "rdv_agenda_defaut": str(first.get("ordre_du_jour") or ""),
+        "rdv_agenda_defaut_en": str(
+            first.get("ordre_du_jour_en") or first.get("ordre_du_jour") or ""
+        ),
     }
 
 
@@ -913,12 +950,24 @@ def inviter_form():
     # Déclencheur (b) : la fiche partie amène ici avec ?partie_id=, ce qui
     # préremplit le contact et, à la soumission, l'instantané non sensible.
     partie = get_partie(request.args.get("partie_id", "")) or None
+    dossiers = list_dossiers(status_filter="actif")
+    dossier_langues = _dossier_languages_map(dossiers)
+    if dossier and dossier.get("id") and dossier["id"] not in dossier_langues:
+        dossier_langues[dossier["id"]] = _langue_du_dossier(dossier)
+    if partie is not None:
+        langue_selection = normalize_client_language(partie.get("language"))
+    elif dossier is not None:
+        langue_selection = dossier_langues.get(dossier.get("id", ""), "")
+    else:
+        langue_selection = ""
     return render_template(
         "reception/inviter.html",
-        dossiers=list_dossiers(status_filter="actif"),
+        dossiers=dossiers,
         dossier=dossier,
         type_=type_,
         partie=partie,
+        dossier_langues=dossier_langues,
+        langue_selection=langue_selection,
         email_prefill=(
             (partie.get("email") or partie.get("email_work") or "") if partie
             else (_email_du_dossier(dossier) if dossier else "")
@@ -949,6 +998,7 @@ def partie_search():
     parties = list_parties(search=q)[:10]
     rows = [{"id": p["id"], "name": display_name(p),
              "email": p.get("email") or p.get("email_work") or "",
+             "language": normalize_client_language(p.get("language")),
              "role": p.get("contact_role", "")} for p in parties]
     return render_template("reception/_partie_resultats.html",
                            parties=rows, role_labels=ROLE_LABELS)
@@ -963,14 +1013,20 @@ def inviter_submit():
         type_ = "documents"
     dossier_id = f.get("dossier_id", "").strip()
     dossier = get_dossier(dossier_id) if dossier_id else None
+    langue = normalize_client_language(f.get("langue", ""))
     display_label = sanitize(f.get("display_label", ""), max_length=120).strip()
     if not display_label:
         if type_ == "intake":
-            display_label = "Ouverture de votre dossier client"
+            display_label = (
+                "Opening of your client file"
+                if langue == "en"
+                else "Ouverture de votre dossier client"
+            )
         elif type_ == "rdv":
             display_label = ""  # portail_emission fills from meeting type
         elif dossier:
-            display_label = f"Dossier {dossier.get('file_number', '')}".strip()
+            prefix_lbl = "File" if langue == "en" else "Dossier"
+            display_label = f"{prefix_lbl} {dossier.get('file_number', '')}".strip()
     defaut_jours = (
         INVITATION_INTAKE_JOURS if type_ == "intake"
         else INVITATION_DOCUMENTS_JOURS
@@ -995,6 +1051,24 @@ def inviter_submit():
         partie_id = None
     client_name = sanitize(f.get("client_name", ""), max_length=200).strip()
 
+    if langue not in VALID_CLIENT_LANGUAGES:
+        dossiers = list_dossiers(status_filter="actif")
+        return render_template(
+            "reception/inviter.html",
+            dossiers=dossiers,
+            dossier=dossier,
+            type_=type_,
+            partie=partie,
+            dossier_langues=_dossier_languages_map(dossiers),
+            langue_selection=langue,
+            email_prefill="",
+            jours_choix=_JOURS_CHOIX,
+            jours_selection=jours_fallback,
+            errors=[CLIENT_LANGUAGE_REQUIRED],
+            form=f,
+            **_rdv_inviter_context(),
+        ), 400
+
     invitation, errors, lien_manuel = emission.emettre_invitation(
         type_,
         f.get("email", ""),
@@ -1010,14 +1084,18 @@ def inviter_submit():
         type_rdv_cle=f.get("type_rdv_cle", "") if type_ == "rdv" else None,
         duree_minutes=_parse_duree(f.get("duree_minutes", "")) if type_ == "rdv" else None,
         ordre_du_jour=f.get("ordre_du_jour", "") if type_ == "rdv" else None,
+        langue=langue,
     )
     if errors:
+        dossiers = list_dossiers(status_filter="actif")
         return render_template(
             "reception/inviter.html",
-            dossiers=list_dossiers(status_filter="actif"),
+            dossiers=dossiers,
             dossier=dossier,
             type_=type_,
             partie=partie,
+            dossier_langues=_dossier_languages_map(dossiers),
+            langue_selection=langue,
             email_prefill="",
             jours_choix=_JOURS_CHOIX,
             jours_selection=jours_fallback,
@@ -2050,12 +2128,43 @@ def _erreur_rdv(errors: list[str]):
 @login_required
 def rdv_confirmer(hid: str):
     expected = edit_conflict.submitted_etag()
+    lier = request.form.get("lier") == "on"
+    wants_intake = bool(
+        Config.FEATURE_INTAKE and request.form.get("intake") == "on"
+    )
+    lang_submitted = (
+        request.form.get("langue_soumise") == "1"
+        or "langue" in request.form
+    )
+    submitted_lang = normalize_client_language(request.form.get("langue", ""))
+    existing_h = get_hearing(hid)
+    is_portail = bool(existing_h and existing_h.get("source") == "portail")
+    stored_lang = normalize_client_language(
+        (existing_h or {}).get("client_language")
+    )
+
+    if lang_submitted and submitted_lang not in ("fr", "en"):
+        if is_portail or (wants_intake and not lier):
+            return _erreur_rdv([CLIENT_LANGUAGE_REQUIRED])
+
+    if wants_intake and not lier and submitted_lang not in ("fr", "en"):
+        if stored_lang not in ("fr", "en"):
+            return _erreur_rdv([CLIENT_LANGUAGE_REQUIRED])
+
+    if lang_submitted:
+        confirmer_lang = submitted_lang
+    elif is_portail:
+        confirmer_lang = stored_lang or None
+    else:
+        confirmer_lang = None
+
     # The linked contact is matched by the SERVICE on the requester's exact
     # address; a posted partie_id (pages rendered before lot 1a) is ignored.
     hearing, errors, rapport = rendez_vous.confirmer(
-        hid, lier_partie=request.form.get("lier") == "on",
+        hid, lier_partie=lier,
         expected_etag=expected,
         teams_agenda=request.form.get("teams_agenda"),
+        language=confirmer_lang,
     )
     if errors:
         return _erreur_rdv(errors)
@@ -2073,17 +2182,27 @@ def rdv_confirmer(hid: str):
     # (CTag bumpé) : bandeau, jamais un échec. Cet envoi reste ICI — le
     # service ne l'émet jamais (services/rendez_vous.py).
     if (
-        Config.FEATURE_INTAKE
-        and request.form.get("intake") == "on"
+        wants_intake
         and not rapport["partie_liee"]
         and (hearing.get("client_email") or "").strip()
     ):
+        intake_lang = (
+            submitted_lang
+            if submitted_lang in ("fr", "en")
+            else (rapport.get("language") or stored_lang or "fr")
+        )
+        intake_label = (
+            "Opening of your client file"
+            if intake_lang == "en"
+            else "Ouverture de votre dossier client"
+        )
         try:
             _inv, erreurs, lien_manuel = emission.emettre_invitation(
                 "intake",
                 hearing["client_email"],
                 client_name=hearing.get("client_nom", ""),
-                display_label="Ouverture de votre dossier client",
+                display_label=intake_label,
+                langue=intake_lang,
             )
         except Exception:
             logger.exception("reception: intake invitation from rdv failed")
@@ -2110,7 +2229,34 @@ def rdv_refuser(hid: str):
     # page's version is checked BEFORE Graph, the write after it is
     # unconditional.
     expected = edit_conflict.submitted_etag()
-    hearing, errors, rapport = rendez_vous.refuser(hid, expected_etag=expected)
+    lang_submitted = (
+        request.form.get("langue_soumise") == "1"
+        or "langue" in request.form
+    )
+    submitted_lang = normalize_client_language(request.form.get("langue", ""))
+    if lang_submitted:
+        refuser_lang: Optional[str] = submitted_lang
+    else:
+        existing_h = get_hearing(hid)
+        stored_lang = normalize_client_language(
+            (existing_h or {}).get("client_language")
+        )
+        matched_lang = ""
+        if existing_h and str(existing_h.get("client_email") or "").strip():
+            try:
+                p = rendez_vous.partie_du_courriel(
+                    existing_h, rendez_vous.index_parties_par_courriel()
+                )
+                matched_lang = normalize_client_language((p or {}).get("language"))
+            except Exception:
+                matched_lang = ""
+        if stored_lang in ("fr", "en") or matched_lang in ("fr", "en"):
+            refuser_lang = stored_lang or matched_lang
+        else:
+            refuser_lang = ""
+    hearing, errors, rapport = rendez_vous.refuser(
+        hid, expected_etag=expected, language=refuser_lang
+    )
     if errors:
         return _erreur_rdv(errors)
     if rapport["warning"]:
@@ -2122,7 +2268,9 @@ def rdv_refuser(hid: str):
                           onglet="rdv")
     envoye_portail = False
     if rapport.get("envoyer_refus_portail") and hearing is not None:
-        envoye_portail, warn_mail = emission.envoyer_refus_rdv_portail(hearing)
+        envoye_portail, warn_mail = emission.envoyer_refus_rdv_portail(
+            hearing, lang=rapport.get("language") or None
+        )
         if warn_mail:
             return _rediriger(erreur=warn_mail, onglet="rdv")
     if envoye_portail:

@@ -1,7 +1,28 @@
 {# Accusé envoyé après vérification courriel d'une demande publique /rdv. #}
 {% extends "reception/_courriel_cadre.html" %}
-{% block email_kicker %}Demande de rendez-vous retenue{% endblock %}
+{% set _en = (lang is defined and lang == 'en') %}
+{% block email_kicker %}{{ 'Appointment request held' if _en else 'Demande de rendez-vous retenue' }}{% endblock %}
 {% block email_body %}
+{% if _en %}
+<p style="margin: 0 0 12px 0;">Hello,</p>
+
+<p style="margin: 0 0 12px 0;">Your email address has been verified and the following time slot has been
+held in your name pending review by our firm:</p>
+
+<div style="margin: 14px 0; padding: 12px 14px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; color: #111827;">
+  <strong>{{ display_label }}</strong><br>
+  Date and time: {{ quand_fr }}{% if duree_minutes %} ({{ duree_minutes }} minutes){% endif %}<br>
+  Format: Microsoft Teams videoconference
+</div>
+
+<p style="margin: 0 0 12px 0;">The firm will conduct standard conflict-of-interest checks and send you
+the Teams invitation upon confirmation. This acknowledgment does not yet
+create a mandate or a lawyer-client relationship.</p>
+
+<p style="margin: 0 0 12px 0;">To modify or cancel your request online (at least {{ preavis_h }} hours
+before the scheduled time), use your management link:
+<a href="{{ url_secours }}" style="color: #4F46E5;">{{ url_secours }}</a>.</p>
+{% else %}
 <p style="margin: 0 0 12px 0;">Bonjour,</p>
 
 <p style="margin: 0 0 12px 0;">Votre adresse courriel a bien été vérifiée et le créneau suivant a été
@@ -20,6 +41,7 @@ ne crée pas encore de mandat ni de relation avocat-client.</p>
 <p style="margin: 0 0 12px 0;">Pour modifier ou annuler votre demande en ligne (au moins {{ preavis_h }}&nbsp;h
 avant l'heure prévue), utilisez votre lien de gestion&nbsp;:
 <a href="{{ url_secours }}" style="color: #4F46E5;">{{ url_secours }}</a>.</p>
+{% endif %}
 
 {% if firm_name or firm_phone or firm_email %}
 <p style="margin: 16px 0 0 0; color: #4B5563;">

@@ -5,6 +5,7 @@
 <script nonce="{{ csp_nonce }}">
   const TITLE_SUGGESTIONS = {{ hearing_title_suggestions | tojson }};
   const TEAMS_AGENDAS = {{ teams_default_agendas | tojson }};
+  const TEAMS_AGENDAS_EN = {{ teams_default_agendas_en | tojson }};
   // First type of each forum — switching forum resets the type to it.
   const FORUM_FIRST_TYPE = {
     judiciaire: {{ valid_hearing_types_judiciaire[0] | tojson }},
@@ -25,13 +26,30 @@
        finCount: 12,
        finDate: '',
        genererTeams: {{ 'true' if generer_teams else 'false' }},
+       teamsLang: {{ (teams_lang or '') | tojson }},
        titleSuggestions: TITLE_SUGGESTIONS,
        teamsAgendas: TEAMS_AGENDAS,
+       teamsAgendasEn: TEAMS_AGENDAS_EN,
        setForum(f) {
          if (this.forum === f) return;
          this.forum = f;
          this.hearingType = FORUM_FIRST_TYPE[f];
          this.suggestTitle();
+       },
+       teamsAgendaDefaultFor(typeKey, lang) {
+         return (lang === 'en' ? this.teamsAgendasEn : this.teamsAgendas)[typeKey] || '';
+       },
+       setTeamsLang(lang) {
+         let prevLang = this.teamsLang;
+         this.teamsLang = lang;
+         let agendaEl = this.$refs.teamsAgendaInput;
+         if (!agendaEl) return;
+         let prevDefault = this.teamsAgendaDefaultFor(this.hearingType, prevLang);
+         let frDefault = this.teamsAgendaDefaultFor(this.hearingType, 'fr');
+         let enDefault = this.teamsAgendaDefaultFor(this.hearingType, 'en');
+         if (!agendaEl.value || agendaEl.value === prevDefault || agendaEl.value === frDefault || agendaEl.value === enDefault) {
+           agendaEl.value = this.teamsAgendaDefaultFor(this.hearingType, lang);
+         }
        },
        suggestTitle() {
          let el = this.$refs.titleInput;
@@ -39,8 +57,9 @@
            el.value = this.titleSuggestions[this.hearingType] || '';
          }
          let agendaEl = this.$refs.teamsAgendaInput;
-         if (agendaEl && (!agendaEl.value || agendaEl.value === this.teamsAgendas[this.oldType])) {
-           agendaEl.value = this.teamsAgendas[this.hearingType] || '';
+         let oldDefault = this.teamsAgendaDefaultFor(this.oldType, this.teamsLang);
+         if (agendaEl && (!agendaEl.value || agendaEl.value === oldDefault)) {
+           agendaEl.value = this.teamsAgendaDefaultFor(this.hearingType, this.teamsLang);
          }
          this.oldType = this.hearingType;
        },
@@ -323,6 +342,34 @@
           Générer une réunion Microsoft Teams (ordre du jour minuté et transcription)
         </label>
         <div x-show="genererTeams" style="display: none" class="space-y-3 pt-2 border-t border-gray-200">
+          <div>
+            <span class="block text-sm font-medium text-gray-700 mb-1">
+              Langue de l'invitation Teams <span class="text-red-500">*</span>
+            </span>
+            <div class="flex gap-2">
+              <label class="flex-1">
+                <input type="radio" name="teams_lang" value="fr" class="sr-only peer"
+                       x-model="teamsLang" @change="setTeamsLang('fr')">
+                <div class="text-center py-2.5 text-sm font-medium rounded-lg border cursor-pointer
+                            peer-checked:bg-gray-900 peer-checked:text-white peer-checked:border-gray-900
+                            border-gray-300 bg-white text-gray-700 hover:bg-gray-50">
+                  Français (FR)
+                </div>
+              </label>
+              <label class="flex-1">
+                <input type="radio" name="teams_lang" value="en" class="sr-only peer"
+                       x-model="teamsLang" @change="setTeamsLang('en')">
+                <div class="text-center py-2.5 text-sm font-medium rounded-lg border cursor-pointer
+                            peer-checked:bg-gray-900 peer-checked:text-white peer-checked:border-gray-900
+                            border-gray-300 bg-white text-gray-700 hover:bg-gray-50">
+                  Anglais (EN)
+                </div>
+              </label>
+            </div>
+            <p class="mt-1 text-xs text-gray-500">
+              Détermine la langue de l'invitation Outlook, de la transcription Teams et de l'annulation éventuelle.
+            </p>
+          </div>
           <div>
             <label for="teams_attendee_emails" class="block text-sm font-medium text-gray-700 mb-1">Courriels des participants à inviter</label>
             <input type="text" id="teams_attendee_emails" name="teams_attendee_emails"
