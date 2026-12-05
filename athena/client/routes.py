@@ -61,12 +61,6 @@ logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 _MAX_PORTAIL_TOKEN_AGE_SECONDS = 10 * 60
-# Réponse CONSTANTE de /api/renvoi — identique que l'invitation existe ou non,
-# soit active, ou ait épuisé son plafond de renvois (§6.3 anti-énumération).
-# Elle porte le canal de secours (D-5) précisément parce qu'elle ne peut PAS
-# dire au client que son plafond est atteint : sans cela, il attendrait un
-# courriel qui n'arrivera jamais.
-_REPONSE_RENVOI = tr("renvoi_constant_reply", "fr")
 
 # Endpoints reachable WITHOUT a session (spec §6.5). Everything else goes
 # through the guard below.

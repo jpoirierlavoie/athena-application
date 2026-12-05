@@ -68,6 +68,7 @@ _RDV_UPDATE_FIELDS = frozenset({
     "preavis_modification_heures",
     "expires_at",
     "dernier_report_echec",
+    "langue",
 })
 VALID_STATUTS = (
     "envoyée", "ouverte", "soumise", "traitée", "refusée", "révoquée",
@@ -290,6 +291,8 @@ def mettre_a_jour_rdv(inv_id: str, **fields) -> bool:
     if "statut" in maj and maj["statut"] not in VALID_STATUTS:
         return False
     if "etat_rdv" in maj and maj["etat_rdv"] not in VALID_ETATS_RDV:
+        return False
+    if "langue" in maj and maj["langue"] not in VALID_CLIENT_LANGUAGES:
         return False
     if "dernier_report_echec" in maj:
         maj["dernier_report_echec"] = sanitize(

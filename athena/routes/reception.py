@@ -91,6 +91,7 @@ from models.partie import (
     display_name,
     get_partie,
     get_partie_strict,
+    get_parties_bulk,
     list_parties,
     update_partie,
 )
@@ -887,8 +888,9 @@ def _email_du_dossier(dossier: dict) -> str:
 
 def _dossier_languages_map(dossiers: list[dict]) -> dict[str, str]:
     """Map each active dossier id to its unambiguous FR/EN client language (or '')."""
-    cache: dict[str, Optional[dict]] = {}
-    out: dict[str, str] = {}
+    per_dossier_pids: list[tuple[str, list[str]]] = []
+    unique_pids: list[str] = []
+    seen_pids: set[str] = set()
     for d in dossiers:
         did = d.get("id")
         if not did:
@@ -898,13 +900,16 @@ def _dossier_languages_map(dossiers: list[dict]) -> dict[str, str]:
             for c in (d.get("clients") or [])
             if isinstance(c, dict) and c.get("id")
         ] or [pid for pid in (d.get("client_ids") or []) if pid]
-        parties = []
+        per_dossier_pids.append((did, pids))
         for pid in pids:
-            if pid not in cache:
-                cache[pid] = get_partie(pid)
-            parties.append(cache[pid])
-        out[did] = resolve_parties_client_language(parties)
-    return out
+            if pid not in seen_pids:
+                seen_pids.add(pid)
+                unique_pids.append(pid)
+    bulk = get_parties_bulk(unique_pids) if unique_pids else {}
+    return {
+        did: resolve_parties_client_language([bulk.get(pid) for pid in pids])
+        for did, pids in per_dossier_pids
+    }
 
 
 def _langue_du_dossier(dossier: Optional[dict]) -> str:
@@ -2242,14 +2247,18 @@ def rdv_refuser(hid: str):
             (existing_h or {}).get("client_language")
         )
         matched_lang = ""
-        if existing_h and str(existing_h.get("client_email") or "").strip():
+        if (
+            existing_h
+            and existing_h.get("confirmation") == "à_confirmer"
+            and str(existing_h.get("client_email") or "").strip()
+        ):
             try:
                 p = rendez_vous.partie_du_courriel(
                     existing_h, rendez_vous.index_parties_par_courriel()
                 )
                 matched_lang = normalize_client_language((p or {}).get("language"))
-            except Exception:
-                matched_lang = ""
+            except rendez_vous.LectureImpossible:
+                return _erreur_rdv([rendez_vous.CONTACTS_ILLISIBLES])
         if stored_lang in ("fr", "en") or matched_lang in ("fr", "en"):
             refuser_lang = stored_lang or matched_lang
         else:

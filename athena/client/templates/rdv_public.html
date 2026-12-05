@@ -141,7 +141,11 @@
     }
 
     async function enTetesFetch() {
-      var h = { 'Content-Type': 'application/json', 'X-CSRFToken': jetonCsrf };
+      var h = {
+        'Content-Type': 'application/json',
+        'X-CSRFToken': jetonCsrf,
+        'X-Portail-Lang': document.documentElement.lang || 'fr'
+      };
       if (cfg.siteKey && window.firebase) {
         try {
           var t = await firebase.appCheck().getToken(false);

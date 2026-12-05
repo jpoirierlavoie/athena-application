@@ -40,15 +40,16 @@ def resolve_parties_client_language(
     """Resolve a single unambiguous FR/EN language across a dossier's clients.
 
     Returns ``'fr'`` or ``'en'`` only when at least one party is present and
-    all present parties share that same normalized FR/EN language. Returns
-    ``''`` when empty, any party lacks an FR/EN preference (including blank or
-    ``'es'``), or co-clients have mixed preferences.
+    all supplied parties share that same normalized FR/EN language. Returns
+    ``''`` when empty, any supplied party is ``None``/unreadable, any party
+    lacks an FR/EN preference (including blank or ``'es'``), or co-clients
+    have mixed preferences.
     """
     langs: set[str] = set()
     has_party = False
     for partie in parties:
         if not isinstance(partie, dict):
-            continue
+            return ""
         has_party = True
         norm = normalize_client_language(partie.get("language"))
         if not norm:

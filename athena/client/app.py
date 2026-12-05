@@ -125,6 +125,7 @@ def create_portail_app() -> Flask:
         # Registered BEFORE init_portail_security so 401/403/429 edge refusals
         # already speak the visitor's active language.
         q_lang = normalize_lang(request.args.get("lang"))
+        hdr_lang = normalize_lang(request.headers.get("X-Portail-Lang"))
         cookie_lang = normalize_lang(request.cookies.get(COOKIE_NAME))
         sess_lang = normalize_lang(session.get("lang"))
         if q_lang in VALID_LANGS:
@@ -133,6 +134,10 @@ def create_portail_app() -> Flask:
             g._persist_lang_cookie = q_lang
             if "inv_id" in session and session.get("lang") != q_lang:
                 session["lang"] = q_lang
+        elif hdr_lang in VALID_LANGS:
+            g.lang = hdr_lang
+            g._explicit_lang = True
+            g._persist_lang_cookie = ""
         elif cookie_lang in VALID_LANGS:
             g.lang = cookie_lang
             g._explicit_lang = True

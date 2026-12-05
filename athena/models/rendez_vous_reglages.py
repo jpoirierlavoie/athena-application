@@ -85,6 +85,10 @@ def _project_window(raw: object, fallback: dict) -> dict:
     }
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def _project_type(raw: dict) -> dict:
     duree = parse_strict_int(raw.get("duree_minutes"))
     cle = str(raw.get("cle") or "").strip().lower()
@@ -92,11 +96,21 @@ def _project_type(raw: dict) -> dict:
     ordre = str(raw.get("ordre_du_jour") or "").strip()
     builtin = _BUILTIN_TYPES_BY_KEY.get(cle, {})
     libelle_en = str(raw.get("libelle_en") or "").strip()
-    if not libelle_en:
-        libelle_en = str(builtin.get("libelle_en") or libelle).strip()
+    if (
+        not libelle_en
+        and builtin
+        and libelle == str(builtin.get("libelle") or "").strip()
+    ):
+        libelle_en = str(builtin.get("libelle_en") or "").strip()
     ordre_en = str(raw.get("ordre_du_jour_en") or "").strip()
-    if not ordre_en:
-        ordre_en = str(builtin.get("ordre_du_jour_en") or ordre).strip()
+    if (
+        not ordre_en
+        and builtin
+        and (duree is None or duree == builtin.get("duree_minutes"))
+        and _normalize_newlines(ordre)
+        == _normalize_newlines(str(builtin.get("ordre_du_jour") or ""))
+    ):
+        ordre_en = str(builtin.get("ordre_du_jour_en") or "").strip()
     return {
         "cle": cle,
         "libelle": libelle,
@@ -161,10 +175,6 @@ def get_rendez_vous_reglages_strict() -> dict:
 def get_rendez_vous_reglages() -> dict:
     """Fail-open reader returning the active settings or deep-copied defaults."""
     return get_rendez_vous_reglages_state()[0]
-
-
-def _normalize_newlines(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def _normalize(data: dict) -> dict:

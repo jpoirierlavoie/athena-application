@@ -33,21 +33,17 @@ with mock.patch("google.cloud.firestore.Client"):
     import routes.taches_portail as tp
     from mcp import handlers
     from models import (
-        hearing as m_hearing,
         portail_disponibilites,
         portail_invitation as pi,
         rendez_vous_reglages as m_rv,
     )
     from routes._helpers import theme_context
-    from routes.hearings import hearings_bp
-    from routes.reception import reception_bp
-    from routes.settings import settings_bp
     from services import portail_emission, rendez_vous
 
 import client.app as client_app  # noqa: E402
 from client import limiter  # noqa: E402
 from client.i18n import COOKIE_NAME, STRINGS, VALID_LANGS, js_bundle, tr  # noqa: E402
-from client.services import disponibilites, invitations as client_invitations  # noqa: E402
+from client.services import invitations as client_invitations  # noqa: E402
 from client.services import stockage, taches  # noqa: E402
 from config import Config  # noqa: E402
 from security import init_security  # noqa: E402
@@ -59,6 +55,7 @@ from utils.format_fr import format_cents_fr  # noqa: E402
 from utils.html_attr import jsattr  # noqa: E402
 from utils.icons import ms  # noqa: E402
 from utils.markdown_docx import markdown_to_safe_html  # noqa: E402
+from utils.rendez_vous_defaults import default_agenda_for_hearing_type  # noqa: E402
 from utils.validators import format_phone_display  # noqa: E402
 
 UTC = timezone.utc
@@ -128,9 +125,9 @@ def _build_main_app() -> Flask:
     app.jinja_env.globals["firebase_app_id"] = "1:2:web:3"
     app.context_processor(theme_context)
     app.context_processor(lambda: {"reception_badge": 0})
-    app.register_blueprint(hearings_bp)
-    app.register_blueprint(reception_bp)
-    app.register_blueprint(settings_bp)
+    app.register_blueprint(rh.hearings_bp)
+    app.register_blueprint(rc.reception_bp)
+    app.register_blueprint(rs.settings_bp)
     return app
 
 
@@ -982,3 +979,171 @@ def test_legacy_reglages_read_projects_en_defaults_and_save_requires_en_fields(m
     r_save = mc.post("/parametres/rendez-vous/enregistrer", data=form)
     assert r_save.status_code == 200
     assert "anglais est requis" in r_save.get_data(as_text=True)
+
+
+def test_copilot_review_regressions_tab_lang_bulk_custom_legacy_agenda_and_fail_closed(
+    portal_app, main_app, env, monkeypatch
+):
+    main_db, portail_db, bucket, _emails = env
+    now = datetime.now(UTC)
+
+    # 1. X-Portail-Lang binds API finalization to the tab's rendered language even when cookie changed
+    assert "'X-Portail-Lang': document.documentElement.lang || 'fr'" in portal_app.test_client().get("/entree").get_data(as_text=True)
+    portail_db.seed("invitations/inv-tab", {
+        "id": "inv-tab", "type": "intake", "email": "tab@ex.com",
+        "display_label": "Ouverture de dossier", "langue": "fr",
+        "statut": "envoyée", "expires_at": now + timedelta(days=5),
+    })
+    web = portal_app.test_client()
+    _portal_session(web, "inv-tab", "tab@ex.com")
+    assert '<html lang="en">' in web.get("/ouverture?lang=en").get_data(as_text=True)
+    r_tab_fin = web.post(
+        "/api/intake/finaliser",
+        headers={"X-Portail-Lang": "fr"},
+        json={
+            "nature": "physique",
+            "nom": "Lavoie",
+            "occupation": "salarie",
+            "telephone": "514-555-0123",
+            "langue": "fr",
+            "consentement": True,
+        },
+    )
+    assert r_tab_fin.status_code == 200
+    env_keys = [k for k in bucket._blobs if k.startswith("submissions/inv-tab/") and k.endswith("/envelope.json")]
+    assert len(env_keys) == 1
+    assert bucket.get_json(env_keys[0])["consentement"]["langue_texte"] == "fr"
+
+    # 2. Legacy type customized in French must NOT project stock English defaults
+    custom_legacy = m_rv.default_reglages()
+    custom_legacy["types_rdv"][0] = {
+        "cle": "consultation",
+        "libelle": "Consultation spécialisée sur mesure",
+        "hearing_type": "consultation",
+        "duree_minutes": 45,
+        "public": True,
+        "ordre_du_jour": "1. Analyse sur mesure (45 min)",
+    }
+    main_db.seed(f"{m_rv.COLLECTION}/{m_rv.DOC_ID}", custom_legacy)
+    proj, _prov = m_rv.get_rendez_vous_reglages_state()
+    assert proj["types_rdv"][0]["libelle_en"] == ""
+    assert proj["types_rdv"][0]["ordre_du_jour_en"] == ""
+    assert default_agenda_for_hearing_type(proj, "consultation", lang="en") == "1. Analyse sur mesure (45 min)"
+
+    # Restore stock settings for agenda-swap test below
+    main_db.seed(f"{m_rv.COLLECTION}/{m_rv.DOC_ID}", m_rv.default_reglages())
+
+    # 3. Unresolved/None co-client fails closed & /reception/inviter uses bulk read instead of N+1
+    assert client_lang.resolve_parties_client_language([{"language": "en"}, None]) == ""
+    main_db.seed("parties/p-b1", {"id": "p-b1", "type": "individual", "first_name": "A", "last_name": "B", "email": "ab@ex.com", "language": "en"})
+    main_db.seed("parties/p-b2", {"id": "p-b2", "type": "individual", "first_name": "C", "last_name": "D", "email": "cd@ex.com", "language": "fr"})
+    main_db.seed("dossiers/d-bulk-1", {"id": "d-bulk-1", "file_number": "2026-B1", "title": "B1", "status": "actif", "client_ids": ["p-b1"]})
+    main_db.seed("dossiers/d-bulk-2", {"id": "d-bulk-2", "file_number": "2026-B2", "title": "B2", "status": "actif", "client_ids": ["p-b1", "p-b2"]})
+
+    bulk_calls = []
+    orig_bulk = rc.get_parties_bulk
+    monkeypatch.setattr(rc, "get_parties_bulk", lambda ids: bulk_calls.append(list(ids)) or orig_bulk(ids))
+    orig_get = rc.get_partie
+    per_item_reads = []
+    monkeypatch.setattr(rc, "get_partie", lambda pid: per_item_reads.append(pid) or orig_get(pid))
+
+    mc = main_app.test_client()
+    _login_main(mc)
+    assert mc.get("/reception/inviter").status_code == 200
+    assert len(bulk_calls) == 1
+    assert set(bulk_calls[0]) >= {"p-b1", "p-b2"}
+    assert [pid for pid in per_item_reads if pid] == []
+
+    # 4 & 5. Confirming FR portal request in EN swaps untouched FR default agenda, preserves custom agenda,
+    # syncs invitation langue to EN, and keeps subsequent portal Teams cancellations in EN
+    slot_a = (now + timedelta(days=10)).replace(microsecond=0)
+    fr_default_agenda = default_agenda_for_hearing_type(m_rv.default_reglages(), "consultation", lang="fr")
+    en_default_agenda = default_agenda_for_hearing_type(m_rv.default_reglages(), "consultation", lang="en")
+    portail_db.seed("invitations/inv-swap", {
+        "id": "inv-swap", "type": "rdv", "email": "swap@ex.com",
+        "display_label": "Consultation", "langue": "fr",
+        "statut": "envoyée", "etat_rdv": "a_confirmer",
+        "hearing_id": "h-swap", "preavis_modification_heures": 24,
+        "expires_at": now + timedelta(days=30),
+        "slot_debut_utc": slot_a, "slot_fin_utc": slot_a + timedelta(minutes=30),
+    })
+    main_db.seed("hearings/h-swap", {
+        "id": "h-swap", "title": "Consultation", "hearing_type": "consultation",
+        "status": "confirmée", "source": "portail", "confirmation": "à_confirmer",
+        "start_datetime": slot_a, "end_datetime": slot_a + timedelta(minutes=30),
+        "all_day": False, "client_email": "swap@ex.com", "client_nom": "Swap Client",
+        "client_language": "fr", "teams_agenda": fr_default_agenda,
+        "portail_invitation_id": "inv-swap", "vevent_uid": "v-swap", "etag": "e-swap", "dossier_id": "",
+    })
+    teams_created = []
+    monkeypatch.setattr(
+        rendez_vous.graph_teams,
+        "creer_reunion_teams",
+        lambda **kw: teams_created.append(kw) or {
+            "graph_event_id": "EVT-SWAP",
+            "graph_ical_uid": "UID-SWAP",
+            "join_url": "https://teams.microsoft.com/l/meetup-join/swap",
+            "online_meeting_id": "OM-SWAP",
+            "options_appliquees": True,
+        },
+    )
+    w_swap, errs_swap, _rep = rendez_vous.confirmer(
+        "h-swap", lier_partie=False, expected_etag="e-swap", teams_agenda=fr_default_agenda, language="en"
+    )
+    assert errs_swap == [] and w_swap is not None
+    assert teams_created[0]["lang"] == "en"
+    assert teams_created[0]["ordre_du_jour"] == en_default_agenda
+    assert portail_db.peek("invitations/inv-swap")["langue"] == "en"
+
+    teams_cancelled = []
+    monkeypatch.setattr(
+        tp.graph_teams,
+        "annuler_reunion_teams",
+        lambda gid, motif="", lang="fr": teams_cancelled.append((gid, lang, motif)),
+    )
+    with main_app.test_request_context():
+        tp._traiter_rdv_annuler("inv-swap", "batch-swap")
+    assert teams_cancelled and teams_cancelled[0][0] == "EVT-SWAP" and teams_cancelled[0][1] == "en"
+
+    # Custom lawyer agenda is preserved even when switching language to EN
+    main_db.seed("hearings/h-custom-ag", {
+        "id": "h-custom-ag", "title": "Consultation", "hearing_type": "consultation",
+        "status": "confirmée", "source": "portail", "confirmation": "à_confirmer",
+        "start_datetime": slot_a + timedelta(days=1), "end_datetime": slot_a + timedelta(days=1, minutes=30),
+        "all_day": False, "client_email": "customag@ex.com", "client_nom": "Custom Client",
+        "client_language": "fr", "teams_agenda": fr_default_agenda,
+        "vevent_uid": "v-cag", "etag": "e-cag", "dossier_id": "",
+    })
+    _w_cag, errs_cag, _ = rendez_vous.confirmer(
+        "h-custom-ag", lier_partie=False, expected_etag="e-cag",
+        teams_agenda="1. Custom lawyer note", language="en",
+    )
+    assert errs_cag == []
+    assert teams_created[-1]["ordre_du_jour"] == "1. Custom lawyer note"
+
+    # 6. Refusal without explicit language fails closed when contact index read fails
+    main_db.seed("hearings/h-fail-contacts", {
+        "id": "h-fail-contacts", "title": "Bookings", "hearing_type": "consultation",
+        "status": "confirmée", "source": "bookings", "confirmation": "à_confirmer",
+        "start_datetime": slot_a, "end_datetime": slot_a + timedelta(hours=1),
+        "all_day": False, "graph_event_id": "EVT-FAIL",
+        "client_email": "en-client@ex.com", "client_nom": "EN Client",
+        "vevent_uid": "v-fail", "etag": "e-fail", "dossier_id": "",
+    })
+    graph_refuse_spy = mock.Mock()
+    monkeypatch.setattr(rendez_vous.graph_calendrier, "annuler_reservation", graph_refuse_spy)
+    monkeypatch.setattr(
+        rendez_vous.partie_model,
+        "index_by_email_strict",
+        mock.Mock(side_effect=RuntimeError("firestore down")),
+    )
+    from mcp.tools import ToolArgumentError
+    with pytest.raises(ToolArgumentError, match="Impossible de vérifier"):
+        handlers.decide_rendez_vous({
+            "hearing_id": "h-fail-contacts",
+            "action": "refuser",
+            "expected_etag": "e-fail",
+            "idempotency_key": "idem-fail-contacts",
+        })
+    graph_refuse_spy.assert_not_called()
+    assert main_db.peek("hearings/h-fail-contacts")["confirmation"] == "à_confirmer"

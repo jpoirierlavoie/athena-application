@@ -66,7 +66,11 @@
   const fichiers = [];  // {file, name, size, content_type, objet, url, statut, pct, motif}
 
   async function enTetesFetch() {
-    const entetes = { 'Content-Type': 'application/json', 'X-CSRFToken': jetonCsrf };
+    const entetes = {
+      'Content-Type': 'application/json',
+      'X-CSRFToken': jetonCsrf,
+      'X-Portail-Lang': document.documentElement.lang || 'fr'
+    };
     if (siteKey && window.firebase) {
       try {
         const t = await firebase.appCheck().getToken(false);
