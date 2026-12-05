@@ -29,9 +29,9 @@ os.environ.setdefault("AUTHORIZED_USER_EMAIL", "test@example.com")
 os.environ.setdefault("PORTAIL_SECRET_KEY", "test-portail-secret")
 
 import client.app as client_app  # noqa: E402
-import client.routes as routes  # noqa: E402
 from client import limiter  # noqa: E402
 from client.config import INVITATION_MAX_RENVOIS  # noqa: E402
+from client.i18n import tr  # noqa: E402
 from client.services import invitations, stockage, taches  # noqa: E402
 
 
@@ -169,14 +169,15 @@ def test_renvoi_refuse_au_dela_du_plafond_mais_repond_pareil(web, monkeypatch):
     r = _post_json(web, "/api/renvoi",
                    {"courriel": "client@exemple.com", "i": "inv1"})
     assert r.status_code == 200
-    assert r.get_json() == {"message": routes._REPONSE_RENVOI}
+    assert r.get_json() == {"message": tr("renvoi_constant_reply", "fr")}
     signale.assert_not_called()
 
 
 def test_message_de_renvoi_porte_le_canal_de_secours():
     """Le plafond étant appliqué en silence, le message constant DOIT donner
     une issue — sinon le client attend un courriel qui ne viendra jamais."""
-    assert "737-2525" in routes._REPONSE_RENVOI
+    assert "737-2525" in tr("renvoi_constant_reply", "fr")
+    assert "737-2525" in tr("renvoi_constant_reply", "en")
 
 
 # ── D-2 : ré-entrée après « soumise » ────────────────────────────────────
