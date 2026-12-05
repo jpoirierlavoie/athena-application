@@ -129,6 +129,7 @@ def _form(**over) -> dict[str, str]:
         "dossier_id": "d1",
         "dossier_display": "2026-001",
         "generer_teams": "on",
+        "teams_lang": "fr",
         "teams_attendee_emails": "client@exemple.ca",
         "teams_agenda": "1. Accueil (5 min)\n2. Fond (45 min)",
         "reminder_minutes": "1440",
@@ -381,7 +382,7 @@ def test_update_teams_hearing_to_annulee_cancels_in_graph(
     monkeypatch.setattr(
         rh.graph_teams,
         "annuler_reunion_teams",
-        lambda gid, motif="": cancelled.append((gid, motif)),
+        lambda gid, motif="", **_kw: cancelled.append((gid, motif)),
     )
 
     with caplog.at_level(logging.INFO, logger="pallas.bookings"):

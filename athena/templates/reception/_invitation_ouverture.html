@@ -19,8 +19,26 @@
      + le contexte de _invitation_pied.html
 #}
 {% extends "reception/_courriel_cadre.html" %}
-{% block email_kicker %}Ouverture de dossier{% endblock %}
+{% set _en = (lang is defined and lang == 'en') %}
+{% block email_kicker %}{{ 'File opening' if _en else 'Ouverture de dossier' }}{% endblock %}
 {% block email_body %}
+{% if _en %}
+<p style="margin: 0 0 12px 0;">Hello,</p>
+
+<p style="margin: 0 0 14px 0;">To prepare for opening your file, we invite you to complete the
+secure form:</p>
+
+<p style="margin: 16px 0;">
+  <a href="{{ lien }}" style="display: inline-block; background-color: #111827; color: #FFFFFF; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-weight: 600; font-size: 14px;">complete the opening form</a>
+</p>
+
+<p style="margin: 0 0 12px 0;">The form collects your contact information and the names of the other
+individuals or businesses involved. You can pause and resume later: your
+answers are saved.</p>
+
+<p style="margin: 0 0 12px 0;">Your information remains confidential and will only be added to your file
+after review.</p>
+{% else %}
 <p style="margin: 0 0 12px 0;">Bonjour,</p>
 
 <p style="margin: 0 0 14px 0;">Afin de préparer l'ouverture de votre dossier, nous vous invitons à remplir
@@ -36,6 +54,7 @@ plus tard : vos réponses sont conservées.</p>
 
 <p style="margin: 0 0 12px 0;">Vos renseignements demeurent confidentiels et ne seront versés à votre
 dossier qu'après examen.</p>
+{% endif %}
 
 {% include "reception/_invitation_pied.html" %}
 {% endblock %}

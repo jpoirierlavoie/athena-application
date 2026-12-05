@@ -10,8 +10,9 @@ which is what makes revocation instantaneous.
 import logging
 import os
 from datetime import timedelta
+from urllib.parse import urlencode
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, g, jsonify, render_template, request, session
 from flask_wtf.csrf import CSRFError, CSRFProtect
 
 from client import limiter, portail_bp
@@ -22,6 +23,7 @@ from client.config import (
     firebase_api_key,
     portail_secret_key,
 )
+from client.i18n import COOKIE_NAME, VALID_LANGS, js_bundle, normalize_lang, tr
 from client.security import init_portail_security
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,54 @@ def create_portail_app() -> Flask:
 
     _init_firebase(app)
 
+    @app.before_request
+    def _resolve_lang():
+        # Registered BEFORE init_portail_security so 401/403/429 edge refusals
+        # already speak the visitor's active language.
+        q_lang = normalize_lang(request.args.get("lang"))
+        hdr_lang = normalize_lang(request.headers.get("X-Portail-Lang"))
+        cookie_lang = normalize_lang(request.cookies.get(COOKIE_NAME))
+        sess_lang = normalize_lang(session.get("lang"))
+        if q_lang in VALID_LANGS:
+            g.lang = q_lang
+            g._explicit_lang = True
+            g._persist_lang_cookie = q_lang
+            if "inv_id" in session and session.get("lang") != q_lang:
+                session["lang"] = q_lang
+        elif hdr_lang in VALID_LANGS:
+            g.lang = hdr_lang
+            g._explicit_lang = True
+            g._persist_lang_cookie = ""
+        elif cookie_lang in VALID_LANGS:
+            g.lang = cookie_lang
+            g._explicit_lang = True
+            g._persist_lang_cookie = ""
+        elif sess_lang in VALID_LANGS:
+            g.lang = sess_lang
+            g._explicit_lang = False
+            g._persist_lang_cookie = ""
+        else:
+            g.lang = "fr"
+            g._explicit_lang = False
+            g._persist_lang_cookie = ""
+
+    @app.after_request
+    def _persist_lang(response):
+        lang_val = getattr(g, "_persist_lang_cookie", "")
+        if lang_val in VALID_LANGS:
+            response.set_cookie(
+                COOKIE_NAME,
+                lang_val,
+                max_age=365 * 86400,
+                httponly=True,
+                samesite="Lax",
+                secure=(
+                    app.config.get("ENV") == "production"
+                    or request.is_secure
+                ),
+            )
+        return response
+
     init_portail_security(app)
     csrf.init_app(app)
     limiter.init_app(app)
@@ -125,6 +175,19 @@ def create_portail_app() -> Flask:
     from client import routes  # noqa: F401 — routes attach to portail_bp
 
     app.register_blueprint(portail_bp)
+
+    def _lang_switch_url(target_lang: str) -> str:
+        lang_val = "en" if target_lang == "en" else "fr"
+        pairs: list[tuple[str, str]] = []
+        for k, vals in request.args.lists():
+            if k == "lang":
+                continue
+            for v in vals:
+                pairs.append((k, v))
+        pairs.append(("lang", lang_val))
+        qs = urlencode(pairs)
+        path = request.path or "/"
+        return f"{path}?{qs}" if qs else path
 
     @app.context_processor
     def _inject_firm() -> dict:
@@ -150,9 +213,13 @@ def create_portail_app() -> Flask:
         return {
             "firm_name": os.environ.get("FIRM_NAME", ""),
             "firm_phone": os.environ.get("FIRM_PHONE", ""),
+            "lang": getattr(g, "lang", "fr"),
+            "t": lambda key, **kw: tr(key, getattr(g, "lang", "fr"), **kw),
+            "js_bundle": lambda page: js_bundle(page, getattr(g, "lang", "fr")),
+            "lang_switch_url": _lang_switch_url,
         }
 
-    # ── Error handlers (generic French, JSON on /api/*) ──────────────────
+    # ── Error handlers (localized FR/EN, JSON on /api/*) ─────────────────
 
     def _api_or_page(message: str, code: int):
         if request.path.startswith("/api/") or request.path == "/session":
@@ -161,15 +228,15 @@ def create_portail_app() -> Flask:
 
     @app.errorhandler(404)
     def _not_found(e):
-        return _api_or_page("Page introuvable.", 404)
+        return _api_or_page(tr("err_not_found", getattr(g, "lang", "fr")), 404)
 
     @app.errorhandler(413)
     def _too_large(e):
-        return _api_or_page("Requête trop volumineuse.", 413)
+        return _api_or_page(tr("err_too_large", getattr(g, "lang", "fr")), 413)
 
     @app.errorhandler(CSRFError)
     def _csrf(e):
-        return _api_or_page("Session invalide. Rechargez la page.", 400)
+        return _api_or_page(tr("err_csrf", getattr(g, "lang", "fr")), 400)
 
     # 401/403/429/503 previously fell through to Werkzeug's HTML body, so the
     # portal's fetch() got un-parseable HTML, `rep.json()` threw, and the
@@ -178,29 +245,32 @@ def create_portail_app() -> Flask:
     # what changes is that the browser can read a status at all.
     @app.errorhandler(401)
     def _unauthorized(e):
-        return _api_or_page("Invitation invalide ou expirée.", 401)
+        return _api_or_page(
+            tr("err_invalid_or_expired", getattr(g, "lang", "fr")), 401
+        )
 
     @app.errorhandler(403)
     def _forbidden(e):
-        return _api_or_page("Invitation invalide ou expirée.", 403)
+        return _api_or_page(
+            tr("err_invalid_or_expired", getattr(g, "lang", "fr")), 403
+        )
 
     @app.errorhandler(429)
     def _too_many(e):
         return _api_or_page(
-            "Trop de demandes. Réessayez dans un moment.", 429
+            tr("err_too_many", getattr(g, "lang", "fr")), 429
         )
 
     @app.errorhandler(503)
     def _unavailable(e):
         return _api_or_page(
-            "Service momentanément indisponible. Réessayez dans un instant.",
-            503,
+            tr("err_unavailable", getattr(g, "lang", "fr")), 503
         )
 
     @app.errorhandler(500)
     def _server_error(e):
         from utils.logging_setup import log_unexpected
         log_unexpected("portal unhandled exception", exc_info=True)
-        return _api_or_page("Une erreur est survenue. Réessayez.", 500)
+        return _api_or_page(tr("err_server", getattr(g, "lang", "fr")), 500)
 
     return app

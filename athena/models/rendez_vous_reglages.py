@@ -22,6 +22,7 @@ from security import sanitize
 from utils.logging_setup import log_unexpected
 from utils.rendez_vous_defaults import (
     AGENDA_MAX,
+    DEFAULT_MEETING_TYPES,
     DURATION_MAX,
     DURATION_MIN,
     EDITABLE_FIELDS,
@@ -43,6 +44,9 @@ COLLECTION = "settings"
 DOC_ID = "rendez_vous"
 
 _FIELDS: tuple[str, ...] = EDITABLE_FIELDS
+_BUILTIN_TYPES_BY_KEY: dict[str, dict[str, object]] = {
+    str(item["cle"]): item for item in DEFAULT_MEETING_TYPES
+}
 
 _NUMERIC_LABELS: dict[str, str] = {
     "battement_minutes": "Battement entre rendez-vous (minutes)",
@@ -81,15 +85,41 @@ def _project_window(raw: object, fallback: dict) -> dict:
     }
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def _project_type(raw: dict) -> dict:
     duree = parse_strict_int(raw.get("duree_minutes"))
+    cle = str(raw.get("cle") or "").strip().lower()
+    libelle = str(raw.get("libelle") or "").strip()
+    ordre = str(raw.get("ordre_du_jour") or "").strip()
+    builtin = _BUILTIN_TYPES_BY_KEY.get(cle, {})
+    libelle_en = str(raw.get("libelle_en") or "").strip()
+    if (
+        not libelle_en
+        and builtin
+        and libelle == str(builtin.get("libelle") or "").strip()
+    ):
+        libelle_en = str(builtin.get("libelle_en") or "").strip()
+    ordre_en = str(raw.get("ordre_du_jour_en") or "").strip()
+    if (
+        not ordre_en
+        and builtin
+        and (duree is None or duree == builtin.get("duree_minutes"))
+        and _normalize_newlines(ordre)
+        == _normalize_newlines(str(builtin.get("ordre_du_jour") or ""))
+    ):
+        ordre_en = str(builtin.get("ordre_du_jour_en") or "").strip()
     return {
-        "cle": str(raw.get("cle") or "").strip().lower(),
-        "libelle": str(raw.get("libelle") or "").strip(),
+        "cle": cle,
+        "libelle": libelle,
+        "libelle_en": libelle_en,
         "hearing_type": str(raw.get("hearing_type") or "").strip(),
         "duree_minutes": duree if duree is not None else 30,
         "public": parse_bool(raw.get("public")),
-        "ordre_du_jour": str(raw.get("ordre_du_jour") or "").strip(),
+        "ordre_du_jour": ordre,
+        "ordre_du_jour_en": ordre_en,
     }
 
 
@@ -147,10 +177,6 @@ def get_rendez_vous_reglages() -> dict:
     return get_rendez_vous_reglages_state()[0]
 
 
-def _normalize_newlines(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
-
-
 def _normalize(data: dict) -> dict:
     """Normalize IN PLACE, strictly presence-gated on top-level keys."""
     for key in NUMERIC_FIELDS:
@@ -181,11 +207,15 @@ def _normalize(data: dict) -> dict:
             normalized_types.append({
                 "cle": str(raw_item.get("cle") or "").strip().lower(),
                 "libelle": str(raw_item.get("libelle") or "").strip(),
+                "libelle_en": str(raw_item.get("libelle_en") or "").strip(),
                 "hearing_type": str(raw_item.get("hearing_type") or "").strip(),
                 "duree_minutes": parse_strict_int(raw_item.get("duree_minutes")),
                 "public": parse_bool(raw_item.get("public")),
                 "ordre_du_jour": _normalize_newlines(
                     str(raw_item.get("ordre_du_jour") or "")
+                ),
+                "ordre_du_jour_en": _normalize_newlines(
+                    str(raw_item.get("ordre_du_jour_en") or "")
                 ),
             })
         data["types_rdv"] = normalized_types
@@ -278,9 +308,11 @@ def _validate(data: dict) -> list[str]:
                 continue
             cle = item.get("cle", "")
             libelle = item.get("libelle", "")
+            libelle_en = item.get("libelle_en", "")
             htype = item.get("hearing_type", "")
             duree = item.get("duree_minutes")
             agenda = item.get("ordre_du_jour", "")
+            agenda_en = item.get("ordre_du_jour_en", "")
 
             if not is_valid_type_key(cle):
                 errors.append(
@@ -297,6 +329,14 @@ def _validate(data: dict) -> list[str]:
             elif _sanitize_altered(libelle, TYPE_LABEL_MAX):
                 errors.append(
                     f"Type #{idx} : le libellé contient des chevrons (< ou >) "
+                    f"ou dépasse {TYPE_LABEL_MAX} caractères."
+                )
+
+            if not libelle_en:
+                errors.append(f"Type #{idx} : le libellé en anglais est requis.")
+            elif _sanitize_altered(libelle_en, TYPE_LABEL_MAX):
+                errors.append(
+                    f"Type #{idx} : le libellé en anglais contient des chevrons (< ou >) "
                     f"ou dépasse {TYPE_LABEL_MAX} caractères."
                 )
 
@@ -323,6 +363,14 @@ def _validate(data: dict) -> list[str]:
                     f"ou dépasse {AGENDA_MAX} caractères."
                 )
 
+            if not agenda_en:
+                errors.append(f"Type #{idx} : l'ordre du jour minuté en anglais est requis.")
+            elif _sanitize_altered(agenda_en, AGENDA_MAX):
+                errors.append(
+                    f"Type #{idx} : l'ordre du jour minuté en anglais contient des chevrons (< ou >) "
+                    f"ou dépasse {AGENDA_MAX} caractères."
+                )
+
     return errors
 
 
@@ -334,10 +382,12 @@ def _sanitize_data(data: dict) -> dict:
             {
                 "cle": item["cle"],
                 "libelle": sanitize(item["libelle"], max_length=TYPE_LABEL_MAX),
+                "libelle_en": sanitize(item["libelle_en"], max_length=TYPE_LABEL_MAX),
                 "hearing_type": item["hearing_type"],
                 "duree_minutes": item["duree_minutes"],
                 "public": bool(item["public"]),
                 "ordre_du_jour": sanitize(item["ordre_du_jour"], max_length=AGENDA_MAX),
+                "ordre_du_jour_en": sanitize(item["ordre_du_jour_en"], max_length=AGENDA_MAX),
             }
             for item in out["types_rdv"]
         ]

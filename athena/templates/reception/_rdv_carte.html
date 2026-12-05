@@ -98,6 +98,22 @@
                   class="mt-2 w-full rounded-lg border border-gray-300 px-2.5 py-2 text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-indigo-500">{{ h.teams_agenda }}</textarea>
       </details>
       {% endif %}
+      <div class="flex flex-wrap items-center gap-3 text-xs text-gray-600">
+        <input type="hidden" name="langue_soumise" value="1">
+        <span class="font-medium text-gray-700">Langue du client&nbsp;:</span>
+        <label class="inline-flex items-center gap-1 cursor-pointer">
+          <input type="radio" name="langue" value="fr" data-rdv-lang-radio="{{ h.id }}"
+                 {{ 'checked' if h._default_lang == 'fr' }}
+                 class="text-indigo-600 focus:ring-indigo-500">
+          FR
+        </label>
+        <label class="inline-flex items-center gap-1 cursor-pointer">
+          <input type="radio" name="langue" value="en" data-rdv-lang-radio="{{ h.id }}"
+                 {{ 'checked' if h._default_lang == 'en' }}
+                 class="text-indigo-600 focus:ring-indigo-500">
+          EN
+        </label>
+      </div>
       <div class="flex flex-wrap items-center gap-3">
       {% if h._partie_id %}
       <label class="flex items-center gap-1.5 text-xs text-gray-600">
@@ -120,6 +136,10 @@
           data-confirm="{{ 'Retirer ce rendez-vous de la réception ?' if annule else 'Refuser ce rendez-vous ? Le client sera prévenu.' }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       {% if onglet is defined and onglet %}<input type="hidden" name="onglet" value="{{ onglet }}">{% endif %}
+      {% if not annule %}
+      <input type="hidden" name="langue_soumise" value="1">
+      <input type="hidden" name="langue" data-rdv-lang-mirror="{{ h.id }}" value="{{ h._default_lang or '' }}">
+      {% endif %}
       {{ etag_field(h) }}
       <button type="submit" class="text-xs font-medium text-red-600 hover:text-red-500">
         {{ "Retirer" if annule else "Refuser" }}

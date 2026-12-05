@@ -1,26 +1,24 @@
 {% extends "base.html" %}
-{% block title %}Transmission de documents — Portail sécurisé{% endblock %}
+{% block title %}{{ t('docs_page_title') }} — {{ t('portal_title') }}{% endblock %}
 
 {% block content %}
 <div class="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
   <h2 class="text-xs font-medium text-gray-500 uppercase tracking-wider mb-1">
-    Transmission de documents
+    {{ t('docs_heading') }}
   </h2>
   <p class="text-lg font-semibold text-gray-900 mb-4">{{ invitation.display_label }}</p>
 
   <div class="text-xs text-gray-500 space-y-1 mb-5">
-    <p>Formats admis : PDF, images (JPEG, PNG, HEIC, TIFF), documents Office,
-       texte, courriels (EML, MSG), archives ZIP, audio et vidéo.
-       Taille maximale : {{ max_file_mb }} Mo par fichier.</p>
-    <p>Il vous reste {{ fichiers_restants }} fichier(s) pour cette transmission.</p>
-    <p class="text-amber-700 font-medium">Ce lien est strictement personnel et ne doit pas être transféré.</p>
+    <p>{{ t('docs_formats_notice', max_mb=max_file_mb) }}</p>
+    <p>{{ t('docs_remaining', count=fichiers_restants) }}</p>
+    <p class="text-amber-700 font-medium">{{ t('docs_personal_warning') }}</p>
   </div>
 
   <div id="zone-depot"
        class="border-2 border-dashed border-gray-300 rounded-xl p-8 text-center cursor-pointer hover:border-gray-400">
-    <p class="text-sm text-gray-600">Glissez-déposez vos fichiers ici</p>
-    <p class="text-xs text-gray-400 mt-1">ou</p>
-    <span class="mt-2 inline-block text-sm font-medium text-indigo-600">choisissez des fichiers</span>
+    <p class="text-sm text-gray-600">{{ t('docs_drop_prompt') }}</p>
+    <p class="text-xs text-gray-400 mt-1">{{ t('docs_or') }}</p>
+    <span class="mt-2 inline-block text-sm font-medium text-indigo-600">{{ t('docs_choose_files') }}</span>
     <input id="champ-fichiers" type="file" multiple class="hidden">
   </div>
 
@@ -31,7 +29,7 @@
   <button id="btn-soumettre" type="button" disabled
           class="mt-6 w-full bg-gray-900 text-white rounded-lg px-4 py-2.5 text-sm font-medium
                  hover:bg-gray-800 disabled:opacity-50">
-    Soumettre la transmission
+    {{ t('docs_submit') }}
   </button>
 </div>
 {% endblock %}
@@ -41,8 +39,10 @@
 <script src="{{ url_for('static', filename='vendor/firebase-app-compat-10.12.2.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/firebase-app-check-compat-10.12.2.js') }}"></script>
 {% endif %}
+<script id="i18n-strings" type="application/json">{{ js_bundle('documents')|tojson }}</script>
 <script nonce="{{ csp_nonce }}">
   'use strict';
+  const I18N = JSON.parse((document.getElementById('i18n-strings') || {}).textContent || '{}');
   // ── Téléverseur reprenable GCS, sans dépendance (spec §7.3) ────────────
   // Les octets partent du navigateur DIRECTEMENT vers la session GCS
   // (storage.googleapis.com, autorisée par connect-src) — jamais par le
@@ -66,7 +66,11 @@
   const fichiers = [];  // {file, name, size, content_type, objet, url, statut, pct, motif}
 
   async function enTetesFetch() {
-    const entetes = { 'Content-Type': 'application/json', 'X-CSRFToken': jetonCsrf };
+    const entetes = {
+      'Content-Type': 'application/json',
+      'X-CSRFToken': jetonCsrf,
+      'X-Portail-Lang': document.documentElement.lang || 'fr'
+    };
     if (siteKey && window.firebase) {
       try {
         const t = await firebase.appCheck().getToken(false);
@@ -77,9 +81,9 @@
   }
 
   function tailleLisible(octets) {
-    if (octets >= 1024 * 1024) { return (octets / (1024 * 1024)).toFixed(1) + ' Mo'; }
-    if (octets >= 1024) { return Math.round(octets / 1024) + ' ko'; }
-    return octets + ' o';
+    if (octets >= 1024 * 1024) { return (octets / (1024 * 1024)).toFixed(1) + ' ' + I18N.unit_mb; }
+    if (octets >= 1024) { return Math.round(octets / 1024) + ' ' + I18N.unit_kb; }
+    return octets + ' ' + I18N.unit_b;
   }
 
   // Rendu 100 % DOM (jamais innerHTML avec un nom de fichier — XSS) ; la
@@ -101,10 +105,12 @@
       etat.className = 'text-xs whitespace-nowrap ' + (
         f.statut === 'reçu' ? 'text-green-700' :
         f.statut === 'rejeté' ? 'text-red-600' : 'text-gray-500');
+      const statutLabel =
+        f.statut === 'reçu' ? I18N.status_received : I18N.status_queued;
       etat.textContent =
         f.statut === 'en cours' ? f.pct + ' %' :
-        f.statut === 'rejeté' ? ('rejeté : ' + (f.motif || '')) :
-        f.statut + ' · ' + tailleLisible(f.size);
+        f.statut === 'rejeté' ? (I18N.rejected_prefix + (f.motif || '')) :
+        statutLabel + ' · ' + tailleLisible(f.size);
       ligne.appendChild(nom);
       ligne.appendChild(etat);
       li.appendChild(ligne);
@@ -216,7 +222,7 @@
       const resultat = await reserver(f);
       if (!resultat.ok) {
         f.statut = 'rejeté';
-        f.motif = resultat.donnees.erreur || 'refusé';
+        f.motif = resultat.donnees.erreur || I18N.refused_default;
         rendre();
         return;
       }
@@ -229,7 +235,7 @@
       f.pct = 100;
     } catch (e) {
       f.statut = 'rejeté';
-      f.motif = 'erreur réseau — réessayez';
+      f.motif = I18N.network_retry;
     }
     rendre();
   }
@@ -284,10 +290,10 @@
       });
       const donnees = await rep.json().catch(function () { return {}; });
       if (rep.ok && donnees.suivant) { window.location = donnees.suivant; return; }
-      erreur.textContent = donnees.erreur || 'Erreur lors de la soumission. Réessayez.';
+      erreur.textContent = donnees.erreur || I18N.submit_error;
       erreur.classList.remove('hidden');
     } catch (e) {
-      erreur.textContent = 'Erreur réseau. Réessayez.';
+      erreur.textContent = I18N.submit_network;
       erreur.classList.remove('hidden');
     }
     rendre();

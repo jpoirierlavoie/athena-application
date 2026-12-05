@@ -744,7 +744,7 @@ def test_inviter_submit_transmet_partie_et_nom(web, monkeypatch):
         reponse = web.post("/reception/inviter", data={
             "email": "jean@exemple.com", "partie_id": "p1",
             "client_name": "Jean Tremblay", "display_label": "Dossier X",
-            "jours": "30",
+            "jours": "30", "langue": "fr",
         })
     assert reponse.status_code == 302
     assert captures["partie_id"] == "p1"
@@ -765,6 +765,7 @@ def test_inviter_submit_ignore_partie_inconnue(web, monkeypatch):
         web.post("/reception/inviter", data={
             "email": "jean@exemple.com", "partie_id": "fantome",
             "client_name": "Jean", "display_label": "Dossier X",
+            "langue": "fr",
         })
     # id non résolu → ignoré, jamais bloquant ; le nom manuel subsiste.
     assert captures["partie_id"] is None

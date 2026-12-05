@@ -13,6 +13,23 @@
      url_secours     : « https://{PORTAIL_HOST}/entree?i={id} »
      firm_name / firm_phone / firm_email : identité du cabinet (peuvent être vides)
 #}
+{% set _en = (lang is defined and lang == 'en') %}
+{% if _en %}
+<p>This link is <strong>strictly personal</strong> and tied to this email address; it
+must not be forwarded. For your security, it is <strong>single-use and
+short-lived</strong>.</p>
+
+<p><strong>Link no longer working?</strong> That is normal if it has already been
+used or was sent several hours ago. Your invitation remains valid until
+{{ date_expiration }}: get a new link in one click at
+<a href="{{ url_secours }}">{{ url_secours }}</a>.</p>
+
+{% if firm_phone %}
+<p>Having trouble? Simply reply to this email, or call us at {{ firm_phone }}.</p>
+{% else %}
+<p>Having trouble? Simply reply to this email.</p>
+{% endif %}
+{% else %}
 <p>Ce lien est <strong>strictement personnel</strong> et lié à la présente
 adresse courriel ; il ne doit pas être transféré. Pour votre sécurité, il est
 <strong>à usage unique et de courte durée</strong>.</p>
@@ -35,6 +52,7 @@ jusqu'au {{ date_expiration }} : obtenez un nouveau lien en un clic à l'adresse
 {{ firm_phone }}.</p>
 {% else %}
 <p>Une difficulté ? Répondez simplement à ce courriel.</p>
+{% endif %}
 {% endif %}
 
 {# Signature — les trois champs sont passés séparément plutôt que pré-assemblés

@@ -61,6 +61,7 @@ from models.rendez_vous_reglages import get_rendez_vous_reglages
 from security import sanitize
 from services import disponibilites
 from utils import cron_schedule, graph_calendrier, graph_teams
+from utils.client_lang import CLIENT_LANGUAGE_REQUIRED, normalize_client_language
 from utils.graph import GraphError, GraphNotConfigured
 from utils.logging_setup import log_bookings_event, log_unexpected
 from utils.rendez_vous_defaults import AGENDA_MAX, default_agenda_for_hearing_type
@@ -69,6 +70,7 @@ from utils.rendez_vous_defaults import AGENDA_MAX, default_agenda_for_hearing_ty
 # the connector's first message to a third party is a sentence the lawyer
 # has read, never one a model composed.
 REFUS_MOTIF = "Rendez-vous refusé par le juriste."
+REFUS_MOTIF_EN = "Appointment declined by counsel."
 
 # What a caller with no banner of its own says on LectureImpossible (lot
 # 1b's connector); Réception's template prints the same sentence.
@@ -157,13 +159,18 @@ def partie_du_courriel(hearing: dict, index: dict[str, dict]) -> Optional[dict]:
 
 
 def lier_parties(hearings: list[dict], index: dict[str, dict]) -> None:
-    """Attach ``_partie_id`` / ``_partie_nom`` to each rendez-vous — the
-    contact :func:`confirmer` would link. Precomputed so a template stays
-    logic-free."""
+    """Attach ``_partie_id`` / ``_partie_nom`` / ``_default_lang`` to each
+    rendez-vous — the contact :func:`confirmer` would link and the pre-selected
+    client language. Precomputed so templates stay logic-free."""
     for h in hearings:
         p = partie_du_courriel(h, index)
         h["_partie_id"] = p.get("id", "") if p else ""
         h["_partie_nom"] = partie_model.display_name(p) if p else ""
+        p_lang = normalize_client_language(p.get("language")) if p else ""
+        h["_partie_langue"] = p_lang
+        h["_default_lang"] = p_lang or normalize_client_language(
+            h.get("client_language")
+        )
 
 
 def _bookings(*, include_confirmed: bool) -> list[dict]:
@@ -285,6 +292,7 @@ def confirmer(
     lier_partie: bool,
     expected_etag: Optional[str] = None,
     teams_agenda: Optional[str] = None,
+    language: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], dict]:
     """Confirm a pending Bookings or portal request: enters Calendar + DAV.
 
@@ -294,7 +302,7 @@ def confirmer(
     snapshot, and bumps DavX5 CTag.
     """
     report = {"changed": False, "partie_liee": False, "partie_id": "",
-              "dav_synced": False, "warning": ""}
+              "dav_synced": False, "language": "", "warning": ""}
     hearing, errors = _read(hid)
     if errors:
         return None, errors, report
@@ -309,6 +317,7 @@ def confirmer(
     if etat == "refusée":
         return None, [DEJA_REFUSE], report
 
+    partie = None
     partie_id = None
     if lier_partie:
         if not str(hearing.get("client_email") or "").strip():
@@ -322,6 +331,20 @@ def confirmer(
         partie_id = partie["id"]
 
     is_portail = hearing.get("source") == "portail"
+    if language is not None:
+        lang = normalize_client_language(language)
+        if is_portail and lang not in ("fr", "en"):
+            return None, [CLIENT_LANGUAGE_REQUIRED], report
+    else:
+        lang = (
+            normalize_client_language((partie or {}).get("language"))
+            or normalize_client_language(hearing.get("client_language"))
+            or "fr"
+        )
+    if lang not in ("fr", "en"):
+        lang = "fr"
+    report["language"] = lang
+
     extra_fields: Optional[dict] = None
     commit_etag: Optional[str] = _guard(hearing, expected_etag)
     warnings: list[str] = []
@@ -338,9 +361,29 @@ def confirmer(
             else (hearing.get("teams_agenda") or "")
         )
         agenda = raw_agenda.replace("\r\n", "\n").replace("\r", "\n").strip()
-        if not agenda:
+        reglages = get_rendez_vous_reglages()
+        htype = hearing.get("hearing_type", "")
+        stored_agenda = (
+            (hearing.get("teams_agenda") or "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .strip()
+        )
+        other_default = (
+            default_agenda_for_hearing_type(
+                reglages,
+                htype,
+                lang="fr" if lang == "en" else "en",
+            )
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .strip()
+        )
+        if not agenda or (agenda == stored_agenda and agenda == other_default):
             agenda = default_agenda_for_hearing_type(
-                get_rendez_vous_reglages(), hearing.get("hearing_type", "")
+                reglages,
+                htype,
+                lang=lang,
             )
         if (
             len(agenda) > AGENDA_MAX
@@ -364,6 +407,7 @@ def confirmer(
                 courriels_invites=invites,
                 points_discussion=hearing.get("sujet_client", ""),
                 transaction_id=f"pallas-confirm-{hid}",
+                lang=lang,
             )
         except (GraphError, GraphNotConfigured):
             log_bookings_event(
@@ -386,6 +430,7 @@ def confirmer(
             "online_meeting_id": teams_res["online_meeting_id"],
             "teams_agenda": agenda,
             "attendee_emails": list(invites),
+            "client_language": lang,
             "transcript_status": (
                 "en_attente" if teams_res["online_meeting_id"] else ""
             ),
@@ -426,7 +471,7 @@ def confirmer(
             ),
             invites_count=len(extra_fields.get("attendee_emails") or []) if extra_fields else 0,
         )
-        _maj_portail_rdv(written, etat_rdv="confirme")
+        _maj_portail_rdv(written, etat_rdv="confirme", langue=lang)
         disponibilites.rafraichir_disponibilites_best_effort()
     log_bookings_event(
         "reception_rdv_confirme",
@@ -441,12 +486,14 @@ def refuser(
     hid: str,
     *,
     expected_etag: Optional[str] = None,
+    language: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], dict]:
     """Refuse a pending Bookings or portal import (or retire cancelled card)."""
     report = {"changed": False, "graph_attempted": False,
               "graph_cancelled": False, "local_written": False,
               "confirmed_meanwhile": False, "dav_left": False,
-              "envoyer_refus_portail": False, "warning": ""}
+              "envoyer_refus_portail": False, "language": "",
+              "cancellation_message": "", "warning": ""}
     hearing, errors = _read(hid)
     if errors:
         return None, errors, report
@@ -458,6 +505,27 @@ def refuser(
     if etat == "":
         return None, [DEJA_CONFIRME_NE_SE_REFUSE_PLUS], report
 
+    if language is not None:
+        lang = normalize_client_language(language)
+        if etat == "à_confirmer" and lang not in ("fr", "en"):
+            return None, [CLIENT_LANGUAGE_REQUIRED], report
+    else:
+        matched_lang = ""
+        if etat == "à_confirmer" and str(hearing.get("client_email") or "").strip():
+            try:
+                p = partie_du_courriel(hearing, index_parties_par_courriel())
+                matched_lang = normalize_client_language((p or {}).get("language"))
+            except LectureImpossible:
+                return None, [CONTACTS_ILLISIBLES], report
+        lang = (
+            matched_lang
+            or normalize_client_language(hearing.get("client_language"))
+            or "fr"
+        )
+    if lang not in ("fr", "en"):
+        lang = "fr"
+    report["language"] = lang
+
     is_portail = hearing.get("source") == "portail"
     gid = hearing.get("graph_event_id")
     non_tente: Optional[str] = None
@@ -467,10 +535,12 @@ def refuser(
             non_tente = "not_configured" if gid else "sans_evenement"
             report["warning"] = ANNULATION_OUTLOOK_NON_TENTEE
         elif etat == "à_confirmer":
+            motif = REFUS_MOTIF_EN if lang == "en" else REFUS_MOTIF
             report["graph_attempted"] = True
             try:
-                graph_calendrier.annuler_reservation(gid, REFUS_MOTIF)
+                graph_calendrier.annuler_reservation(gid, motif)
                 report["graph_cancelled"] = True
+                report["cancellation_message"] = motif
             except (GraphError, GraphNotConfigured):
                 log_unexpected("rendez-vous: graph cancel failed", hearing_id=hid)
                 report["warning"] = ANNULATION_OUTLOOK_ECHOUEE
@@ -504,7 +574,9 @@ def refuser(
         report["dav_left"] = _leave_dav(written, hid)
     if is_portail:
         report["envoyer_refus_portail"] = previous == "à_confirmer"
-        _maj_portail_rdv(written, etat_rdv="refuse", statut="refusée")
+        _maj_portail_rdv(
+            written, etat_rdv="refuse", statut="refusée", langue=lang
+        )
         disponibilites.rafraichir_disponibilites_best_effort()
     failed = report["graph_attempted"] and not report["graph_cancelled"]
     reason = "graph_error" if failed else non_tente

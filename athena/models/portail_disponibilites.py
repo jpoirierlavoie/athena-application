@@ -28,6 +28,9 @@ def ecrire_disponibilites(payload: dict) -> dict:
         {
             "cle": str(item.get("cle") or "").strip(),
             "libelle": str(item.get("libelle") or "").strip(),
+            "libelle_en": str(
+                item.get("libelle_en") or item.get("libelle") or ""
+            ).strip(),
             "duree_minutes": int(item.get("duree_minutes") or 30),
             "public": bool(item.get("public")),
         }

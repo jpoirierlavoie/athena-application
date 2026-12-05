@@ -74,6 +74,7 @@ DEFAULT_MEETING_TYPES: list[dict[str, object]] = [
     {
         "cle": "consultation",
         "libelle": "Consultation initiale",
+        "libelle_en": "Initial Consultation",
         "hearing_type": "consultation",
         "duree_minutes": 30,
         "public": True,
@@ -82,10 +83,16 @@ DEFAULT_MEETING_TYPES: list[dict[str, object]] = [
             "2. Exposé de la situation et objectifs (15 min)\n"
             "3. Pistes juridiques et prochaines étapes (10 min)"
         ),
+        "ordre_du_jour_en": (
+            "1. Preliminary check and consultation framework (5 min)\n"
+            "2. Overview of the situation and objectives (15 min)\n"
+            "3. Legal options and next steps (10 min)"
+        ),
     },
     {
         "cle": "rencontre",
         "libelle": "Rencontre de suivi",
+        "libelle_en": "Follow-up Meeting",
         "hearing_type": "rencontre",
         "duree_minutes": 60,
         "public": False,
@@ -94,6 +101,11 @@ DEFAULT_MEETING_TYPES: list[dict[str, object]] = [
             "2. Points à discuter et stratégie (35 min)\n"
             "3. Prochaines étapes et échéances (15 min)"
         ),
+        "ordre_du_jour_en": (
+            "1. Case status update (10 min)\n"
+            "2. Discussion points and strategy (35 min)\n"
+            "3. Next steps and deadlines (15 min)"
+        ),
     },
 ]
 
@@ -101,6 +113,11 @@ FALLBACK_TIMED_AGENDA = (
     "1. Ouverture et objectifs (5 min)\n"
     "2. Points à discuter (45 min)\n"
     "3. Prochaines étapes (10 min)"
+)
+FALLBACK_TIMED_AGENDA_EN = (
+    "1. Opening and objectives (5 min)\n"
+    "2. Discussion points (45 min)\n"
+    "3. Next steps (10 min)"
 )
 
 _ASCII_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
@@ -167,17 +184,25 @@ def is_valid_type_key(cle: object) -> bool:
     return all(ch in _KEY_CHARS for ch in cle)
 
 
-def default_agenda_for_hearing_type(reglages: dict, hearing_type: str) -> str:
+def default_agenda_for_hearing_type(
+    reglages: dict, hearing_type: str, *, lang: str = "fr"
+) -> str:
     """Return the configured timed agenda matching *hearing_type*, or the fallback."""
+    use_en = lang == "en"
     if isinstance(reglages, dict):
         for entry in reglages.get("types_rdv") or ():
             if not isinstance(entry, dict):
                 continue
             if entry.get("hearing_type") == hearing_type:
-                agenda = str(entry.get("ordre_du_jour") or "").strip()
+                raw = (
+                    entry.get("ordre_du_jour_en") or entry.get("ordre_du_jour")
+                    if use_en
+                    else entry.get("ordre_du_jour")
+                )
+                agenda = str(raw or "").strip()
                 if agenda:
                     return agenda
-    return FALLBACK_TIMED_AGENDA
+    return FALLBACK_TIMED_AGENDA_EN if use_en else FALLBACK_TIMED_AGENDA
 
 
 __all__ = [
@@ -188,6 +213,7 @@ __all__ = [
     "DURATION_MIN",
     "EDITABLE_FIELDS",
     "FALLBACK_TIMED_AGENDA",
+    "FALLBACK_TIMED_AGENDA_EN",
     "MAX_MEETING_TYPES",
     "NUMERIC_BOUNDS",
     "NUMERIC_DEFAULTS",

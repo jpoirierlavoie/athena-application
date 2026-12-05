@@ -415,7 +415,7 @@ def emission(monkeypatch):
 def test_declencheur_c_emet_une_ouverture(web, emission, monkeypatch):
     monkeypatch.setattr(rc, "get_partie", lambda pid: None)
     _post(web, "/reception/inviter",
-          {"type": "intake", "email": "client@exemple.com"})
+          {"type": "intake", "email": "client@exemple.com", "langue": "fr"})
     assert emission[0]["type"] == "intake"
     # Libellé générique (§2) : jamais un numéro de dossier ni une partie
     # adverse — c'est la SEULE désignation que le client voit.
@@ -425,14 +425,14 @@ def test_declencheur_c_emet_une_ouverture(web, emission, monkeypatch):
 
 def test_declencheur_c_reste_sur_documents_par_defaut(web, emission, monkeypatch):
     monkeypatch.setattr(rc, "get_partie", lambda pid: None)
-    _post(web, "/reception/inviter", {"email": "client@exemple.com"})
+    _post(web, "/reception/inviter", {"email": "client@exemple.com", "langue": "fr"})
     assert emission[0]["type"] == "documents"
 
 
 def test_un_type_inconnu_retombe_sur_documents(web, emission, monkeypatch):
     monkeypatch.setattr(rc, "get_partie", lambda pid: None)
     _post(web, "/reception/inviter",
-          {"type": "intruder", "email": "client@exemple.com"})
+          {"type": "intruder", "email": "client@exemple.com", "langue": "fr"})
     assert emission[0]["type"] == "documents"
 
 
@@ -446,6 +446,7 @@ def test_declencheur_b_joint_un_prefill_en_liste_blanche(web, emission,
     })
     _post(web, "/reception/inviter", {
         "type": "intake", "email": "jean@exemple.com", "partie_id": "p1",
+        "langue": "fr",
     })
     prefill = emission[0]["prefill"]
     assert prefill["first_name"] == "Jean"
@@ -462,6 +463,7 @@ def test_une_demande_de_documents_ne_joint_jamais_de_prefill(web, emission,
     })
     _post(web, "/reception/inviter", {
         "type": "documents", "email": "jean@exemple.com", "partie_id": "p1",
+        "langue": "fr",
     })
     assert emission[0]["prefill"] is None
 
@@ -471,7 +473,7 @@ def test_l_ouverture_utilise_sa_propre_duree(web, emission, monkeypatch):
 
     monkeypatch.setattr(rc, "get_partie", lambda pid: None)
     _post(web, "/reception/inviter",
-          {"type": "intake", "email": "client@exemple.com"})
+          {"type": "intake", "email": "client@exemple.com", "langue": "fr"})
     assert emission[0]["jours"] == INVITATION_INTAKE_JOURS
 
 

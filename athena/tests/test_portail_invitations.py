@@ -249,7 +249,7 @@ def test_emission_merges_claims_never_replaces(store, monkeypatch):
     set_claims = mock.Mock()
     monkeypatch.setattr(emission.fb_auth, "set_custom_user_claims", set_claims)
     monkeypatch.setattr(emission, "_generer_lien",
-                        lambda email, inv_id: "https://lien.example/x")
+                        lambda email, inv_id, **_kw: "https://lien.example/x")
     monkeypatch.setattr(emission.courriel, "envoyer",
                         mock.Mock(side_effect=GraphNotConfigured("off")))
 
@@ -292,7 +292,7 @@ def test_renvoi_refused_when_inactive(store):
 def test_renvoi_active_increments_and_falls_back_to_manual_link(store, monkeypatch):
     store["inv1"] = _inv()
     monkeypatch.setattr(emission, "_generer_lien",
-                        lambda email, inv_id: "https://lien.example/r")
+                        lambda email, inv_id, **_kw: "https://lien.example/r")
     monkeypatch.setattr(emission.courriel, "envoyer",
                         mock.Mock(side_effect=GraphNotConfigured("off")))
     # firestore.Increment is unavailable on the fake — emulate.
@@ -324,7 +324,7 @@ def _capturer(store, monkeypatch, type_, **kw):
                         mock.Mock(return_value=user))
     monkeypatch.setattr(emission.fb_auth, "set_custom_user_claims", mock.Mock())
     monkeypatch.setattr(emission, "_generer_lien",
-                        lambda email, inv_id: "https://lien.example/x")
+                        lambda email, inv_id, **_kw: "https://lien.example/x")
     envoyer = mock.Mock()
     monkeypatch.setattr(emission.courriel, "envoyer", envoyer)
     inv, errors, _lien = emission.emettre_invitation(
@@ -390,7 +390,7 @@ def test_le_renvoi_d_une_ouverture_emploie_le_texte_d_ouverture(
     store["inv1"] = _inv(type="intake",
                          display_label="Ouverture de votre dossier client")
     monkeypatch.setattr(emission, "_generer_lien",
-                        lambda email, inv_id: "https://lien.example/r")
+                        lambda email, inv_id, **_kw: "https://lien.example/r")
     monkeypatch.setattr(pi, "incrementer_resend", lambda inv_id: True)
     envoyer = mock.Mock()
     monkeypatch.setattr(emission.courriel, "envoyer", envoyer)
@@ -409,7 +409,7 @@ def test_un_type_inconnu_retombe_sur_documents(store, monkeypatch):
     pas faire échouer un envoi : on retombe sur la file historique."""
     store["inv1"] = _inv(type="", display_label="Dossier X")
     monkeypatch.setattr(emission, "_generer_lien",
-                        lambda email, inv_id: "https://lien.example/r")
+                        lambda email, inv_id, **_kw: "https://lien.example/r")
     monkeypatch.setattr(pi, "incrementer_resend", lambda inv_id: True)
     envoyer = mock.Mock()
     monkeypatch.setattr(emission.courriel, "envoyer", envoyer)

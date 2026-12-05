@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set est_intake = invitation and invitation.type == 'intake' %}
 {% block title %}
-{{ "Formulaire transmis" if est_intake else "Transmission reçue" }} — Portail sécurisé
+{{ t('conf_intake_title') if est_intake else t('conf_docs_title') }} — {{ t('portal_title') }}
 {% endblock %}
 
 {% block content %}
@@ -12,10 +12,9 @@
           d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"/>
   </svg>
   {% if est_intake %}
-  <h2 class="mt-3 text-lg font-semibold text-gray-900">Formulaire transmis</h2>
+  <h2 class="mt-3 text-lg font-semibold text-gray-900">{{ t('conf_intake_title') }}</h2>
   <p class="mt-2 text-sm text-gray-600">
-    Votre formulaire a été transmis. Nous vous confirmerons la suite par
-    courriel.
+    {{ t('conf_intake_body') }}
   </p>
   {# Ré-entrée (décision 2026-07-27) : tant que le juriste n'a pas traité
      l'ouverture, une correction reste possible. « J'ai écrit la mauvaise
@@ -24,16 +23,15 @@
   {% if invitation.statut not in ('traitée', 'refusée', 'révoquée') %}
   <a href="{{ url_for('portail.page_ouverture') }}"
      class="mt-4 inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-gray-700 bg-gray-100 rounded-lg hover:bg-gray-200">
-    Corriger mes réponses
+    {{ t('conf_edit_answers') }}
   </a>
   {% endif %}
   {% else %}
-  <h2 class="mt-3 text-lg font-semibold text-gray-900">Transmission reçue</h2>
+  <h2 class="mt-3 text-lg font-semibold text-gray-900">{{ t('conf_docs_title') }}</h2>
   <p class="mt-2 text-sm text-gray-600">
-    Votre transmission a été reçue. Un accusé de réception vous sera transmis
-    par courriel.
+    {{ t('conf_docs_body') }}
   </p>
   {% endif %}
-  <p class="mt-4 text-xs text-gray-400">Vous pouvez fermer cette page.</p>
+  <p class="mt-4 text-xs text-gray-400">{{ t('conf_close_page') }}</p>
 </div>
 {% endblock %}

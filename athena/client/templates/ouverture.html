@@ -11,41 +11,39 @@
    permet à App Check de rester APPLIQUÉ (un POST de formulaire HTML classique
    ne porterait pas l'en-tête X-Firebase-AppCheck et prendrait un 401). #}
 {% extends "base.html" %}
-{% block title %}Ouverture de votre dossier — Portail sécurisé{% endblock %}
+{% block title %}{{ t('intake_page_title') }} — {{ t('portal_title') }}{% endblock %}
 
 {% block content %}
 <div class="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
   <h2 class="text-base font-semibold text-gray-900">{{ invitation.display_label }}</h2>
   <p class="mt-1 text-sm text-gray-500">
-    Ces renseignements nous servent à ouvrir votre dossier. Comptez environ
-    cinq minutes.
+    {{ t('intake_intro') }}
   </p>
 
   {% if deja_soumis %}
   <p class="mt-3 px-3 py-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
-    Vous avez déjà transmis ce formulaire. Vous pouvez le corriger et le
-    transmettre de nouveau : c'est la dernière version qui sera examinée.
+    {{ t('intake_already_submitted') }}
   </p>
   {% endif %}
 
   {# Reprise d'un brouillon local — proposée, jamais appliquée d'office. #}
   <div id="bloc-reprise-brouillon" class="hidden mt-3 px-3 py-2 text-xs text-gray-700 bg-gray-50 border border-gray-200 rounded-lg">
-    Des réponses commencées sur cet appareil ont été retrouvées.
+    {{ t('intake_draft_found') }}
     <button type="button" id="btn-reprendre"
-            class="ml-1 font-medium text-indigo-600 hover:text-indigo-500">Les reprendre</button>
+            class="ml-1 font-medium text-indigo-600 hover:text-indigo-500">{{ t('intake_draft_resume') }}</button>
     <button type="button" id="btn-ignorer-brouillon"
-            class="ml-2 text-gray-500 hover:text-gray-700">Recommencer</button>
+            class="ml-2 text-gray-500 hover:text-gray-700">{{ t('intake_draft_restart') }}</button>
   </div>
 
   {# Fil d'étapes #}
   <ol id="fil-etapes" class="flex items-center gap-2 mt-5 mb-5 text-xs text-gray-400">
-    <li data-fil="1" class="font-medium text-gray-900">1. Identité</li>
+    <li data-fil="1" class="font-medium text-gray-900">{{ t('intake_step_1') }}</li>
     <li aria-hidden="true">›</li>
-    <li data-fil="2">2. Coordonnées</li>
+    <li data-fil="2">{{ t('intake_step_2') }}</li>
     <li aria-hidden="true">›</li>
-    <li data-fil="3">3. Parties adverses</li>
+    <li data-fil="3">{{ t('intake_step_3') }}</li>
     <li aria-hidden="true">›</li>
-    <li data-fil="4">4. Révision</li>
+    <li data-fil="4">{{ t('intake_step_4') }}</li>
   </ol>
 
   <p id="erreur-globale" class="hidden mb-4 px-3 py-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg"></p>
@@ -60,7 +58,7 @@
            existent dans l'artefact Tailwind compilé (une classe absente ne
            s'appliquerait pas, en silence). #}
         <span class="block px-3 py-2.5 text-sm text-center rounded-lg border border-gray-300 text-gray-700 cursor-pointer hover:bg-gray-50 peer-checked:bg-gray-900 peer-checked:text-white peer-checked:border-gray-900">
-          Personne physique
+          {{ t('intake_type_individual') }}
         </span>
       </label>
       <label class="flex-1">
@@ -70,27 +68,27 @@
            existent dans l'artefact Tailwind compilé (une classe absente ne
            s'appliquerait pas, en silence). #}
         <span class="block px-3 py-2.5 text-sm text-center rounded-lg border border-gray-300 text-gray-700 cursor-pointer hover:bg-gray-50 peer-checked:bg-gray-900 peer-checked:text-white peer-checked:border-gray-900">
-          Entreprise / organisme
+          {{ t('intake_type_org') }}
         </span>
       </label>
     </div>
 
     <div id="bloc-physique" class="space-y-4">
       <div>
-        <label for="prenom" class="block text-sm text-gray-700 mb-1">Prénom</label>
+        <label for="prenom" class="block text-sm text-gray-700 mb-1">{{ t('intake_first_name') }}</label>
         <input type="text" id="prenom" data-champ="prenom" maxlength="{{ champ_max }}"
                value="{{ brouillon.get('prenom', '') }}" autocomplete="given-name"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
       <div>
-        <label for="nom" class="block text-sm text-gray-700 mb-1">Nom <span class="text-red-500">*</span></label>
+        <label for="nom" class="block text-sm text-gray-700 mb-1">{{ t('intake_last_name') }} <span class="text-red-500">*</span></label>
         <input type="text" id="nom" data-champ="nom" maxlength="{{ champ_max }}"
                value="{{ brouillon.get('nom', '') }}" autocomplete="family-name"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
       <div>
         <label for="date_naissance" class="block text-sm text-gray-700 mb-1">
-          Date de naissance <span class="text-gray-400">(facultatif)</span>
+          {{ t('intake_dob') }} <span class="text-gray-400">{{ t('intake_optional') }}</span>
         </label>
         {# type="date" produit nativement AAAA-MM-JJ, la seule forme que le
            serveur accepte — le contrôle serveur reste, un navigateur sans
@@ -100,26 +98,26 @@
                autocomplete="bday"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
         <p class="mt-1 text-xs text-gray-400">
-          Nous aide à vous distinguer d'un homonyme.
+          {{ t('intake_dob_hint') }}
         </p>
       </div>
       <div>
-        <label for="occupation" class="block text-sm text-gray-700 mb-1">Occupation <span class="text-red-500">*</span></label>
+        <label for="occupation" class="block text-sm text-gray-700 mb-1">{{ t('intake_occupation') }} <span class="text-red-500">*</span></label>
         {# Les clés de utils/occupations, la liste même de la fiche du
            contact : le serveur refuse toute autre valeur. #}
         <select id="occupation" data-champ="occupation"
                 class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
-          <option value="">Choisissez</option>
+          <option value="">{{ t('intake_choose') }}</option>
           {% for cle, libelle in occupation_labels.items() %}
           <option value="{{ cle }}" {{ 'selected' if brouillon.get('occupation') == cle }}>{{ libelle }}</option>
           {% endfor %}
         </select>
         <p class="mt-1 text-xs text-gray-400">
-          Les règles de la profession demandent à votre avocat de la consigner.
+          {{ t('intake_occupation_hint') }}
         </p>
       </div>
       <div>
-        <label for="poste" class="block text-sm text-gray-700 mb-1">Poste ou profession <span class="text-gray-400">(facultatif)</span></label>
+        <label for="poste" class="block text-sm text-gray-700 mb-1">{{ t('intake_job_title') }} <span class="text-gray-400">{{ t('intake_optional') }}</span></label>
         <input type="text" id="poste" data-champ="poste" maxlength="{{ champ_max }}"
                value="{{ brouillon.get('poste', '') }}" autocomplete="organization-title"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
@@ -130,7 +128,7 @@
       <div id="bloc-employeur">
         <label for="employeur" class="block text-sm text-gray-700 mb-1">
           <span id="libelle-employeur">{{ organization_label_default }}</span>
-          <span class="text-gray-400">(facultatif)</span>
+          <span class="text-gray-400">{{ t('intake_optional') }}</span>
         </label>
         <input type="text" id="employeur" data-champ="employeur" maxlength="{{ employeur_max }}"
                value="{{ brouillon.get('employeur', '') }}" autocomplete="organization"
@@ -140,13 +138,13 @@
 
     <div id="bloc-morale" class="hidden space-y-4">
       <div>
-        <label for="denomination" class="block text-sm text-gray-700 mb-1">Dénomination sociale <span class="text-red-500">*</span></label>
+        <label for="denomination" class="block text-sm text-gray-700 mb-1">{{ t('intake_org_name') }} <span class="text-red-500">*</span></label>
         <input type="text" id="denomination" data-champ="denomination" maxlength="{{ champ_max }}"
                value="{{ brouillon.get('denomination', '') }}" autocomplete="organization"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
       <div>
-        <label for="neq" class="block text-sm text-gray-700 mb-1">NEQ <span class="text-gray-400">(facultatif)</span></label>
+        <label for="neq" class="block text-sm text-gray-700 mb-1">{{ t('intake_neq') }} <span class="text-gray-400">{{ t('intake_optional') }}</span></label>
         <input type="text" id="neq" data-champ="neq" maxlength="{{ champ_max }}"
                value="{{ brouillon.get('neq', '') }}"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
@@ -154,11 +152,11 @@
     </div>
 
     <div class="mt-4">
-      <label for="langue" class="block text-sm text-gray-700 mb-1">Langue de communication</label>
+      <label for="langue" class="block text-sm text-gray-700 mb-1">{{ t('intake_language') }}</label>
       <select id="langue" data-champ="langue"
               class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
-        <option value="fr" {{ 'selected' if brouillon.get('langue', 'fr') != 'en' }}>Français</option>
-        <option value="en" {{ 'selected' if brouillon.get('langue') == 'en' }}>Anglais</option>
+        <option value="fr" {{ 'selected' if brouillon.get('langue', 'fr') != 'en' }}>{{ t('intake_lang_fr') }}</option>
+        <option value="en" {{ 'selected' if brouillon.get('langue') == 'en' }}>{{ t('intake_lang_en') }}</option>
       </select>
     </div>
   </section>
@@ -166,43 +164,43 @@
   {# ── Étape 2 — Coordonnées ──────────────────────────────────────── #}
   <section data-etape="2" class="hidden space-y-4">
     <div>
-      <label for="courriel" class="block text-sm text-gray-700 mb-1">Courriel</label>
+      <label for="courriel" class="block text-sm text-gray-700 mb-1">{{ t('intake_email') }}</label>
       {# Lecture seule : c'est l'adresse invitée, la cohérence d'identité entre
          le lien, la session et l'enveloppe. Le serveur l'écrit lui-même. #}
       <input type="email" id="courriel" value="{{ brouillon.get('courriel', '') }}" readonly
              class="w-full px-3 py-2.5 text-sm border border-gray-200 rounded-lg bg-gray-50 text-gray-500">
       <p class="mt-1 text-xs text-gray-400">
-        C'est l'adresse à laquelle votre invitation a été transmise.
+        {{ t('intake_email_hint') }}
       </p>
     </div>
     <div>
-      <label for="telephone" class="block text-sm text-gray-700 mb-1">Téléphone <span class="text-red-500">*</span></label>
+      <label for="telephone" class="block text-sm text-gray-700 mb-1">{{ t('intake_phone') }} <span class="text-red-500">*</span></label>
       <input type="tel" id="telephone" data-champ="telephone" maxlength="{{ champ_max }}"
              value="{{ brouillon.get('telephone', '') }}" autocomplete="tel"
              class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
     </div>
     <div>
-      <label for="telephone2" class="block text-sm text-gray-700 mb-1">Autre téléphone <span class="text-gray-400">(facultatif)</span></label>
+      <label for="telephone2" class="block text-sm text-gray-700 mb-1">{{ t('intake_phone2') }} <span class="text-gray-400">{{ t('intake_optional') }}</span></label>
       <input type="tel" id="telephone2" data-champ="telephone2" maxlength="{{ champ_max }}"
              value="{{ brouillon.get('telephone2', '') }}"
              class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
     </div>
     <div>
-      <label for="adresse_rue" class="block text-sm text-gray-700 mb-1">Adresse</label>
+      <label for="adresse_rue" class="block text-sm text-gray-700 mb-1">{{ t('intake_address') }}</label>
       <input type="text" id="adresse_rue" data-champ="adresse_rue" maxlength="{{ champ_max }}"
              value="{{ brouillon.get('adresse_rue', '') }}" autocomplete="street-address"
-             placeholder="Numéro et rue"
+             placeholder="{{ t('intake_address_placeholder') }}"
              class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
     </div>
     <div class="grid grid-cols-2 gap-4">
       <div>
-        <label for="adresse_app" class="block text-sm text-gray-700 mb-1">Appartement</label>
+        <label for="adresse_app" class="block text-sm text-gray-700 mb-1">{{ t('intake_unit') }}</label>
         <input type="text" id="adresse_app" data-champ="adresse_app" maxlength="{{ champ_max }}"
                value="{{ brouillon.get('adresse_app', '') }}"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
       <div>
-        <label for="adresse_ville" class="block text-sm text-gray-700 mb-1">Ville</label>
+        <label for="adresse_ville" class="block text-sm text-gray-700 mb-1">{{ t('intake_city') }}</label>
         <input type="text" id="adresse_ville" data-champ="adresse_ville" maxlength="{{ champ_max }}"
                value="{{ brouillon.get('adresse_ville', '') }}" autocomplete="address-level2"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
@@ -210,13 +208,13 @@
     </div>
     <div class="grid grid-cols-2 gap-4">
       <div>
-        <label for="adresse_province" class="block text-sm text-gray-700 mb-1">Province</label>
+        <label for="adresse_province" class="block text-sm text-gray-700 mb-1">{{ t('intake_province') }}</label>
         <input type="text" id="adresse_province" data-champ="adresse_province" maxlength="{{ champ_max }}"
                value="{{ brouillon.get('adresse_province', 'Québec') }}"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
       <div>
-        <label for="adresse_code_postal" class="block text-sm text-gray-700 mb-1">Code postal</label>
+        <label for="adresse_code_postal" class="block text-sm text-gray-700 mb-1">{{ t('intake_postal') }}</label>
         <input type="text" id="adresse_code_postal" data-champ="adresse_code_postal" maxlength="7"
                value="{{ brouillon.get('adresse_code_postal', '') }}" placeholder="A1A 1A1"
                autocomplete="postal-code"
@@ -224,7 +222,7 @@
       </div>
     </div>
     <div>
-      <label for="adresse_pays" class="block text-sm text-gray-700 mb-1">Pays</label>
+      <label for="adresse_pays" class="block text-sm text-gray-700 mb-1">{{ t('intake_country') }}</label>
       {# maxlength = INTAKE_CHAMP_MAX_PAR_NOM["adresse_pays"] — la borne
          serveur existait déjà, seul cet input manquait. Prérempli comme la
          province : « Canada » est le cas courant, modifiable pour le reste. #}
@@ -238,22 +236,18 @@
   {# ── Étape 3 — Parties adverses ─────────────────────────────────── #}
   <section data-etape="3" class="hidden">
     <p class="px-3 py-2.5 mb-4 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
-      Indiquez uniquement les <strong>noms</strong>. <strong>N'exposez pas
-      votre situation</strong> ni les faits de l'affaire dans ce formulaire ;
-      ils seront abordés avec votre avocat.
+      {{ t('intake_adverse_warning_1') }}<strong>{{ t('intake_adverse_warning_bold1') }}</strong>{{ t('intake_adverse_warning_mid') }}<strong>{{ t('intake_adverse_warning_bold2') }}</strong>{{ t('intake_adverse_warning_2') }}
     </p>
     <p class="mb-3 text-sm text-gray-600">
-      Qui sont les autres personnes ou entreprises concernées ? Cela nous
-      permet de vérifier que nous n'avons aucun conflit d'intérêts.
+      {{ t('intake_adverse_intro') }}
     </p>
     <div id="liste-adverses" class="space-y-3"></div>
     <button type="button" id="btn-ajouter-adverse"
             class="mt-3 text-sm font-medium text-indigo-600 hover:text-indigo-500">
-      + Ajouter une partie
+      {{ t('intake_adverse_add') }}
     </button>
     <p id="limite-adverses" class="hidden mt-2 text-xs text-gray-400">
-      Maximum de {{ max_adverses }} parties. Vous pourrez compléter avec votre
-      avocat.
+      {{ t('intake_adverse_limit', max=max_adverses) }}
     </p>
   </section>
 
@@ -264,15 +258,7 @@
       <input type="checkbox" id="consentement" class="mt-0.5 rounded border-gray-300"
              {{ 'checked' if brouillon.get('consentement') }}>
       <span>
-        Je consens à ce que {{ firm_name or 'le cabinet' }} recueille les
-        renseignements fournis au présent formulaire aux fins de l'ouverture et
-        de la gestion de mon dossier, de la vérification des conflits
-        d'intérêts et des communications avec moi. Ces renseignements sont
-        conservés de façon sécurisée au Québec/Canada et traités conformément
-        aux obligations professionnelles de l'avocat et à la législation
-        applicable sur la protection des renseignements personnels. Je peux
-        retirer mon consentement en communiquant avec le cabinet, sous réserve
-        des obligations légales de conservation.
+        {{ t('intake_consent_text', firm=(firm_name or t('intake_consent_firm_default'))) }}
       </span>
     </label>
   </section>
@@ -281,16 +267,16 @@
   <div class="flex items-center gap-3 mt-6 pt-4 border-t border-gray-100">
     <button type="button" id="btn-precedent"
             class="hidden px-4 py-2.5 text-sm font-medium text-gray-700 bg-gray-100 rounded-lg hover:bg-gray-200">
-      Précédent
+      {{ t('intake_prev') }}
     </button>
     <button type="button" id="btn-suivant"
             class="flex-1 px-4 py-2.5 text-sm font-medium text-white bg-gray-900 rounded-lg hover:bg-gray-800">
-      Suivant
+      {{ t('intake_next') }}
     </button>
   </div>
   <button type="button" id="btn-effacer"
           class="mt-3 w-full text-xs text-gray-400 hover:text-gray-600">
-    Effacer mes réponses sur cet appareil
+    {{ t('intake_clear') }}
   </button>
 </div>
 {% endblock %}
@@ -300,8 +286,10 @@
 <script src="{{ url_for('static', filename='vendor/firebase-app-compat-10.12.2.js') }}"></script>
 <script src="{{ url_for('static', filename='vendor/firebase-app-check-compat-10.12.2.js') }}"></script>
 {% endif %}
+<script id="i18n-strings" type="application/json">{{ js_bundle('ouverture')|tojson }}</script>
 <script nonce="{{ csp_nonce }}">
   'use strict';
+  const I18N = JSON.parse((document.getElementById('i18n-strings') || {}).textContent || '{}');
   const jetonCsrf = document.querySelector('meta[name="csrf-token"]').content;
   const siteKey = {{ config.RECAPTCHA_ENTERPRISE_SITE_KEY|tojson }};
   if (siteKey && window.firebase) {
@@ -327,18 +315,22 @@
   const LIBELLE_ORGANISATION_DEFAUT = {{ organization_label_default|tojson }};
   const SANS_EMPLOYEUR = {{ sans_employeur|tojson }};
   const LIBELLES = {
-    prenom: 'Prénom', nom: 'Nom', date_naissance: 'Date de naissance',
-    occupation: 'Occupation', poste: 'Poste ou profession',
-    denomination: 'Dénomination sociale',
-    neq: 'NEQ', langue: 'Langue', courriel: 'Courriel',
-    telephone: 'Téléphone', telephone2: 'Autre téléphone',
-    adresse_rue: 'Adresse', adresse_app: 'Appartement',
-    adresse_ville: 'Ville', adresse_province: 'Province',
-    adresse_code_postal: 'Code postal', adresse_pays: 'Pays'
+    prenom: I18N.label_prenom, nom: I18N.label_nom, date_naissance: I18N.label_date_naissance,
+    occupation: I18N.label_occupation, poste: I18N.label_poste,
+    denomination: I18N.label_denomination,
+    neq: I18N.label_neq, langue: I18N.label_langue, courriel: I18N.label_courriel,
+    telephone: I18N.label_telephone, telephone2: I18N.label_telephone2,
+    adresse_rue: I18N.label_adresse_rue, adresse_app: I18N.label_adresse_app,
+    adresse_ville: I18N.label_adresse_ville, adresse_province: I18N.label_adresse_province,
+    adresse_code_postal: I18N.label_adresse_code_postal, adresse_pays: I18N.label_adresse_pays
   };
 
   async function enTetesFetch() {
-    const entetes = { 'Content-Type': 'application/json', 'X-CSRFToken': jetonCsrf };
+    const entetes = {
+      'Content-Type': 'application/json',
+      'X-CSRFToken': jetonCsrf,
+      'X-Portail-Lang': document.documentElement.lang || 'fr'
+    };
     if (siteKey && window.firebase) {
       try {
         const t = await firebase.appCheck().getToken(false);
@@ -406,7 +398,7 @@
       nom.type = 'text';
       nom.maxLength = NOM_MAX;
       nom.value = ligne.nom || '';
-      nom.placeholder = 'Nom de la personne ou de l’entreprise';
+      nom.placeholder = I18N.adverse_name_ph;
       nom.className = 'w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500';
       nom.addEventListener('input', function () {
         adverses[i].nom = nom.value; sauverLocal();
@@ -417,7 +409,7 @@
       precision.type = 'text';
       precision.maxLength = PRECISION_MAX;
       precision.value = ligne.precision || '';
-      precision.placeholder = 'Lien avec vous (facultatif) — ex. « mon ancien employeur »';
+      precision.placeholder = I18N.adverse_precision_ph;
       precision.className = 'w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500';
       precision.addEventListener('input', function () {
         adverses[i].precision = precision.value; sauverLocal();
@@ -427,7 +419,7 @@
       const retirer = document.createElement('button');
       retirer.type = 'button';
       retirer.className = 'text-xs text-gray-400 hover:text-red-600';
-      retirer.textContent = 'Retirer';
+      retirer.textContent = I18N.adverse_remove;
       retirer.addEventListener('click', function () {
         adverses.splice(i, 1); rendreAdverses(); sauverLocal();
       });
@@ -438,7 +430,7 @@
     if (!adverses.length) {
       const vide = document.createElement('p');
       vide.className = 'text-sm text-gray-400';
-      vide.textContent = 'Aucune partie indiquée. Vous pouvez passer cette étape.';
+      vide.textContent = I18N.adverse_empty;
       liste.appendChild(vide);
     }
     const plein = adverses.length >= MAX_ADVERSES;
@@ -507,7 +499,7 @@
       const dd = document.createElement('dd');
       dd.className = 'text-gray-900 text-right';
       if (cle === 'langue') {
-        dd.textContent = valeur === 'en' ? 'Anglais' : 'Français';
+        dd.textContent = valeur === 'en' ? I18N.lang_en_val : I18N.lang_fr_val;
       } else if (cle === 'occupation') {
         dd.textContent = LIBELLES_OCCUPATION[valeur] || valeur;
       } else {
@@ -522,7 +514,7 @@
       ligne.className = 'flex justify-between gap-4 py-1.5';
       const dt = document.createElement('dt');
       dt.className = 'text-gray-500';
-      dt.textContent = 'Partie adverse';
+      dt.textContent = I18N.adverse_summary;
       const dd = document.createElement('dd');
       dd.className = 'text-gray-900 text-right';
       dd.textContent = a.precision ? a.nom + ' — ' + a.precision : a.nom;
@@ -543,7 +535,7 @@
       li.classList.toggle('text-gray-900', actif);
     });
     $('btn-precedent').classList.toggle('hidden', n === 1);
-    $('btn-suivant').textContent = n === 4 ? 'Transmettre' : 'Suivant';
+    $('btn-suivant').textContent = n === 4 ? I18N.btn_submit : I18N.btn_next;
     if (n === 4) { rendreRecapitulatif(); }
     $('erreur-globale').classList.add('hidden');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -560,13 +552,13 @@
     const valeurs = champs();
     if (n === 1) {
       if (valeurs.nature === 'morale' && !(valeurs.denomination || '').trim()) {
-        return 'Veuillez indiquer la dénomination sociale.';
+        return I18N.err_org;
       }
       if (valeurs.nature !== 'morale' && !(valeurs.nom || '').trim()) {
-        return 'Veuillez indiquer votre nom de famille.';
+        return I18N.err_last_name;
       }
       if (valeurs.nature !== 'morale' && !valeurs.occupation) {
-        return 'Veuillez indiquer votre occupation.';
+        return I18N.err_occupation;
       }
       // Miroir du contrôle serveur : une date illisible écartée en silence
       // ferait croire au client qu'il l'a fournie.
@@ -574,18 +566,18 @@
       if (valeurs.nature !== 'morale' && naissance) {
         const d = new Date(naissance + 'T00:00:00Z');
         if (!/^\d{4}-\d{2}-\d{2}$/.test(naissance) || isNaN(d.getTime())) {
-          return 'La date de naissance doit être au format AAAA-MM-JJ.';
+          return I18N.err_dob_format;
         }
         if (d > new Date()) {
-          return 'La date de naissance ne peut pas être dans le futur.';
+          return I18N.err_dob_future;
         }
       }
     }
     if (n === 2 && !(valeurs.telephone || '').trim()) {
-      return 'Veuillez indiquer un numéro de téléphone.';
+      return I18N.err_phone;
     }
     if (n === 4 && !valeurs.consentement) {
-      return 'Veuillez cocher le consentement pour transmettre le formulaire.';
+      return I18N.err_consent;
     }
     return '';
   }
@@ -622,13 +614,11 @@
       if (r.rep.ok) {
         montrer(etape + 1);
       } else {
-        erreurLocale(r.donnees.erreur ||
-          'Une erreur est survenue. Réessayez dans un instant.');
+        erreurLocale(r.donnees.erreur || I18N.err_generic);
       }
     } catch (e) {
       // Le brouillon local est déjà écrit : rien n'est perdu.
-      erreurLocale('Erreur de réseau. Vos réponses sont conservées sur cet ' +
-        'appareil — réessayez dans un instant.');
+      erreurLocale(I18N.err_network);
     }
     $('btn-suivant').disabled = false;
   });

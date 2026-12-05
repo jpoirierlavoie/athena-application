@@ -40,9 +40,9 @@ FIXED_SENTENCES = {
      "message|default('Aucun élément.')"): (
         "its one includer, parties/_partie_rows.html, renders under "
         "parties.partie_list, which passes no message: the default prints"),
-    ("client/templates/erreur.html", 'message or "Réessayez plus tard."'): (
+    ("client/templates/erreur.html", "message or t('err_page_fallback')"): (
         "client/app.py's error handlers and client/routes.py pass it fixed "
-        "French sentences"),
+        "FR/EN sentences"),
 }
 
 _BANNER_NAMES = ("erreur", "message")

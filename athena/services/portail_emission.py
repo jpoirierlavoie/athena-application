@@ -29,6 +29,8 @@ from services import disponibilites
 from tz import to_mtl
 from utils import courriel
 from utils.cabinet import cabinet_dict
+from utils.client_lang import CLIENT_LANGUAGE_REQUIRED, normalize_client_language
+from utils.format_en import format_date_en, format_datetime_en
 from utils.format_fr import format_date_fr
 from utils.graph import GraphError, GraphNotConfigured
 from utils.logging_setup import log_portail_event
@@ -38,22 +40,25 @@ from utils.validators import normalize_email
 logger = logging.getLogger(__name__)
 
 
-def _generer_lien(email: str, inv_id: str) -> str:
+def _generer_lien(email: str, inv_id: str, *, langue: str = "fr") -> str:
     """Firebase email-link (oobCode) — single-use, bound to the email.
 
     Raises on failure (e.g. the « email link » provider not enabled in the
     Firebase console, ops checklist §12.8).
     """
+    lang_q = "en" if langue == "en" else "fr"
     acs = fb_auth.ActionCodeSettings(
-        url=f"https://{PORTAIL_HOST}/entree?i={inv_id}",
+        url=f"https://{PORTAIL_HOST}/entree?i={inv_id}&lang={lang_q}",
         handle_code_in_app=True,
     )
     return fb_auth.generate_sign_in_with_email_link(email, acs)
 
 
-def generer_lien_connexion(email: str, inv_id: str) -> str:
+def generer_lien_connexion(
+    email: str, inv_id: str, *, langue: str = "fr"
+) -> str:
     """Public alias of :func:`_generer_lien` for task handlers."""
-    return _generer_lien(email, inv_id)
+    return _generer_lien(email, inv_id, langue=langue)
 
 
 def preparer_utilisateur_portail(email_n: str) -> list[str]:
@@ -97,6 +102,20 @@ _COURRIELS = {
         "reception/_invitation_rdv.html",
     ),
 }
+_COURRIELS_EN = {
+    "documents": (
+        "Document transmission",
+        "reception/_invitation_documents.html",
+    ),
+    "intake": (
+        "Opening of your file",
+        "reception/_invitation_ouverture.html",
+    ),
+    "rdv": (
+        "Scheduling your appointment",
+        "reception/_invitation_rdv.html",
+    ),
+}
 _COURRIELS_RDV_ETAT = {
     "en_attente_courriel": (
         "Vérification de votre demande de rendez-vous",
@@ -111,34 +130,61 @@ _COURRIELS_RDV_ETAT = {
         "reception/_invitation_rdv_gestion.html",
     ),
 }
+_COURRIELS_RDV_ETAT_EN = {
+    "en_attente_courriel": (
+        "Verification of your appointment request",
+        "reception/_invitation_rdv_verification.html",
+    ),
+    "a_confirmer": (
+        "Managing your appointment",
+        "reception/_invitation_rdv_gestion.html",
+    ),
+    "confirme": (
+        "Managing your appointment",
+        "reception/_invitation_rdv_gestion.html",
+    ),
+}
 
 
 def _corps_invitation(invitation: dict, lien: str) -> tuple[str, str]:
-    """Corps de l'invitation, selon le type et l'état RDV. Rend (objet, corps_html)."""
+    """Corps de l'invitation, selon le type, l'état RDV et la langue. Rend (objet, corps_html)."""
+    lang = inv_model.langue_de(invitation)
+    use_en = lang == "en"
     type_ = invitation.get("type") or "documents"
     if type_ == "rdv":
         etat_rdv = invitation.get("etat_rdv") or ""
-        prefixe, gabarit = _COURRIELS_RDV_ETAT.get(etat_rdv, _COURRIELS["rdv"])
+        table_rdv = _COURRIELS_RDV_ETAT_EN if use_en else _COURRIELS_RDV_ETAT
+        table_base = _COURRIELS_EN if use_en else _COURRIELS
+        prefixe, gabarit = table_rdv.get(etat_rdv, table_base["rdv"])
     else:
-        prefixe, gabarit = _COURRIELS.get(type_, _COURRIELS["documents"])
+        table_base = _COURRIELS_EN if use_en else _COURRIELS
+        prefixe, gabarit = table_base.get(type_, table_base["documents"])
     display_label = invitation.get("display_label", "")
     label_phrase = display_label
-    if label_phrase.lower().startswith("dossier "):
-        label_phrase = label_phrase[len("dossier "):].strip() or display_label
+    prefix_strip = "file " if use_en else "dossier "
+    if label_phrase.lower().startswith(prefix_strip):
+        label_phrase = label_phrase[len(prefix_strip):].strip() or display_label
     _cab = cabinet_dict()
     quand_rdv = ""
     slot_debut = invitation.get("slot_debut_utc")
     if slot_debut is not None:
         local = to_mtl(slot_debut)
-        quand_rdv = f"{format_date_fr(local.date())} à {local.strftime('%H h %M')}"
+        quand_rdv = (
+            format_datetime_en(local)
+            if use_en
+            else f"{format_date_fr(local.date())} à {local.strftime('%H h %M')}"
+        )
+    exp_date = to_mtl(invitation["expires_at"]).date()
+    date_expiration = format_date_en(exp_date) if use_en else format_date_fr(exp_date)
     corps = render_template(
         gabarit,
+        lang=lang,
         display_label=display_label,
         display_label_phrase=label_phrase,
         lien=lien,
         max_file_mb=PORTAIL_MAX_FILE_MB,
-        date_expiration=format_date_fr(to_mtl(invitation["expires_at"]).date()),
-        url_secours=f"https://{PORTAIL_HOST}/entree?i={invitation['id']}",
+        date_expiration=date_expiration,
+        url_secours=f"https://{PORTAIL_HOST}/entree?i={invitation['id']}&lang={lang}",
         quand_rdv=quand_rdv,
         duree_minutes=invitation.get("duree_minutes"),
         firm_name=_cab.get("nom", ""),
@@ -179,7 +225,9 @@ def expedier_courriel(
     return _expedier(email, objet, corps_html, lien, invitation_id)
 
 
-def envoyer_refus_rdv_portail(hearing: dict) -> tuple[bool, str]:
+def envoyer_refus_rdv_portail(
+    hearing: dict, *, lang: Optional[str] = None
+) -> tuple[bool, str]:
     """Send polite non-mandate refusal email for a refused public portal RDV.
 
     Lives here (not ``services/rendez_vous.py``) so MCP-reachable services
@@ -191,18 +239,34 @@ def envoyer_refus_rdv_portail(hearing: dict) -> tuple[bool, str]:
             "Rendez-vous refusé dans Athéna, mais le courriel de refus "
             "n'a pas pu être envoyé (Graph non configuré ou adresse absente)."
         )
-    display_label = (hearing.get("title") or "Rendez-vous").strip()
+    eff_lang = (
+        "en"
+        if normalize_client_language(lang or hearing.get("client_language")) == "en"
+        else "fr"
+    )
+    use_en = eff_lang == "en"
+    default_label = "Appointment" if use_en else "Rendez-vous"
+    display_label = (hearing.get("title") or default_label).strip()
     start = hearing.get("start_datetime")
-    quand_fr = "créneau demandé"
+    quand_str = "requested time slot" if use_en else "créneau demandé"
     if isinstance(start, datetime):
         local = to_mtl(start)
-        quand_fr = f"{format_date_fr(local.date())} à {local.strftime('%H h %M')}"
+        quand_str = (
+            format_datetime_en(local)
+            if use_en
+            else f"{format_date_fr(local.date())} à {local.strftime('%H h %M')}"
+        )
     cab = cabinet_dict()
-    objet = f"Suite à votre demande de rendez-vous — {display_label}"
+    objet = (
+        f"Regarding your appointment request — {display_label}"
+        if use_en
+        else f"Suite à votre demande de rendez-vous — {display_label}"
+    )
     corps = render_template(
         "reception/_refus_rdv_portail.html",
+        lang=eff_lang,
         display_label=display_label,
-        quand_fr=quand_fr,
+        quand_fr=quand_str,
         firm_name=cab.get("nom", ""),
         firm_phone=cab.get("telephone", ""),
         firm_email=cab.get("courriel", ""),
@@ -254,6 +318,7 @@ def emettre_invitation(
     type_rdv_cle: Optional[str] = None,
     duree_minutes: Optional[int] = None,
     ordre_du_jour: Optional[str] = None,
+    langue: str = "fr",
 ) -> tuple[Optional[dict], list[str], str]:
     """Create + send an invitation. Returns (invitation, errors, lien_manuel).
 
@@ -263,6 +328,10 @@ def emettre_invitation(
     email_n = normalize_email(email or "")
     if not email_n:
         return None, ["Adresse courriel invalide."], ""
+
+    lang_clean = normalize_client_language(langue)
+    if lang_clean not in ("fr", "en"):
+        return None, [CLIENT_LANGUAGE_REQUIRED], ""
 
     user_errors = preparer_utilisateur_portail(email_n)
     if user_errors:
@@ -300,10 +369,15 @@ def emettre_invitation(
             return None, [
                 f"La durée doit être comprise entre {DURATION_MIN} et {DURATION_MAX} minutes."
             ], ""
+        agenda_default = str(
+            (cfg_type.get("ordre_du_jour_en") if lang_clean == "en" else cfg_type.get("ordre_du_jour"))
+            or cfg_type.get("ordre_du_jour")
+            or ""
+        )
         agenda_src = (
             str(ordre_du_jour)
             if ordre_du_jour is not None and str(ordre_du_jour).strip()
-            else str(cfg_type.get("ordre_du_jour") or "")
+            else agenda_default
         )
         agenda_propre = agenda_src.replace("\r\n", "\n").replace("\r", "\n").strip()
         if (
@@ -317,15 +391,20 @@ def emettre_invitation(
                 "L'ordre du jour minuté est requis, sans chevrons (< ou >), "
                 f"et d'au plus {AGENDA_MAX} caractères."
             ], ""
+        libelle_cfg = str(
+            (cfg_type.get("libelle_en") if lang_clean == "en" else cfg_type.get("libelle"))
+            or cfg_type.get("libelle")
+            or ("Appointment" if lang_clean == "en" else "Rendez-vous")
+        )
         if not (display_label or "").strip():
-            display_label = str(cfg_type.get("libelle") or "Rendez-vous")
+            display_label = libelle_cfg
         if jours is None:
             horizon = int(reglages.get("horizon_jours") or 60)
             jours = min(max(horizon + 7, 14), 190)
         extra_creer = {
             "rdv_mode": "invite",
             "type_rdv_cle": cle,
-            "type_rdv_libelle": str(cfg_type.get("libelle") or ""),
+            "type_rdv_libelle": libelle_cfg,
             "duree_minutes": duree,
             "etat_rdv": "a_choisir",
             "preavis_modification_heures": int(
@@ -337,6 +416,7 @@ def emettre_invitation(
         type_, email_n,
         dossier_id=dossier_id, partie_id=partie_id, client_name=client_name,
         display_label=display_label, jours=jours, prefill=prefill,
+        langue=lang_clean,
         **extra_creer,
     )
     if errors or invitation is None:
@@ -355,7 +435,7 @@ def emettre_invitation(
         disponibilites.rafraichir_disponibilites_best_effort()
 
     try:
-        lien = _generer_lien(email_n, invitation["id"])
+        lien = _generer_lien(email_n, invitation["id"], langue=lang_clean)
     except Exception:
         logger.exception("portail sign-in link generation failed")
         inv_model.revoquer(invitation["id"])
@@ -392,8 +472,9 @@ def renvoyer_invitation(inv_id: str) -> tuple[bool, str, str]:
         # anti-enumeration flow, which must not learn why.
         return False, "Invitation invalide ou expirée.", ""
 
+    lang = inv_model.langue_de(invitation)
     try:
-        lien = _generer_lien(invitation["email"], inv_id)
+        lien = _generer_lien(invitation["email"], inv_id, langue=lang)
     except Exception:
         logger.exception("portail resend link generation failed")
         return False, "Impossible de générer le lien de connexion.", ""

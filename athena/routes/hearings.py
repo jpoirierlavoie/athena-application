@@ -26,6 +26,12 @@ from security import safe_internal_redirect, sanitize
 from services import disponibilites
 from services import transcription_reunion
 from utils import dav_classification, graph_teams, recurrence
+from utils.client_lang import (
+    CLIENT_LANGUAGE_REQUIRED,
+    VALID_CLIENT_LANGUAGES,
+    normalize_client_language,
+    resolve_parties_client_language,
+)
 from utils.deadlines import today_mtl
 from utils.graph import GraphError, GraphNotConfigured
 from utils.logging_setup import (
@@ -180,6 +186,10 @@ def _template_context() -> dict:
         t: default_agenda_for_hearing_type(reglages, t)
         for t in VALID_HEARING_TYPES_EXTRAJUDICIAIRE
     }
+    teams_default_agendas_en = {
+        t: default_agenda_for_hearing_type(reglages, t, lang="en")
+        for t in VALID_HEARING_TYPES_EXTRAJUDICIAIRE
+    }
     return {
         "form_dates": _form_dates,
         "hearing_type_labels": HEARING_TYPE_LABELS,
@@ -213,7 +223,9 @@ def _template_context() -> dict:
             Config.TEAMS_REUNIONS_ACTIF and Config.teams_configured()
         ),
         "teams_default_agendas": teams_default_agendas,
+        "teams_default_agendas_en": teams_default_agendas_en,
         "generer_teams": False,
+        "teams_lang": "",
         "teams_attendee_emails": "",
         "teams_agenda": teams_default_agendas.get("consultation", ""),
         "message": "",
@@ -609,6 +621,12 @@ def _collect_client_emails(dossier: dict) -> str:
     return ", ".join(emails)
 
 
+def _resolve_dossier_client_language(dossier: dict) -> str:
+    """Resolve unambiguous 'fr'/'en' language from dossier clients."""
+    parties = [get_partie(pid) for pid in dossier.get("client_ids") or []]
+    return resolve_parties_client_language(parties)
+
+
 @hearings_bp.route("/new")
 @login_required
 def hearing_new() -> str:
@@ -617,6 +635,7 @@ def hearing_new() -> str:
     dossier_id = request.args.get("dossier_id", "")
     prefilled = None
     teams_attendee_emails = ""
+    teams_lang = ""
     if dossier_id:
         dossier = get_dossier(dossier_id)
         if dossier:
@@ -627,10 +646,17 @@ def hearing_new() -> str:
                 "court": dossier.get("tribunal", ""),
             }
             teams_attendee_emails = _collect_client_emails(dossier)
+            teams_lang = _resolve_dossier_client_language(dossier)
+    agenda_map = (
+        ctx["teams_default_agendas_en"]
+        if teams_lang == "en"
+        else ctx["teams_default_agendas"]
+    )
     ctx.update(
         hearing=prefilled, errors=[],
         teams_attendee_emails=teams_attendee_emails,
-        teams_agenda=ctx["teams_default_agendas"].get("consultation", ""),
+        teams_lang=teams_lang,
+        teams_agenda=agenda_map.get("consultation", ""),
         return_to=safe_internal_redirect(request.args.get("return_to"), ""),
     )
     return render_template("hearings/form.html", **ctx)
@@ -645,6 +671,7 @@ def hearing_create() -> str:
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
     frequence, count, until = _recurrence_from_form()
     generer_teams = request.form.get("generer_teams") == "on"
+    raw_teams_lang = request.form.get("teams_lang", "")
     raw_emails = request.form.get("teams_attendee_emails", "")
     raw_agenda = (
         request.form.get("teams_agenda", "")
@@ -664,6 +691,7 @@ def hearing_create() -> str:
             errors=errors,
             return_to=return_to,
             generer_teams=generer_teams,
+            teams_lang=normalize_client_language(raw_teams_lang),
             teams_attendee_emails=raw_emails,
             teams_agenda=raw_agenda,
         )
@@ -710,9 +738,15 @@ def hearing_create() -> str:
                 seen_emails.add(norm)
                 parsed_emails.append(norm)
 
+        teams_lang = normalize_client_language(raw_teams_lang)
+        if teams_lang not in VALID_CLIENT_LANGUAGES:
+            return _reject([CLIENT_LANGUAGE_REQUIRED])
+
         if not raw_agenda:
             raw_agenda = default_agenda_for_hearing_type(
-                get_rendez_vous_reglages(), data.get("hearing_type", "")
+                get_rendez_vous_reglages(),
+                data.get("hearing_type", ""),
+                lang=teams_lang,
             )
         if (
             len(raw_agenda) > 2000
@@ -744,6 +778,7 @@ def hearing_create() -> str:
                 ordre_du_jour=raw_agenda,
                 courriels_invites=tuple(parsed_emails),
                 transaction_id=f"pallas-teams-{uuid.uuid4()}",
+                lang=teams_lang,
             )
         except (GraphError, GraphNotConfigured):
             log_bookings_event(
@@ -762,6 +797,7 @@ def hearing_create() -> str:
         data["online_meeting_id"] = teams_res["online_meeting_id"]
         data["teams_agenda"] = raw_agenda
         data["attendee_emails"] = parsed_emails
+        data["client_language"] = teams_lang
         data["transcript_status"] = (
             "en_attente" if teams_res["online_meeting_id"] else ""
         )
@@ -1387,7 +1423,10 @@ def hearing_update(hearing_id: str) -> str:
         new_status = hearing.get("status")
         if new_status == "annulée" and old_status != "annulée":
             try:
-                graph_teams.annuler_reunion_teams(graph_event_id)
+                graph_teams.annuler_reunion_teams(
+                    graph_event_id,
+                    lang=existing_hearing.get("client_language") or "fr",
+                )
                 log_bookings_event(
                     "teams_reunion_annulee", hearing_id=hearing_id
                 )
@@ -1632,7 +1671,8 @@ def hearing_delete(hearing_id: str) -> str:
             try:
                 if existing_hearing.get("source") == "portail":
                     graph_teams.annuler_reunion_teams(
-                        existing_hearing["graph_event_id"]
+                        existing_hearing["graph_event_id"],
+                        lang=existing_hearing.get("client_language") or "fr",
                     )
                 else:
                     graph_teams.supprimer_reunion_teams(

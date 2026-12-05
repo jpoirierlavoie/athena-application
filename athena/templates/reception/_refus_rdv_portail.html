@@ -1,7 +1,21 @@
 {# Avis courtois envoyé au demandeur lorsque le cabinet décline une demande /rdv. #}
 {% extends "reception/_courriel_cadre.html" %}
-{% block email_kicker %}Suite à votre demande de rendez-vous{% endblock %}
+{% set _en = (lang is defined and lang == 'en') %}
+{% block email_kicker %}{{ 'Regarding your appointment request' if _en else 'Suite à votre demande de rendez-vous' }}{% endblock %}
 {% block email_body %}
+{% if _en %}
+<p style="margin: 0 0 12px 0;">Hello,</p>
+
+<p style="margin: 0 0 12px 0; padding: 12px 14px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; color: #111827;">We acknowledge receipt of your appointment request for
+<strong>{{ quand_fr }}</strong> ({{ display_label }}).</p>
+
+<p style="margin: 0 0 12px 0;">Unfortunately, we are unable to accommodate this appointment in this
+context. No mandate or lawyer-client relationship has been formed as a
+result of this request.</p>
+
+<p style="margin: 0 0 12px 0;">We invite you, where appropriate, to consult another lawyer or the referral
+service of your local Bar.</p>
+{% else %}
 <p style="margin: 0 0 12px 0;">Bonjour,</p>
 
 <p style="margin: 0 0 12px 0; padding: 12px 14px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; color: #111827;">Nous accusons réception de votre demande de rendez-vous pour le
@@ -13,6 +27,7 @@ n'a été formé à la suite de cette demande.</p>
 
 <p style="margin: 0 0 12px 0;">Nous vous invitons, le cas échéant, à consulter un autre professionnel ou
 le service de référence du Barreau de votre région.</p>
+{% endif %}
 
 {% if firm_name or firm_phone or firm_email %}
 <p style="margin: 16px 0 0 0; color: #4B5563;">

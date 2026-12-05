@@ -1,7 +1,25 @@
 {# Vérification de courriel pour une demande publique sur /rdv (portail Lot 2). #}
 {% extends "reception/_courriel_cadre.html" %}
-{% block email_kicker %}Vérification de demande de rendez-vous{% endblock %}
+{% set _en = (lang is defined and lang == 'en') %}
+{% block email_kicker %}{{ 'Appointment request verification' if _en else 'Vérification de demande de rendez-vous' }}{% endblock %}
 {% block email_body %}
+{% if _en %}
+<p style="margin: 0 0 12px 0;">Hello,</p>
+
+<p style="margin: 0 0 12px 0;">You submitted an appointment request on our portal
+(<strong>{{ display_label }}</strong>{% if quand_rdv %}, requested time on {{ quand_rdv }}{% endif %}).</p>
+
+<p style="margin: 0 0 10px 0;">To confirm your email address and hold this time slot with our firm,
+click the secure button below:</p>
+
+<p style="margin: 16px 0;">
+  <a href="{{ lien }}" style="display: inline-block; background-color: #111827; color: #FFFFFF; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-weight: 600; font-size: 14px;">verify my email and hold this time slot</a>
+</p>
+
+<p style="margin: 0 0 12px 0; padding: 10px 12px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; font-size: 13px; color: #4B5563;">Until this verification is completed, the time slot remains available to
+others. Submitting a request does not create a lawyer-client relationship
+prior to conflict-of-interest checks and written confirmation from the firm.</p>
+{% else %}
 <p style="margin: 0 0 12px 0;">Bonjour,</p>
 
 <p style="margin: 0 0 12px 0;">Vous avez effectué une demande de rendez-vous sur notre portail
@@ -17,6 +35,7 @@ cabinet, cliquez sur le bouton sécurisé suivant&nbsp;:</p>
 <p style="margin: 0 0 12px 0; padding: 10px 12px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; font-size: 13px; color: #4B5563;">Tant que cette vérification n'est pas effectuée, le créneau demeure libre.
 Le dépôt d'une demande ne crée aucune relation avocat-client avant
 vérification des conflits d'intérêts et confirmation écrite du cabinet.</p>
+{% endif %}
 
 {% include "reception/_invitation_pied.html" %}
 {% endblock %}

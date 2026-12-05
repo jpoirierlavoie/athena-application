@@ -45,6 +45,7 @@ from client.config import (
     PORTAIL_RDV_ACTIF,
     STATUTS_FERMES,
 )
+from client.i18n import normalize_lang, tr, translate_rdv_notice
 from client.services import (
     disponibilites,
     invitations,
@@ -60,15 +61,6 @@ logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
 _MAX_PORTAIL_TOKEN_AGE_SECONDS = 10 * 60
-# Réponse CONSTANTE de /api/renvoi — identique que l'invitation existe ou non,
-# soit active, ou ait épuisé son plafond de renvois (§6.3 anti-énumération).
-# Elle porte le canal de secours (D-5) précisément parce qu'elle ne peut PAS
-# dire au client que son plafond est atteint : sans cela, il attendrait un
-# courriel qui n'arrivera jamais.
-_REPONSE_RENVOI = (
-    "Si l'invitation est valide, un nouveau lien vient d'être transmis. "
-    "Si vous ne recevez rien, joignez-nous au (514) 737-2525."
-)
 
 # Endpoints reachable WITHOUT a session (spec §6.5). Everything else goes
 # through the guard below.
@@ -98,6 +90,7 @@ _STATUTS_TERMINAUX = STATUTS_FERMES
 
 
 def _refus(reason: str):
+    lang = getattr(g, "lang", "fr")
     log_portail_event(
         "session_refusee", "refused",
         invitation_id=session.get("inv_id"), reason=reason,
@@ -108,28 +101,25 @@ def _refus(reason: str):
     # page. ») on top of the first. Popping these IS the logout — _garde still
     # denies at `if not inv_id`.
     for cle in ("inv_id", "uid", "email", "batch", "seq",
-                "files_count", "total_bytes", "intake"):
+                "files_count", "total_bytes", "intake", "lang"):
         session.pop(cle, None)
     if request.path.startswith("/api/"):
-        return jsonify({"erreur": "Invitation invalide ou expirée."}), 401
+        return jsonify({"erreur": tr("err_invalid_or_expired", lang)}), 401
     return redirect(url_for("portail.entree"))
 
 
 def _indisponible():
     """A read failed — deny WITHOUT destroying the session (fail closed, but
     not destructively: the invitation is re-read on the next request)."""
+    lang = getattr(g, "lang", "fr")
+    msg = tr("err_unavailable", lang)
     log_portail_event(
         "session_refusee", "failure",
         invitation_id=session.get("inv_id"), reason="lecture_indisponible",
     )
     if request.path.startswith("/api/"):
-        return jsonify({
-            "erreur": "Service momentanément indisponible. "
-                      "Réessayez dans un instant."
-        }), 503
-    return render_template("erreur.html", message=(
-        "Service momentanément indisponible. Réessayez dans un instant."
-    )), 503
+        return jsonify({"erreur": msg}), 503
+    return render_template("erreur.html", message=msg), 503
 
 
 # Type d'invitation exigé PAR ENDPOINT. C'était une égalité globale
@@ -280,6 +270,10 @@ def _garde():
     elif not invitations.peut_televerser(invitation):
         return _refus("inactive")
     g.invitation = invitation
+    if not getattr(g, "_explicit_lang", False):
+        inv_lang = normalize_lang(invitation.get("langue"))
+        if inv_lang:
+            g.lang = inv_lang
     return None
 
 
@@ -344,7 +338,9 @@ def sante():
 
 def _session_refusee(reason: str):
     log_portail_event("session_refusee", "refused", reason=reason)
-    return jsonify({"erreur": "Invitation invalide ou expirée."}), 403
+    return jsonify({
+        "erreur": tr("err_invalid_or_expired", getattr(g, "lang", "fr"))
+    }), 403
 
 
 @portail_bp.post("/session")
@@ -395,8 +391,7 @@ def creer_session():
             "session_refusee", "failure", reason="lecture_indisponible",
         )
         return jsonify({
-            "erreur": "Service momentanément indisponible. "
-                      "Réessayez dans un instant."
+            "erreur": tr("err_unavailable", getattr(g, "lang", "fr"))
         }), 503
     # Distinct log reasons (internal diagnostics only — the CLIENT always sees
     # the same generic message, §6.3).
@@ -412,6 +407,10 @@ def creer_session():
     session["inv_id"] = inv_id
     session["uid"] = decoded["uid"]
     session["email"] = invitation["email"]
+    inv_lang = normalize_lang(invitation.get("langue")) or "fr"
+    sess_lang = g.lang if getattr(g, "_explicit_lang", False) else inv_lang
+    session["lang"] = sess_lang
+    g.lang = sess_lang
     if invitation.get("type") == "documents":
         # Le LOT est frappé ICI — l'unique requête de la session sans
         # concurrence — jamais au premier téléversement : la première vague
@@ -500,7 +499,9 @@ def api_renvoi():
             )
 
     # ALWAYS the identical response, valid or not — anti-enumeration.
-    return jsonify({"message": _REPONSE_RENVOI})
+    return jsonify({
+        "message": tr("renvoi_constant_reply", getattr(g, "lang", "fr"))
+    })
 
 
 # ── Transmission (§7) ────────────────────────────────────────────────────
@@ -590,20 +591,14 @@ def api_televersement():
             "televersement_rejete", "refused",
             invitation_id=invitation["id"], reason="extension",
         )
-        return jsonify({
-            "erreur": "Type de fichier non admis. Formats acceptés : PDF, "
-                      "images (JPEG, PNG, HEIC, TIFF), documents Office, "
-                      "texte, courriels (EML, MSG), archives ZIP, audio "
-                      "et vidéo."
-        }), 422
+        return jsonify({"erreur": tr("upload_bad_ext", g.lang)}), 422
     if size <= 0 or size > PORTAIL_MAX_FILE_MB * _MIB:
         log_portail_event(
             "televersement_rejete", "refused",
             invitation_id=invitation["id"], reason="taille",
         )
         return jsonify({
-            "erreur": f"Chaque fichier doit faire entre 1 octet et "
-                      f"{PORTAIL_MAX_FILE_MB} Mo."
+            "erreur": tr("upload_bad_size", g.lang, max_mb=PORTAIL_MAX_FILE_MB)
         }), 422
 
     # Quota spans the WHOLE invitation, not just this session: since D-2 lets a
@@ -624,17 +619,13 @@ def api_televersement():
             "televersement_rejete", "refused",
             invitation_id=invitation["id"], reason="quota_files",
         )
-        return jsonify({
-            "erreur": "Nombre maximal de fichiers atteint pour cette transmission."
-        }), 422
+        return jsonify({"erreur": tr("upload_quota_files", g.lang)}), 422
     if total_bytes + size > quota_octets:
         log_portail_event(
             "televersement_rejete", "refused",
             invitation_id=invitation["id"], reason="quota_volume",
         )
-        return jsonify({
-            "erreur": "Volume maximal de la transmission atteint."
-        }), 422
+        return jsonify({"erreur": tr("upload_quota_volume", g.lang)}), 422
 
     batch = session.get("batch")
     if not batch:
@@ -655,9 +646,7 @@ def api_televersement():
         url = stockage.ouvrir_session_reprenable(objet, content_type, size)
     except Exception:
         logger.exception("portal resumable-session open failed")
-        return jsonify({
-            "erreur": "Erreur lors de l'ouverture du téléversement. Réessayez."
-        }), 503
+        return jsonify({"erreur": tr("upload_open_error", g.lang)}), 503
 
     session["files_count"] = session_files + 1
     session["total_bytes"] = session_bytes + size
@@ -674,27 +663,27 @@ def api_finaliser():
     inv_id = invitation["id"]
     batch = session.get("batch")
     if not batch:
-        return jsonify({"erreur": "Aucune transmission en cours."}), 400
+        return jsonify({"erreur": tr("final_no_batch", g.lang)}), 400
 
     donnees = request.get_json(silent=True) or {}
     fichiers = donnees.get("files")
     if not isinstance(fichiers, list) or not fichiers:
-        return jsonify({"erreur": "Aucun fichier reçu."}), 400
+        return jsonify({"erreur": tr("final_no_files", g.lang)}), 400
 
     prefixe = f"submissions/{inv_id}/{batch}/files/"
     propres = []
     for f in fichiers:
         if not isinstance(f, dict):
-            return jsonify({"erreur": "Requête invalide."}), 400
+            return jsonify({"erreur": tr("final_invalid_req", g.lang)}), 400
         objet = str(f.get("objet") or "")
         # The client only ever names objects of ITS OWN batch — anything
         # else is a forged payload.
         if not objet.startswith(prefixe):
-            return jsonify({"erreur": "Requête invalide."}), 400
+            return jsonify({"erreur": tr("final_invalid_req", g.lang)}), 400
         try:
             size = max(int(f.get("size") or 0), 0)
         except (TypeError, ValueError):
-            return jsonify({"erreur": "Requête invalide."}), 400
+            return jsonify({"erreur": tr("final_invalid_req", g.lang)}), 400
         propres.append({
             "objet": objet,
             # Nom d'origine INTÉGRAL (valeur probante, §4) — the sanitized
@@ -741,9 +730,7 @@ def api_finaliser():
         }), 200
     except Exception:
         logger.exception("portal envelope write failed")
-        return jsonify({
-            "erreur": "Erreur lors de la soumission. Réessayez."
-        }), 503
+        return jsonify({"erreur": tr("final_submit_error", g.lang)}), 503
 
     # The envelope is written — the submission is ACQUIRED. An enqueue
     # failure must NOT fail the finalization (§7.4): the reconciliation cron
@@ -827,29 +814,33 @@ _LIBRES_REFUSES = {
     "poste": "Poste ou profession",
     "employeur": occupations.ORGANIZATION_LABEL_DEFAULT,
 }
+_LIBRES_REFUSES_EN = {
+    "poste": "Job title or profession",
+    "employeur": occupations.ORGANIZATION_LABEL_DEFAULT_EN,
+}
 
 
-def _refus_charge(charge: dict) -> str:
-    """Le message français d'un refus, ou « » si la charge est recevable."""
+def _refus_charge(charge: dict, lang: str = "fr") -> str:
+    """Localized refusal message, or ``''`` when the payload is valid."""
+    l = "en" if lang == "en" else "fr"
     if "occupation" in charge:
         valeur = charge.get("occupation")
         if not isinstance(valeur, str) or (
             valeur.strip() and valeur.strip() not in occupations.OCCUPATIONS
         ):
-            return ("Occupation non reconnue. Rechargez la page : vos "
-                    "réponses sont conservées.")
-    for cle, libelle in _LIBRES_REFUSES.items():
+            return tr("intake_err_occ_unknown", l)
+    libelles = _LIBRES_REFUSES_EN if l == "en" else _LIBRES_REFUSES
+    for cle, libelle in libelles.items():
         if cle not in charge:
             continue
         valeur = charge.get(cle)
         if not isinstance(valeur, str):
-            return f"Réponse invalide au champ « {libelle} »."
+            return tr("intake_err_field_invalid", l, label=libelle)
         maxi = INTAKE_CHAMP_MAX_PAR_NOM.get(cle, INTAKE_CHAMP_MAX)
         if len(valeur.strip()) > maxi:
-            return f"Le champ « {libelle} » dépasse {maxi} caractères."
+            return tr("intake_err_field_max", l, label=libelle, max=maxi)
         if _BALISE_RE.search(valeur):
-            return (f"Le champ « {libelle} » ne peut pas contenir de texte "
-                    "entre « < » et « > ».")
+            return tr("intake_err_field_chevrons", l, label=libelle)
     return ""
 
 
@@ -891,35 +882,32 @@ def _brouillon() -> dict:
     return dict(courant) if isinstance(courant, dict) else {}
 
 
-def _valider_final(brouillon: dict) -> list[str]:
+def _valider_final(brouillon: dict, lang: str = "fr") -> list[str]:
     """Contrôles que seule la soumission exige (§4.1)."""
+    l = "en" if lang == "en" else "fr"
     erreurs: list[str] = []
     nature = brouillon.get("nature") or "physique"
     if nature == "morale":
         if not brouillon.get("denomination"):
-            erreurs.append("La dénomination sociale est requise.")
+            erreurs.append(tr("intake_err_org_required", l))
     else:
         if not brouillon.get("nom"):
-            erreurs.append("Le nom de famille est requis.")
+            erreurs.append(tr("intake_err_last_name_required", l))
         # Exigée de l'avocat (art. 14 du Règlement sur la comptabilité et les
         # normes d'exercice professionnel des avocats). Une page chargée avant
         # l'ajout du champ ne l'affiche pas : d'où la consigne de recharger.
         if brouillon.get("occupation") not in occupations.OCCUPATIONS:
-            erreurs.append("L'occupation est requise. Si le champ n'apparaît "
-                           "pas, rechargez la page : vos réponses sont "
-                           "conservées.")
+            erreurs.append(tr("intake_err_occupation_required", l))
     if not brouillon.get("telephone"):
-        erreurs.append("Un numéro de téléphone est requis.")
+        erreurs.append(tr("intake_err_phone_required", l))
     # Facultative — mais si elle est là, elle doit être exploitable : une date
     # illisible silencieusement écartée ferait croire au client qu'il l'a
     # fournie, et le juriste ne la verrait jamais.
     naissance = (brouillon.get("date_naissance") or "").strip()
     if nature != "morale" and naissance and not _date_valide(naissance):
-        erreurs.append("La date de naissance est invalide "
-                       "(format AAAA-MM-JJ, jamais dans le futur).")
+        erreurs.append(tr("intake_err_dob_invalid", l))
     if brouillon.get("consentement") is not True:
-        erreurs.append("Le consentement est requis pour transmettre le "
-                       "formulaire.")
+        erreurs.append(tr("intake_err_consent_required", l))
     return erreurs
 
 
@@ -933,13 +921,18 @@ def page_ouverture():
         prefill = invitation.get("prefill")
         if isinstance(prefill, dict):
             brouillon = _depuis_prefill(prefill)
+    brouillon_affichage = dict(brouillon)
+    if "langue" not in brouillon_affichage:
+        brouillon_affichage["langue"] = normalize_lang(invitation.get("langue")) or g.lang
     # Le courriel est celui de l'INVITATION, jamais un champ libre : il est la
     # cohérence d'identité entre le lien, la session et l'enveloppe.
-    brouillon["courriel"] = invitation.get("email", "")
+    brouillon_affichage["courriel"] = invitation.get("email", "")
+    occ_labels = occupations.occupation_labels_for(g.lang)
+    org_labels, org_label_default = occupations.organization_labels_for(g.lang)
     return render_template(
         "ouverture.html",
         invitation=invitation,
-        brouillon=brouillon,
+        brouillon=brouillon_affichage,
         max_adverses=INTAKE_MAX_ADVERSES,
         nom_max=INTAKE_NOM_MAX,
         precision_max=INTAKE_PRECISION_MAX,
@@ -947,9 +940,9 @@ def page_ouverture():
         # Borne le sélecteur de date natif : on ne naît pas demain.
         aujourdhui=datetime.now(timezone.utc).date().isoformat(),
         deja_soumis=bool(invitation.get("soumissions")),
-        occupation_labels=occupations.OCCUPATION_LABELS,
-        organization_labels=occupations.ORGANIZATION_LABELS,
-        organization_label_default=occupations.ORGANIZATION_LABEL_DEFAULT,
+        occupation_labels=occ_labels,
+        organization_labels=org_labels,
+        organization_label_default=org_label_default,
         sans_employeur=sorted(occupations.WITHOUT_EMPLOYER),
         employeur_max=INTAKE_CHAMP_MAX_PAR_NOM["employeur"],
     )
@@ -958,15 +951,14 @@ def page_ouverture():
 @portail_bp.post("/api/intake/etape")
 def api_intake_etape():
     charge = request.get_json(silent=True) or {}
-    refus = _refus_charge(charge)
+    refus = _refus_charge(charge, lang=g.lang)
     if refus:
         return jsonify({"erreur": refus}), 422
     fusionne = {**_brouillon(), **_nettoyer_etape(charge)}
     fusionne.pop("courriel", None)      # jamais du client : il vient du doc
     if _brouillon_trop_gros(fusionne):
         return jsonify({
-            "erreur": "Vos réponses dépassent la taille permise. Abrégez les "
-                      "précisions, puis réessayez."
+            "erreur": tr("intake_err_draft_too_large", g.lang)
         }), 422
     session["intake"] = fusionne
     log_portail_event(
@@ -981,7 +973,7 @@ def api_intake_finaliser():
     invitation = g.invitation
     inv_id = invitation["id"]
     charge = request.get_json(silent=True) or {}
-    refus = _refus_charge(charge)
+    refus = _refus_charge(charge, lang=g.lang)
     if refus:
         return jsonify({"erreur": refus}), 422
     # La dernière étape porte l'état complet : un client qui a rechargé la page
@@ -991,11 +983,10 @@ def api_intake_finaliser():
     brouillon.pop("courriel", None)
     if _brouillon_trop_gros(brouillon):
         return jsonify({
-            "erreur": "Vos réponses dépassent la taille permise. Abrégez les "
-                      "précisions, puis réessayez."
+            "erreur": tr("intake_err_draft_too_large", g.lang)
         }), 422
 
-    erreurs = _valider_final(brouillon)
+    erreurs = _valider_final(brouillon, lang=g.lang)
     if erreurs:
         return jsonify({"erreur": " ".join(erreurs)}), 422
     brouillon = _donnees_pertinentes(brouillon)
@@ -1025,6 +1016,7 @@ def api_intake_finaliser():
             "accepte": True,
             "horodatage": datetime.now(timezone.utc).isoformat(),
             "version_texte": INTAKE_CONSENTEMENT_VERSION,
+            "langue_texte": g.lang,
         },
         # Emplacement RÉSERVÉ (§6) : aucune pièce d'identité n'est collectée.
         "pieces_identite": None,
@@ -1044,9 +1036,7 @@ def api_intake_finaliser():
         }), 200
     except Exception:
         logger.exception("portal intake envelope write failed")
-        return jsonify({
-            "erreur": "Erreur lors de la soumission. Réessayez."
-        }), 503
+        return jsonify({"erreur": tr("final_submit_error", g.lang)}), 503
 
     try:
         taches.signaler("soumise", inv_id, batch=batch)
@@ -1089,10 +1079,10 @@ def page_rdv_public():
             page_data={},
         )
     dispo = disponibilites.lire_disponibilites()
-    types_pub = disponibilites.types_publics(dispo)
+    types_pub = disponibilites.types_publics(dispo, lang=g.lang)
     durees = sorted({int(t["duree_minutes"]) for t in types_pub})
     jours_par_duree = {
-        str(d): disponibilites.formater_creneaux_par_jour(dispo, d)
+        str(d): disponibilites.formater_creneaux_par_jour(dispo, d, lang=g.lang)
         for d in durees
     }
     a_des_creneaux = any(bool(v) for v in jours_par_duree.values())
@@ -1114,21 +1104,19 @@ def page_rdv_public():
 @limiter.limit("5 per 15 minutes")
 def api_rdv_demander():
     if not _rdv_actif():
-        return jsonify({
-            "erreur": "La prise de rendez-vous en ligne est momentanément désactivée."
-        }), 503
+        return jsonify({"erreur": tr("rdv_disabled", g.lang)}), 503
     dispo = disponibilites.lire_disponibilites()
     if dispo is None:
-        return jsonify({
-            "erreur": "Les disponibilités ne sont pas accessibles pour le moment."
-        }), 503
+        return jsonify({"erreur": tr("rdv_err_dispo_unavailable", g.lang)}), 503
 
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         payload = {}
-    propre, erreur = rdv_validation.valider_demande_rdv_publique(payload, dispo)
+    propre, erreur = rdv_validation.valider_demande_rdv_publique(
+        payload, dispo, lang=g.lang
+    )
     if erreur or propre is None:
-        return jsonify({"erreur": erreur or "Requête invalide."}), 422
+        return jsonify({"erreur": erreur or tr("final_invalid_req", g.lang)}), 422
 
     req_id = uuid.uuid4().hex
     envelope = {
@@ -1142,9 +1130,7 @@ def api_rdv_demander():
         )
     except Exception:
         logger.exception("portal rdv demand quarantine write failed")
-        return jsonify({
-            "erreur": "Service momentanément indisponible. Réessayez dans un instant."
-        }), 503
+        return jsonify({"erreur": tr("err_unavailable", g.lang)}), 503
 
     try:
         taches.signaler("rdv_demande", req_id, batch=req_id)
@@ -1154,9 +1140,7 @@ def api_rdv_demander():
             "tache_enfilage_echec", "failure",
             invitation_id=req_id, batch=req_id, evenement="rdv_demande",
         )
-        return jsonify({
-            "erreur": "Service momentanément indisponible. Réessayez dans un instant."
-        }), 503
+        return jsonify({"erreur": tr("err_unavailable", g.lang)}), 503
 
     log_portail_event("demande_rdv_recue", invitation_id=req_id)
     return jsonify({"ok": True}), 202
@@ -1167,18 +1151,42 @@ def page_rendez_vous():
     if not _rdv_actif():
         return render_template(
             "erreur.html",
-            message="La prise de rendez-vous en ligne est momentanément désactivée.",
+            message=tr("rdv_disabled", g.lang),
         ), 503
     invitation = g.invitation
     etat = invitation.get("etat_rdv") or ""
     duree = int(invitation.get("duree_minutes") or 30)
     slot_dt = rdv_validation._parse_utc(invitation.get("slot_debut_utc"))
     slot_debut_iso = slot_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if slot_dt else ""
-    slot_label_fr = disponibilites.formater_jour_heure_mtl(slot_dt) if slot_dt else ""
+    slot_label = (
+        disponibilites.formater_jour_heure_mtl(slot_dt, lang=g.lang)
+        if slot_dt else ""
+    )
+    dispo = (
+        disponibilites.lire_disponibilites()
+        if etat in ("a_choisir", "creneau_pris", "a_confirmer", "confirme")
+        or invitation.get("type_rdv_cle")
+        else None
+    )
     jours: list[dict] = []
     if etat in ("a_choisir", "creneau_pris", "a_confirmer", "confirme"):
-        dispo = disponibilites.lire_disponibilites()
-        jours = disponibilites.formater_creneaux_par_jour(dispo, duree)
+        jours = disponibilites.formater_creneaux_par_jour(
+            dispo, duree, lang=g.lang
+        )
+    rdv_display_label = invitation.get("display_label") or ""
+    type_cle = str(invitation.get("type_rdv_cle") or "").strip()
+    if type_cle and isinstance(dispo, dict):
+        for item in dispo.get("types_rdv") or ():
+            if isinstance(item, dict) and str(item.get("cle") or "").strip() == type_cle:
+                rdv_display_label = (
+                    str(item.get("libelle_en") or item.get("libelle") or "").strip()
+                    if g.lang == "en"
+                    else str(item.get("libelle") or "").strip()
+                ) or rdv_display_label
+                break
+    report_echec_msg = translate_rdv_notice(
+        invitation.get("dernier_report_echec"), g.lang
+    )
     modifiable = (
         rdv_validation.est_modifiable_avant_preavis(invitation)
         if etat in ("a_confirmer", "confirme")
@@ -1194,8 +1202,11 @@ def page_rendez_vous():
     return render_template(
         "rendez_vous.html",
         invitation=invitation,
+        rdv_display_label=rdv_display_label,
+        report_echec_msg=report_echec_msg,
         jours=jours,
-        slot_label_fr=slot_label_fr,
+        slot_label=slot_label,
+        slot_label_fr=slot_label,
         modifiable=modifiable,
         preavis_h=preavis_h,
         page_data=page_data,
@@ -1209,16 +1220,16 @@ def api_rdv_etat():
     return jsonify({
         "etat_rdv": invitation.get("etat_rdv") or "",
         "slot_debut_utc": slot_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if slot_dt else "",
-        "dernier_report_echec": invitation.get("dernier_report_echec") or "",
+        "dernier_report_echec": translate_rdv_notice(
+            invitation.get("dernier_report_echec"), g.lang
+        ),
     })
 
 
 @portail_bp.post("/api/rdv/retenir")
 def api_rdv_retenir():
     if not _rdv_actif():
-        return jsonify({
-            "erreur": "La prise de rendez-vous en ligne est momentanément désactivée."
-        }), 503
+        return jsonify({"erreur": tr("rdv_disabled", g.lang)}), 503
     invitation = g.invitation
     inv_id = invitation["id"]
     if invitation.get("etat_rdv") != "en_attente_courriel":
@@ -1233,33 +1244,29 @@ def api_rdv_retenir():
             "tache_enfilage_echec", "failure",
             invitation_id=inv_id, evenement="rdv_retenir",
         )
-        return jsonify({
-            "erreur": "Service momentanément indisponible. Réessayez dans un instant."
-        }), 503
+        return jsonify({"erreur": tr("err_unavailable", g.lang)}), 503
     return jsonify({"ok": True}), 202
 
 
 @portail_bp.post("/api/rdv/reserver")
 def api_rdv_reserver():
     if not _rdv_actif():
-        return jsonify({
-            "erreur": "La prise de rendez-vous en ligne est momentanément désactivée."
-        }), 503
+        return jsonify({"erreur": tr("rdv_disabled", g.lang)}), 503
     invitation = g.invitation
     inv_id = invitation["id"]
     if invitation.get("etat_rdv") not in ("a_choisir", "creneau_pris"):
-        return jsonify({"erreur": "Ce rendez-vous est déjà enregistré."}), 409
+        return jsonify({"erreur": tr("rdv_err_already_booked", g.lang)}), 409
     dispo = disponibilites.lire_disponibilites()
     if dispo is None:
-        return jsonify({
-            "erreur": "Les disponibilités ne sont pas accessibles pour le moment."
-        }), 503
+        return jsonify({"erreur": tr("rdv_err_dispo_unavailable", g.lang)}), 503
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         payload = {}
-    propre, erreur = rdv_validation.valider_reservation_rdv(payload, invitation, dispo)
+    propre, erreur = rdv_validation.valider_reservation_rdv(
+        payload, invitation, dispo, lang=g.lang
+    )
     if erreur or propre is None:
-        return jsonify({"erreur": erreur or "Requête invalide."}), 422
+        return jsonify({"erreur": erreur or tr("final_invalid_req", g.lang)}), 422
 
     batch = f"{stockage.horodatage_utc_compact()}_{uuid.uuid4().hex[:8]}"
     envelope = {
@@ -1274,9 +1281,7 @@ def api_rdv_reserver():
         )
     except Exception:
         logger.exception("portal rdv reservation write failed")
-        return jsonify({
-            "erreur": "Service momentanément indisponible. Réessayez dans un instant."
-        }), 503
+        return jsonify({"erreur": tr("err_unavailable", g.lang)}), 503
     try:
         taches.signaler("rdv_reserver", inv_id, batch=batch)
     except Exception:
@@ -1285,44 +1290,34 @@ def api_rdv_reserver():
             "tache_enfilage_echec", "failure",
             invitation_id=inv_id, batch=batch, evenement="rdv_reserver",
         )
-        return jsonify({
-            "erreur": "Service momentanément indisponible. Réessayez dans un instant."
-        }), 503
+        return jsonify({"erreur": tr("err_unavailable", g.lang)}), 503
     return jsonify({"ok": True}), 202
 
 
 @portail_bp.post("/api/rdv/reporter")
 def api_rdv_reporter():
     if not _rdv_actif():
-        return jsonify({
-            "erreur": "La prise de rendez-vous en ligne est momentanément désactivée."
-        }), 503
+        return jsonify({"erreur": tr("rdv_disabled", g.lang)}), 503
     invitation = g.invitation
     inv_id = invitation["id"]
     if invitation.get("etat_rdv") not in ("a_confirmer", "confirme"):
-        return jsonify({
-            "erreur": "Ce rendez-vous ne peut pas être déplacé dans son état actuel."
-        }), 409
+        return jsonify({"erreur": tr("rdv_err_cannot_reschedule", g.lang)}), 409
     if not rdv_validation.est_modifiable_avant_preavis(invitation):
-        return jsonify({
-            "erreur": "Le délai minimal pour déplacer ce rendez-vous en ligne est dépassé."
-        }), 422
+        return jsonify({"erreur": tr("rdv_err_reschedule_cutoff", g.lang)}), 422
     dispo = disponibilites.lire_disponibilites()
     if dispo is None:
-        return jsonify({
-            "erreur": "Les disponibilités ne sont pas accessibles pour le moment."
-        }), 503
+        return jsonify({"erreur": tr("rdv_err_dispo_unavailable", g.lang)}), 503
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         payload = {}
-    propre, erreur = rdv_validation.valider_reservation_rdv(payload, invitation, dispo)
+    propre, erreur = rdv_validation.valider_reservation_rdv(
+        payload, invitation, dispo, lang=g.lang
+    )
     if erreur or propre is None:
-        return jsonify({"erreur": erreur or "Requête invalide."}), 422
+        return jsonify({"erreur": erreur or tr("final_invalid_req", g.lang)}), 422
     ancien_dt = rdv_validation._parse_utc(invitation.get("slot_debut_utc"))
     if ancien_dt and propre["slot_debut_utc"] == ancien_dt.strftime("%Y-%m-%dT%H:%M:%SZ"):
-        return jsonify({
-            "erreur": "Veuillez choisir un créneau différent de l'actuel."
-        }), 422
+        return jsonify({"erreur": tr("rdv_err_same_slot", g.lang)}), 422
 
     batch = f"{stockage.horodatage_utc_compact()}_{uuid.uuid4().hex[:8]}"
     envelope = {
@@ -1337,9 +1332,7 @@ def api_rdv_reporter():
         )
     except Exception:
         logger.exception("portal rdv reschedule write failed")
-        return jsonify({
-            "erreur": "Service momentanément indisponible. Réessayez dans un instant."
-        }), 503
+        return jsonify({"erreur": tr("err_unavailable", g.lang)}), 503
     try:
         taches.signaler("rdv_reporter", inv_id, batch=batch)
     except Exception:
@@ -1348,28 +1341,20 @@ def api_rdv_reporter():
             "tache_enfilage_echec", "failure",
             invitation_id=inv_id, batch=batch, evenement="rdv_reporter",
         )
-        return jsonify({
-            "erreur": "Service momentanément indisponible. Réessayez dans un instant."
-        }), 503
+        return jsonify({"erreur": tr("err_unavailable", g.lang)}), 503
     return jsonify({"ok": True}), 202
 
 
 @portail_bp.post("/api/rdv/annuler")
 def api_rdv_annuler():
     if not _rdv_actif():
-        return jsonify({
-            "erreur": "La prise de rendez-vous en ligne est momentanément désactivée."
-        }), 503
+        return jsonify({"erreur": tr("rdv_disabled", g.lang)}), 503
     invitation = g.invitation
     inv_id = invitation["id"]
     if invitation.get("etat_rdv") not in ("a_confirmer", "confirme"):
-        return jsonify({
-            "erreur": "Ce rendez-vous ne peut pas être annulé dans son état actuel."
-        }), 409
+        return jsonify({"erreur": tr("rdv_err_cannot_cancel", g.lang)}), 409
     if not rdv_validation.est_modifiable_avant_preavis(invitation):
-        return jsonify({
-            "erreur": "Le délai minimal pour annuler ce rendez-vous en ligne est dépassé."
-        }), 422
+        return jsonify({"erreur": tr("rdv_err_cancel_cutoff", g.lang)}), 422
 
     batch = f"{stockage.horodatage_utc_compact()}_{uuid.uuid4().hex[:8]}"
     try:
@@ -1380,7 +1365,5 @@ def api_rdv_annuler():
             "tache_enfilage_echec", "failure",
             invitation_id=inv_id, batch=batch, evenement="rdv_annuler",
         )
-        return jsonify({
-            "erreur": "Service momentanément indisponible. Réessayez dans un instant."
-        }), 503
+        return jsonify({"erreur": tr("err_unavailable", g.lang)}), 503
     return jsonify({"ok": True}), 202

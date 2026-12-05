@@ -43,6 +43,7 @@ from client.config import (
     STATUTS_SESSION,
 )
 from security import sanitize
+from utils.client_lang import CLIENT_LANGUAGE_REQUIRED, VALID_CLIENT_LANGUAGES
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,7 @@ _RDV_UPDATE_FIELDS = frozenset({
     "preavis_modification_heures",
     "expires_at",
     "dernier_report_echec",
+    "langue",
 })
 VALID_STATUTS = (
     "envoyée", "ouverte", "soumise", "traitée", "refusée", "révoquée",
@@ -96,6 +98,11 @@ def est_expiree(invitation: dict, now: Optional[datetime] = None) -> bool:
 
 def est_active(invitation: dict) -> bool:
     return invitation.get("statut") in ACTIVE_STATUTS and not est_expiree(invitation)
+
+
+def langue_de(invitation: Optional[dict]) -> str:
+    """Return stored invitation language (``'fr'`` or ``'en'``; legacy defaults ``'fr'``)."""
+    return "en" if (invitation or {}).get("langue") == "en" else "fr"
 
 
 def peut_relancer(invitation: dict) -> bool:
@@ -165,6 +172,7 @@ def creer_invitation(
     slot_fin_utc: Optional[datetime] = None,
     hearing_id: Optional[str] = None,
     preavis_modification_heures: Optional[int] = None,
+    langue: str = "fr",
 ) -> tuple[Optional[dict], list[str]]:
     """Create an invitation document (statut « envoyée »).
 
@@ -184,6 +192,9 @@ def creer_invitation(
     display_label = sanitize(display_label, max_length=120)
     if not display_label:
         errors.append("Une désignation (visible par le client) est requise.")
+    langue_propre = langue.strip().lower() if isinstance(langue, str) else ""
+    if langue_propre not in VALID_CLIENT_LANGUAGES:
+        errors.append(CLIENT_LANGUAGE_REQUIRED)
     if type_ == "rdv":
         if rdv_mode not in VALID_RDV_MODES:
             errors.append("Mode de rendez-vous portail invalide.")
@@ -206,6 +217,7 @@ def creer_invitation(
         "id": doc_id,
         "type": type_,
         "email": email,
+        "langue": langue_propre,
         "partie_id": partie_id or None,
         "dossier_id": dossier_id or None,
         "client_name": sanitize(client_name, max_length=200),
@@ -279,6 +291,8 @@ def mettre_a_jour_rdv(inv_id: str, **fields) -> bool:
     if "statut" in maj and maj["statut"] not in VALID_STATUTS:
         return False
     if "etat_rdv" in maj and maj["etat_rdv"] not in VALID_ETATS_RDV:
+        return False
+    if "langue" in maj and maj["langue"] not in VALID_CLIENT_LANGUAGES:
         return False
     if "dernier_report_echec" in maj:
         maj["dernier_report_echec"] = sanitize(

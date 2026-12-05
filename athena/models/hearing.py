@@ -322,6 +322,7 @@ def _default_doc() -> dict:
         "sujet_client": "",
         "portail_invitation_id": "",
         "type_rdv_cle": "",
+        "client_language": "",
         # ── Séries récurrentes ────────────────────────────────────────────
         # serie_id : UUIDv4 partagé par toutes les occurrences d'une chaîne.
         # "" = occurrence autonome. Toutes les occurrences sont ÉGALES — pas
@@ -419,6 +420,9 @@ def _validate(data: dict) -> list[str]:
     st = data.get("status", "")
     if st and st not in VALID_STATUSES:
         errors.append("Statut invalide.")
+
+    if data.get("client_language", "") not in ("", "fr", "en"):
+        errors.append("Langue du client invalide.")
 
     cls_err = dav_classification.validation_error(
         data.get("classification"),
@@ -791,6 +795,7 @@ _EXTRA_CONFIRMATION_FIELDS = frozenset({
     "teams_agenda",
     "transcript_status",
     "attendee_emails",
+    "client_language",
 })
 
 
@@ -815,6 +820,8 @@ def set_bookings_confirmation(
         disallowed = sorted(k for k in extra_fields if k not in _EXTRA_CONFIRMATION_FIELDS)
         if disallowed:
             return None, [f"Champ de confirmation refusé : « {disallowed[0]} »."], ""
+        if "client_language" in extra_fields and extra_fields["client_language"] not in ("", "fr", "en"):
+            return None, ["Langue du client invalide."], ""
     try:
         existing = get_hearing_strict(hearing_id)
     except Exception:
@@ -1041,6 +1048,7 @@ SERVER_FIELDS = frozenset({
     "online_meeting_id", "teams_agenda", "transcript_status", "attendee_emails",
     "client_email", "client_nom", "client_telephone",
     "parties_adverses", "sujet_client", "portail_invitation_id", "type_rdv_cle",
+    "client_language",
     "bookings_divergence", "partie_id",
     "serie_id", "serie_rule",
 })

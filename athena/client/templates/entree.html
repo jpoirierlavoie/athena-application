@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Entrée — Portail sécurisé{% endblock %}
+{% block title %}{{ t('entree_page_title') }} — {{ t('portal_title') }}{% endblock %}
 
 {% block content %}
 <div class="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
@@ -7,13 +7,12 @@
   {# ── État 1 : lien de connexion valide → confirmer le courriel ────── #}
   <div id="bloc-verification" class="hidden">
     <h2 class="text-xs font-medium text-gray-500 uppercase tracking-wider text-center mb-6">
-      Confirmez votre adresse
+      {{ t('entree_verify_heading') }}
     </h2>
     <p class="text-sm text-gray-600 mb-4">
-      Pour confirmer votre identité, saisissez l'adresse courriel à laquelle
-      l'invitation vous a été transmise.
+      {{ t('entree_verify_intro') }}
     </p>
-    <label for="courriel-verif" class="block text-sm font-medium text-gray-700 mb-1">Adresse courriel</label>
+    <label for="courriel-verif" class="block text-sm font-medium text-gray-700 mb-1">{{ t('entree_email_label') }}</label>
     <input id="courriel-verif" type="email" autocomplete="email"
            class="w-full rounded-lg border border-gray-300 px-3 py-2.5 text-sm
                   focus:outline-none focus:ring-2 focus:ring-indigo-600 focus:border-transparent">
@@ -21,7 +20,7 @@
     <button id="btn-verif" type="button"
             class="mt-5 w-full bg-gray-900 text-white rounded-lg px-4 py-2.5 text-sm font-medium
                    hover:bg-gray-800 disabled:opacity-50">
-      Continuer
+      {{ t('entree_continue') }}
     </button>
   </div>
 
@@ -30,21 +29,21 @@
        navigateur ». JAMAIS automatique : le client confirme explicitement. #}
   <div id="bloc-reprise" class="hidden">
     <h2 class="text-xs font-medium text-gray-500 uppercase tracking-wider text-center mb-6">
-      Reprendre
+      {{ t('entree_resume_heading') }}
     </h2>
     <p class="text-sm text-gray-600 mb-4">
-      Ce navigateur est déjà identifié comme
+      {{ t('entree_resume_intro_prefix') }}
       <span id="reprise-courriel" class="font-medium text-gray-900"></span>.
     </p>
     <p id="erreur-reprise" class="hidden mt-3 text-sm text-red-600"></p>
     <button id="btn-reprise" type="button"
             class="mt-2 w-full bg-gray-900 text-white rounded-lg px-4 py-2.5 text-sm font-medium
                    hover:bg-gray-800 disabled:opacity-50">
-      Continuer
+      {{ t('entree_continue') }}
     </button>
     <button id="btn-pas-moi" type="button"
             class="mt-3 w-full text-sm font-medium text-gray-500 hover:text-gray-600">
-      Ce n'est pas moi
+      {{ t('entree_not_me') }}
     </button>
   </div>
 
@@ -57,22 +56,20 @@
   <div id="passerelle-renvoi" class="hidden mt-4 pt-4 border-t border-gray-200 text-center">
     <button type="button" id="lien-renvoi"
             class="text-sm font-medium text-indigo-600 hover:text-indigo-500">
-      Le lien ne fonctionne pas ? Demander un nouveau lien
+      {{ t('entree_link_broken') }}
     </button>
   </div>
 
   {# ── État 2 : lien absent/expiré → demander un renvoi ─────────────── #}
   <div id="bloc-renvoi" class="hidden">
     <h2 class="text-xs font-medium text-gray-500 uppercase tracking-wider text-center mb-6">
-      Nouveau lien
+      {{ t('entree_resend_heading') }}
     </h2>
     <p class="text-sm text-gray-600 mb-4">
-      Les liens de connexion sont à usage unique et de courte durée. Saisissez
-      l'adresse exacte à laquelle l'invitation vous a été transmise : un
-      nouveau lien vous sera envoyé immédiatement.
+      {{ t('entree_resend_intro') }}
     </p>
     <label for="courriel-renvoi" class="block text-sm font-medium text-gray-700 mb-1">
-      Adresse courriel de l'invitation
+      {{ t('entree_resend_email_label') }}
     </label>
     <input id="courriel-renvoi" type="email" autocomplete="email"
            class="w-full rounded-lg border border-gray-300 px-3 py-2.5 text-sm
@@ -81,13 +78,13 @@
     <button id="btn-renvoi" type="button"
             class="mt-5 w-full bg-gray-900 text-white rounded-lg px-4 py-2.5 text-sm font-medium
                    hover:bg-gray-800 disabled:opacity-50">
-      Demander un nouveau lien
+      {{ t('entree_resend_btn') }}
     </button>
     {% if portail_rdv_actif %}
     <div class="mt-5 pt-4 border-t border-gray-200 text-center">
       <a href="{{ url_for('portail.page_rdv_public') }}"
          class="text-sm font-medium text-indigo-600 hover:text-indigo-500">
-        Prendre rendez-vous en ligne
+        {{ t('entree_book_rdv_link') }}
       </a>
     </div>
     {% endif %}
@@ -113,6 +110,7 @@
 </script>
 {% endif %}
 
+<script id="i18n-strings" type="application/json">{{ js_bundle('entree')|tojson }}</script>
 <script nonce="{{ csp_nonce }}">
   'use strict';
   firebase.initializeApp({
@@ -129,17 +127,20 @@
   }
   const auth = firebase.auth();
   const invitationId = {{ invitation_id|tojson }};
+  const I18N = JSON.parse((document.getElementById('i18n-strings') || {}).textContent || '{}');
   // Un seul message d'échec pour TOUTES les causes (anti-énumération §6.3) —
   // il ne désigne aucune cause mais nomme les deux issues possibles.
-  const _ECHEC_OUVERTURE = "Impossible d'ouvrir la session avec ce lien. " +
-    "Vérifiez l'adresse saisie, ou demandez un nouveau lien ci-dessous.";
-  const _RENVOI_OK =
-    "Si l'invitation est valide, un nouveau lien vient d'être transmis.";
+  const _ECHEC_OUVERTURE = I18N.echec_ouverture;
+  const _RENVOI_OK = I18N.renvoi_ok;
   const jetonCsrf = document.querySelector('meta[name="csrf-token"]').content;
   const $ = function (id) { return document.getElementById(id); };
 
   async function enTetesFetch() {
-    const entetes = { 'Content-Type': 'application/json', 'X-CSRFToken': jetonCsrf };
+    const entetes = {
+      'Content-Type': 'application/json',
+      'X-CSRFToken': jetonCsrf,
+      'X-Portail-Lang': document.documentElement.lang || 'fr'
+    };
     if (siteKey && firebase.appCheck) {
       try {
         const t = await firebase.appCheck().getToken(false);
@@ -213,7 +214,7 @@
       return '';
     }
     if (rep.status === 503) {
-      return 'Service momentanément indisponible. Réessayez dans un instant.';
+      return I18N.indisponible;
     }
     return donnees.erreur || _ECHEC_OUVERTURE;
   }
@@ -314,15 +315,12 @@
       if (rep.ok) {
         message.textContent = donnees.message || _RENVOI_OK;
       } else if (rep.status === 429) {
-        message.textContent = 'Trop de demandes. Réessayez dans une heure, ' +
-          'ou joignez-nous directement.';
+        message.textContent = I18N.trop_de_demandes;
       } else {
-        message.textContent = "Impossible d'envoyer le lien pour l'instant. " +
-          'Réessayez dans quelques minutes.';
+        message.textContent = I18N.renvoi_echec;
       }
     } catch (e) {
-      message.textContent = 'Erreur de réseau. Vérifiez votre connexion et ' +
-        'réessayez.';
+      message.textContent = I18N.erreur_reseau;
     }
     message.classList.remove('hidden');
     $('btn-renvoi').disabled = false;

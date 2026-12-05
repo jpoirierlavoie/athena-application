@@ -1,115 +1,107 @@
 {% extends "base.html" %}
-{% block title %}Prendre rendez-vous — Portail sécurisé{% endblock %}
+{% block title %}{{ t('rdv_public_page_title') }} — {{ t('portal_title') }}{% endblock %}
 
 {% block content %}
 <div class="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
-  <h2 class="text-base font-semibold text-gray-900">Demander un rendez-vous</h2>
+  <h2 class="text-base font-semibold text-gray-900">{{ t('rdv_public_heading') }}</h2>
   <p class="mt-1 text-sm text-gray-500">
-    Rencontre en visioconférence Microsoft Teams. La confirmation finale a lieu
-    après vérification de votre adresse courriel et contrôle des conflits
-    d'intérêts.
+    {{ t('rdv_public_intro') }}
   </p>
 
   {% if not actif %}
   <div class="mt-5 px-4 py-3 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
-    La prise de rendez-vous en ligne est momentanément désactivée.
-    {% if firm_phone %}Joignez-nous au {{ firm_phone }}.{% endif %}
+    {{ t('rdv_disabled') }}
+    {% if firm_phone %}{{ t('rdv_call_us_short', phone=firm_phone) }}{% endif %}
   </div>
   {% elif not types_publics or not a_des_creneaux %}
   <div class="mt-5 px-4 py-3 text-sm text-gray-700 bg-gray-50 border border-gray-200 rounded-lg">
-    Aucune disponibilité en ligne n'est affichée pour le moment.
-    {% if firm_phone %}Veuillez communiquer avec le cabinet au {{ firm_phone }}.{% endif %}
+    {{ t('rdv_public_no_slots') }}
+    {% if firm_phone %}{{ t('rdv_call_firm', phone=firm_phone) }}{% endif %}
   </div>
   {% else %}
   <div id="rdv-formulaire" class="mt-5 space-y-5">
     <p id="rdv-erreur" class="hidden px-3 py-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg" role="alert"></p>
 
     <div>
-      <label for="type-rdv" class="block text-sm font-medium text-gray-700 mb-1">Type de rendez-vous</label>
+      <label for="type-rdv" class="block text-sm font-medium text-gray-700 mb-1">{{ t('rdv_type_label') }}</label>
       <select id="type-rdv"
               class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
-        {% for t in types_publics %}
-        <option value="{{ t.cle }}">{{ t.libelle }} ({{ t.duree_minutes }} minutes)</option>
+        {% for item in types_publics %}
+        <option value="{{ item.cle }}">{{ item.libelle }} ({{ item.duree_minutes }} {{ t('rdv_minutes_unit') }})</option>
         {% endfor %}
       </select>
     </div>
 
     <div>
-      <label for="jour-rdv" class="block text-sm font-medium text-gray-700 mb-1">Date souhaitée</label>
+      <label for="jour-rdv" class="block text-sm font-medium text-gray-700 mb-1">{{ t('rdv_date_label') }}</label>
       <select id="jour-rdv"
               class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"></select>
     </div>
 
     <div>
-      <span class="block text-sm font-medium text-gray-700 mb-2">Heure (heure de Montréal) <span class="text-red-500">*</span></span>
+      <span class="block text-sm font-medium text-gray-700 mb-2">{{ t('rdv_time_label') }} <span class="text-red-500">*</span></span>
       <div id="liste-creneaux" class="grid grid-cols-2 sm:grid-cols-3 gap-2"></div>
-      <p id="aucun-creneau" class="hidden text-xs text-gray-500">Aucun créneau disponible pour ce type.</p>
+      <p id="aucun-creneau" class="hidden text-xs text-gray-500">{{ t('rdv_no_slots_for_type') }}</p>
     </div>
 
     <div class="space-y-4 pt-2 border-t border-gray-100">
       <div>
-        <label for="nom-complet" class="block text-sm font-medium text-gray-700 mb-1">Nom complet <span class="text-red-500">*</span></label>
+        <label for="nom-complet" class="block text-sm font-medium text-gray-700 mb-1">{{ t('rdv_full_name') }} <span class="text-red-500">*</span></label>
         <input id="nom-complet" type="text" maxlength="150" autocomplete="name"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
       <div>
-        <label for="courriel" class="block text-sm font-medium text-gray-700 mb-1">Adresse courriel <span class="text-red-500">*</span></label>
+        <label for="courriel" class="block text-sm font-medium text-gray-700 mb-1">{{ t('rdv_email') }} <span class="text-red-500">*</span></label>
         <input id="courriel" type="email" maxlength="254" autocomplete="email"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
       <div>
-        <label for="telephone" class="block text-sm font-medium text-gray-700 mb-1">Téléphone <span class="text-red-500">*</span></label>
+        <label for="telephone" class="block text-sm font-medium text-gray-700 mb-1">{{ t('rdv_phone') }} <span class="text-red-500">*</span></label>
         <input id="telephone" type="tel" maxlength="40" autocomplete="tel"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
       <div>
-        <label for="parties-adverses" class="block text-sm font-medium text-gray-700 mb-1">Nom de l'autre partie concernée</label>
+        <label for="parties-adverses" class="block text-sm font-medium text-gray-700 mb-1">{{ t('rdv_adverse_label') }}</label>
         <textarea id="parties-adverses" rows="2" maxlength="1500"
-                  placeholder="Un nom ou une entreprise par ligne"
+                  placeholder="{{ t('rdv_adverse_placeholder') }}"
                   class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
         <label class="mt-2 inline-flex items-center gap-2 text-xs text-gray-600 cursor-pointer">
           <input id="aucune-adverse" type="checkbox" class="rounded border-gray-300">
-          Aucune partie adverse (p. ex. conseil préventif ou révision de contrat)
+          {{ t('rdv_no_adverse') }}
         </label>
       </div>
       <div>
-        <label for="sujet" class="block text-sm font-medium text-gray-700 mb-1">Sujet général <span class="text-red-500">*</span></label>
+        <label for="sujet" class="block text-sm font-medium text-gray-700 mb-1">{{ t('rdv_subject_label') }} <span class="text-red-500">*</span></label>
         <textarea id="sujet" rows="2" maxlength="300"
-                  placeholder="p. ex. Litige commercial, vice caché, révision de bail"
+                  placeholder="{{ t('rdv_subject_placeholder') }}"
                   class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
         <p class="mt-1 text-xs text-gray-500">
-          N'inscrivez aucun fait détaillé ni renseignement confidentiel dans ce formulaire.
+          {{ t('rdv_subject_hint') }}
         </p>
       </div>
     </div>
 
     <div class="p-3 bg-gray-50 border border-gray-200 rounded-lg text-xs text-gray-600 space-y-1">
       <p>
-        La soumission de cette demande ne crée aucune relation avocat-client avant
-        vérification des conflits d'intérêts et confirmation écrite du cabinet.
+        {{ t('rdv_disclaimer_1') }}
       </p>
       <p>
-        L'enregistrement, la transcription et la prise de notes assistée par
-        intelligence artificielle (Microsoft Teams) démarrent automatiquement
-        lors de la rencontre ; vous pouvez demander d'y mettre fin en début
-        d'appel.
+        {{ t('rdv_disclaimer_2') }}
       </p>
     </div>
 
     <button id="btn-soumettre" type="button"
             class="w-full min-h-[44px] bg-gray-900 text-white rounded-lg px-4 py-2.5 text-sm font-medium hover:bg-gray-800 disabled:opacity-50">
-      Vérifier mon courriel pour réserver
+      {{ t('rdv_submit_btn') }}
     </button>
   </div>
 
   <div id="rdv-succes" class="hidden mt-5 space-y-3 text-center">
     <p class="text-sm font-semibold text-green-800 bg-green-50 border border-green-200 rounded-lg px-4 py-3">
-      Demande reçue — vérifiez votre boîte de réception.
+      {{ t('rdv_success_title') }}
     </p>
     <p class="text-sm text-gray-600">
-      Si la demande est recevable, un courriel contenant votre lien de
-      vérification vient d'être envoyé. Cliquez sur ce lien pour retenir le
-      créneau choisi.
+      {{ t('rdv_success_body') }}
     </p>
   </div>
   {% endif %}
@@ -127,12 +119,14 @@
   self.FIREBASE_APPCHECK_DEBUG_TOKEN = {{ (config.APPCHECK_DEBUG_TOKEN or true)|tojson }};
 </script>
 {% endif %}
+<script id="i18n-strings" type="application/json">{{ js_bundle('rdv_public')|tojson }}</script>
 <script id="rdv-public-data" type="application/json">{{ page_data|tojson }}</script>
 <script nonce="{{ csp_nonce }}">
   'use strict';
   (function () {
     var dataEl = document.getElementById('rdv-public-data');
     if (!dataEl) { return; }
+    var I18N = JSON.parse((document.getElementById('i18n-strings') || {}).textContent || '{}');
     var cfg = JSON.parse(dataEl.textContent || '{}');
     var jetonCsrf = document.querySelector('meta[name="csrf-token"]').content;
     if (cfg.siteKey && window.firebase) {
@@ -147,7 +141,11 @@
     }
 
     async function enTetesFetch() {
-      var h = { 'Content-Type': 'application/json', 'X-CSRFToken': jetonCsrf };
+      var h = {
+        'Content-Type': 'application/json',
+        'X-CSRFToken': jetonCsrf,
+        'X-Portail-Lang': document.documentElement.lang || 'fr'
+      };
       if (cfg.siteKey && window.firebase) {
         try {
           var t = await firebase.appCheck().getToken(false);
@@ -229,7 +227,7 @@
     btn.addEventListener('click', async function () {
       errEl.classList.add('hidden');
       if (!slotChoisi) {
-        montrerErreur('Veuillez choisir une heure de rendez-vous.');
+        montrerErreur(I18N.pick_time);
         return;
       }
       btn.disabled = true;
@@ -255,9 +253,9 @@
           document.getElementById('rdv-succes').classList.remove('hidden');
           return;
         }
-        montrerErreur(donnees.erreur || 'Une erreur est survenue. Réessayez.');
+        montrerErreur(donnees.erreur || I18N.err_generic);
       } catch (e) {
-        montrerErreur('Erreur de réseau. Veuillez réessayer dans un instant.');
+        montrerErreur(I18N.err_network);
       }
       btn.disabled = false;
     });
