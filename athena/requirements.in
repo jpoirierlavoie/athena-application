@@ -67,7 +67,7 @@ opentelemetry-exporter-otlp-proto-grpc==1.45.2
 # composite_channel_credentials(ssl, metadata_call_credentials(AuthMetadataPlugin))
 # pattern. Beta, but trivially inlinable into tracing_setup.py if it ever
 # stalls. All of its deps (grpcio, google-auth, requests) are already locked.
-opentelemetry-exporter-credential-provider-gcp==0.66b2
+opentelemetry-exporter-credential-provider-gcp==0.66b3
 # NOT deprecated and NOT part of the exporter family — this is the
 # X-Cloud-Trace-Context propagator, which the OTLP migration leaves untouched.
 opentelemetry-propagator-gcp==1.15.0
