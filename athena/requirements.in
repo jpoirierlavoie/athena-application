@@ -178,7 +178,7 @@ defusedxml==0.7.1
 # fixes CVE-2026-71554 (duplicate Host header forwarded on HTTP/2→1.1
 # downgrade — a request-smuggling primitive for SERVERS; here h2 is only
 # httpx's outbound HTTP/2 client via firebase-admin, so equally unreachable).
-cryptography==50.0.2
+cryptography==51.0.0
 msgpack==1.2.4
 h2==4.4.1
 # pyjwt arrives only via firebase-admin, and only its App Check verifier runs
