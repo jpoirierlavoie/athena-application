@@ -73,7 +73,9 @@ DEPLOY_ONLY_FIELDS: tuple[str, ...] = (
     "courrier_graph_client_id",
     "courrier_upn",
     "courrier_onedrive_root",
-    "miroir_sharepoint_drive_id",
+    "miroir_sharepoint_dossiers_drive_id",
+    "miroir_sharepoint_bibliotheque_drive_id",
+    "miroir_sharepoint_cabinet_drive_id",
 )
 
 # Deliberately on NEITHER list. A kill switch reachable only through the

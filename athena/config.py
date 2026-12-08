@@ -310,8 +310,14 @@ class Config:
     COURRIER_ONEDRIVE_ROOT: str = (
         os.environ.get("COURRIER_ONEDRIVE_ROOT", "Dossiers").strip().strip("/")
     )
-    MIROIR_SHAREPOINT_DRIVE_ID: str = (
-        os.environ.get("MIROIR_SHAREPOINT_DRIVE_ID", "").strip()
+    MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID: str = (
+        os.environ.get("MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID", "").strip()
+    )
+    MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID: str = (
+        os.environ.get("MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID", "").strip()
+    )
+    MIROIR_SHAREPOINT_CABINET_DRIVE_ID: str = (
+        os.environ.get("MIROIR_SHAREPOINT_CABINET_DRIVE_ID", "").strip()
     )
     MIROIR_ONEDRIVE_ACTIF: bool = (
         os.environ.get("MIROIR_ONEDRIVE_ACTIF", "false").lower() == "true"
@@ -332,8 +338,13 @@ class Config:
 
     @classmethod
     def miroir_onedrive_configured(cls) -> bool:
-        """True when credentials and the target SharePoint drive id are configured."""
-        return bool(cls.courrier_configured() and cls.MIROIR_SHAREPOINT_DRIVE_ID)
+        """True when credentials and all three SharePoint drive IDs are configured."""
+        return bool(
+            cls.courrier_configured()
+            and cls.MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID
+            and cls.MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID
+            and cls.MIROIR_SHAREPOINT_CABINET_DRIVE_ID
+        )
 
     # Intake trigger (phase L3). False in L2: the confirmation screen shows the
     # « envoyer le formulaire d'ouverture » checkbox DISABLED with a tooltip,
