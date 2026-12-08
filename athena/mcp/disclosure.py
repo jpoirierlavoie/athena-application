@@ -391,13 +391,13 @@ FAMILIES: tuple[Family, ...] = (
         tools=("save_courriels", "move_courriels"),
         title_fr="Courrier",
         consent_fr=(
-            "enregistrer courriels et pièces dans OneDrive et Athéna "
+            "enregistrer courriels et pièces dans Athéna "
             "(catégorie <strong>présumée</strong>, sans écraser) et classer "
             "dans Outlook"
         ),
         instructions_en=(
             "`save_courriels` (`list_courriels` d'abord) verse `.eml`/pièces "
-            "dans OneDrive (`Dossiers`) et Athéna ; "
+            "dans Athéna (le miroir SharePoint suit en arrière-plan) ; "
             "`move_courriels` classe sous `Archive > Dossiers` ou « à "
             "classer » ; `idempotency_key` REQUISE."
         ),

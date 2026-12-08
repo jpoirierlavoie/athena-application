@@ -429,7 +429,7 @@ def test_list_courriels_full_mapping_threads_html_previews_and_read_only(monkeyp
     assert msg["pieces"][3]["ignore"] == "lien_infonuagique"
     assert msg["pieces"][3]["apercu_omis"] == "ignoree"
 
-    assert res["onedrive"]["doublons"] == ["2026-001"]
+    assert res["onedrive"] is None
     assert any("Services-conseils" in w for w in res["avertissements"])
     assert fake.commits == []
 

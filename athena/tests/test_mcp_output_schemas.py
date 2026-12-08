@@ -3600,7 +3600,7 @@ def test_list_courriels_conforms(monkeypatch):
     assert page1["messages"][0]["pieces"][2]["ignore"] == "image_signature"
     assert page1["messages"][0]["fil"] == {"2026-001": 1}
     assert page1["outlook"] is not None
-    assert page1["onedrive"] is not None
+    assert page1["onedrive"] is None
     assert page1["suite"] is True
 
     page2 = handlers.list_courriels({"premier": 1, "nombre": 5})
@@ -3798,53 +3798,14 @@ def test_save_courriels_conforms(monkeypatch):
         else:
             raise AssertionError(f"unexpected stream {path}")
 
-    od_folders = {"od-d1": {}}
-    od_items = {}
-
-    def fake_read_od(path, *, params=None):
-        if ":/Correspondance" in path and ":/Courriels" not in path and ":/Emails" not in path:
-            return {"id": "od-corr", "folder": {"childCount": 0}} if "od-corr" in od_folders else None
-        if ":/Courriels" in path:
-            return {"id": "od-courriels", "folder": {"childCount": 0}} if "od-courriels" in od_folders else None
-        if ":/Emails" in path:
-            return None
-        if ":/Pi" in path:
-            return {"id": "od-pieces", "folder": {"childCount": 0}} if "od-pieces" in od_folders else None
-        for key, meta in od_items.items():
-            if key in path:
-                return meta
-        return None
-
-    def fake_mkdir_od(parent_id, nom, *, encoded_upn):
-        fid = f"od-{nom.lower()[:6]}"
-        od_folders[fid] = {"name": nom}
-        return {"id": fid, "name": nom, "folder": {"childCount": 0}}, True
-
-    def fake_put_od(parent_id, nom, contenu, *, encoded_upn):
-        meta = {
-            "id": f"item-{len(od_items) + 1}",
-            "name": nom,
-            "size": len(contenu),
-            "file": {"hashes": {"quickXorHash": quickxorhash_b64(contenu)}},
-        }
-        od_items[nom] = meta
-        return meta
-
     monkeypatch.setattr(graph_courrier, "courrier_get", fake_get)
     monkeypatch.setattr(graph_courrier, "courrier_ouvrir_flux", fake_stream)
-    monkeypatch.setattr(graph_courrier, "courrier_lire_element_onedrive", fake_read_od)
-    monkeypatch.setattr(graph_courrier, "courrier_creer_dossier_onedrive", fake_mkdir_od)
-    monkeypatch.setattr(
-        graph_courrier, "courrier_deposer_petit_fichier_onedrive", fake_put_od
-    )
 
     plan = [
         {
             "cle": cle,
             "id": "msg-1",
             "dossier": "2026-001",
-            "dossier_onedrive": "2026-001 - Dossier A",
-            "creer_dossier_onedrive": False,
             "eml": {"sous_dossier": "Correspondance\\Courriels"},
             "pieces": [
                 {"rang": 1, "id": "att-1", "sous_dossier": "Pièces"}
@@ -3858,7 +3819,8 @@ def test_save_courriels_conforms(monkeypatch):
     assert live_res["idempotent_replay"] is False
     assert live_res["traites"] == 1
     assert "nom" in live_res["messages"][0]["fichiers"][0]
-    assert "chemin" in live_res["messages"][0]["fichiers"][0]
+    assert live_res["messages"][0]["fichiers"][0]["chemin"] == ""
+    assert live_res["messages"][0]["fichiers"][0]["statut_onedrive"] == "retire"
 
     replay_res = handlers.save_courriels(
         {"messages": plan, "idempotency_key": "save-live-001"}

@@ -14180,7 +14180,7 @@ def _landed_folder_path(folder: dict) -> Optional[str]:
     document is saved by then; a path is not worth a new failure mode). A
     ROOT folder is its own name (a legacy « Projets » adopted in place). A
     system folder whose parent is its role's canonical parent at that
-    parent's deterministic id is « Interne / Projets », « Mandat /
+    parent's deterministic id is « Travaux / Projets », « Mandat /
     Factures »: a system folder neither renames nor moves, so that parent
     still bears its default name. Anything else — an ordinary sub-folder
     named by folder_id, a parent adopted at another id — is ``None``, and
@@ -15208,9 +15208,8 @@ def _clean_upload_filename(raw: Any, purpose: str) -> str:
         )
     if purpose == "document" and f".{ext}" not in document_model.ALLOWED_EXTENSIONS:
         raise ToolArgumentError(
-            "`filename` : ce type de fichier n'est pas accepté — PDF, Word "
-            "(DOC/DOCX), Excel (XLS/XLSX), JPG, PNG, TIFF, ZIP, courriels "
-            f"(EML/MSG). {_NOTHING_OPENED}"
+            "`filename` : ce type de fichier n'est pas accepté — "
+            f"{document_model._ACCEPTED_FORMATS_LABEL}. {_NOTHING_OPENED}"
         )
     if (purpose == _PURPOSE_RECEIPT
             and f".{ext}" not in comptabilite_service.RECEIPT_EXTENSIONS):
@@ -18777,6 +18776,7 @@ def get_courrier_connexion(args: dict) -> dict:
     expiration_utc = raw.pop("expiration_utc", None)
     raw["expiration"] = iso_mtl(_as_utc(expiration_utc))
 
+    mirror_active = bool(Config.MIROIR_ONEDRIVE_ACTIF)
     motifs: list[str] = []
     if not raw.get("configure"):
         motifs.append("Module Courrier non configuré.")
@@ -18795,8 +18795,8 @@ def get_courrier_connexion(args: dict) -> dict:
             else:
                 if not raw.get("boite_accessible"):
                     motifs.append("Boîte de réception Outlook inaccessible.")
-                if not raw.get("onedrive_accessible"):
-                    motifs.append("Dossier racine OneDrive inaccessible.")
+                if mirror_active and not raw.get("onedrive_accessible"):
+                    motifs.append("Bibliothèque SharePoint miroir inaccessible.")
     if raw.get("erreur") and not motifs:
         motifs.append(str(raw["erreur"]))
 
@@ -18806,8 +18806,8 @@ def get_courrier_connexion(args: dict) -> dict:
     healthy = bool(
         raw.get("jeton_valide")
         and raw.get("boite_accessible")
-        and raw.get("onedrive_accessible")
         and raw.get("envoi_absent")
+        and (not mirror_active or raw.get("onedrive_accessible"))
     )
     log_courrier_event(
         "courrier_connexion",

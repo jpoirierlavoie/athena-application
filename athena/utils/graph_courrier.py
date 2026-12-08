@@ -502,12 +502,22 @@ def _validate_upload_url(upload_url: str) -> str:
     raise CourrierGraphError("Hôte de téléversement OneDrive refusé.")
 
 
+def drive_base_path(*, drive_id: str = "", encoded_upn: str = "") -> str:
+    """Return the Graph base prefix for a SharePoint drive or a user's OneDrive."""
+    cleaned_drive = (drive_id or "").strip()
+    if cleaned_drive:
+        return f"/drives/{quote(cleaned_drive, safe='')}"
+    if not encoded_upn:
+        raise ValueError("drive_id ou encoded_upn requis.")
+    return f"/users/{encoded_upn}/drive"
+
+
 def courrier_lire_element_onedrive(
     path: str,
     *,
     params: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
-    """GET a OneDrive item, returning ``None`` cleanly on HTTP 404."""
+    """GET a OneDrive/SharePoint item, returning ``None`` cleanly on HTTP 404."""
     url = _resolve_graph_url(path)
     info = jeton_courrier()
     headers = _build_headers(info.access_token, immutable_id=False)
@@ -526,11 +536,13 @@ def courrier_creer_dossier_onedrive(
     parent_item_id: str,
     nom_dossier: str,
     *,
-    encoded_upn: str,
+    encoded_upn: str = "",
+    drive_id: str = "",
 ) -> tuple[dict[str, Any], bool]:
-    """Create a OneDrive child folder with ``conflictBehavior=fail`` (idempotent on existing folder)."""
+    """Create a drive child folder with ``conflictBehavior=fail`` (idempotent on existing folder)."""
+    base = drive_base_path(drive_id=drive_id, encoded_upn=encoded_upn)
     encoded_parent = quote(parent_item_id, safe="")
-    url = _resolve_graph_url(f"/users/{encoded_upn}/drive/items/{encoded_parent}/children")
+    url = _resolve_graph_url(f"{base}/items/{encoded_parent}/children")
     info = jeton_courrier()
     headers = _build_headers(info.access_token, immutable_id=False)
     response = _request_with_retry(
@@ -548,7 +560,7 @@ def courrier_creer_dossier_onedrive(
     if response.status_code == 409:
         encoded_child = quote(nom_dossier, safe="")
         existing = courrier_lire_element_onedrive(
-            f"/users/{encoded_upn}/drive/items/{encoded_parent}:/{encoded_child}",
+            f"{base}/items/{encoded_parent}:/{encoded_child}",
             params={"$select": "id,name,folder"},
         )
         if existing is not None and isinstance(existing.get("folder"), dict):
@@ -569,16 +581,18 @@ def courrier_deposer_petit_fichier_onedrive(
     nom_fichier: str,
     contenu: bytes,
     *,
-    encoded_upn: str,
+    encoded_upn: str = "",
+    drive_id: str = "",
     conflict_behavior: str = "fail",
 ) -> Optional[dict[str, Any]]:
-    """Upload a <= 4 MiB file into OneDrive (None on 409 when ``fail``)."""
+    """Upload a <= 4 MiB file into OneDrive/SharePoint (None on 409 when ``fail``)."""
     if conflict_behavior not in ("fail", "replace", "rename"):
         raise ValueError("conflict_behavior invalide.")
+    base = drive_base_path(drive_id=drive_id, encoded_upn=encoded_upn)
     encoded_parent = quote(parent_item_id, safe="")
     encoded_name = quote(nom_fichier, safe="")
     url = _resolve_graph_url(
-        f"/users/{encoded_upn}/drive/items/{encoded_parent}:/{encoded_name}:/content"
+        f"{base}/items/{encoded_parent}:/{encoded_name}:/content"
     )
     info = jeton_courrier()
     headers = _build_headers(info.access_token, immutable_id=False)
@@ -604,16 +618,18 @@ def courrier_ouvrir_session_onedrive(
     parent_item_id: str,
     nom_fichier: str,
     *,
-    encoded_upn: str,
+    encoded_upn: str = "",
+    drive_id: str = "",
     conflict_behavior: str = "fail",
 ) -> Optional[str]:
-    """Open a resumable OneDrive upload session (None on 409 when ``fail``)."""
+    """Open a resumable OneDrive/SharePoint upload session (None on 409 when ``fail``)."""
     if conflict_behavior not in ("fail", "replace", "rename"):
         raise ValueError("conflict_behavior invalide.")
+    base = drive_base_path(drive_id=drive_id, encoded_upn=encoded_upn)
     encoded_parent = quote(parent_item_id, safe="")
     encoded_name = quote(nom_fichier, safe="")
     url = _resolve_graph_url(
-        f"/users/{encoded_upn}/drive/items/{encoded_parent}:/{encoded_name}:/createUploadSession"
+        f"{base}/items/{encoded_parent}:/{encoded_name}:/createUploadSession"
     )
     info = jeton_courrier()
     headers = _build_headers(info.access_token, immutable_id=False)
@@ -642,11 +658,12 @@ def courrier_ouvrir_session_onedrive(
 def courrier_mettre_a_jour_element_onedrive(
     item_id: str,
     *,
-    encoded_upn: str,
+    encoded_upn: str = "",
+    drive_id: str = "",
     name: Optional[str] = None,
     parent_item_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """Rename and/or move a OneDrive item. Returns None on HTTP 404."""
+    """Rename and/or move a OneDrive/SharePoint item. Returns None on HTTP 404."""
     body: dict[str, Any] = {}
     if name is not None:
         body["name"] = name
@@ -654,8 +671,9 @@ def courrier_mettre_a_jour_element_onedrive(
         body["parentReference"] = {"id": parent_item_id}
     if not body:
         return None
+    base = drive_base_path(drive_id=drive_id, encoded_upn=encoded_upn)
     encoded_item = quote(item_id, safe="")
-    url = _resolve_graph_url(f"/users/{encoded_upn}/drive/items/{encoded_item}")
+    url = _resolve_graph_url(f"{base}/items/{encoded_item}")
     info = jeton_courrier()
     headers = _build_headers(info.access_token, immutable_id=False)
     response = _request_with_retry("PATCH", url, headers=headers, json_body=body)
@@ -678,11 +696,13 @@ def courrier_mettre_a_jour_element_onedrive(
 def courrier_supprimer_element_onedrive(
     item_id: str,
     *,
-    encoded_upn: str,
+    encoded_upn: str = "",
+    drive_id: str = "",
 ) -> bool:
-    """Idempotently delete a OneDrive item (True on 200/204/404)."""
+    """Idempotently delete a OneDrive/SharePoint item (True on 200/204/404)."""
+    base = drive_base_path(drive_id=drive_id, encoded_upn=encoded_upn)
     encoded_item = quote(item_id, safe="")
-    url = _resolve_graph_url(f"/users/{encoded_upn}/drive/items/{encoded_item}")
+    url = _resolve_graph_url(f"{base}/items/{encoded_item}")
     info = jeton_courrier()
     headers = _build_headers(info.access_token, immutable_id=False)
     response = _request_with_retry("DELETE", url, headers=headers)
@@ -697,13 +717,15 @@ def courrier_supprimer_element_onedrive(
 def courrier_lister_enfants_onedrive(
     parent_item_id: str,
     *,
-    encoded_upn: str,
+    encoded_upn: str = "",
+    drive_id: str = "",
     select: str = "id,name,size,folder,file",
 ) -> list[dict[str, Any]]:
-    """List child items of a OneDrive folder with @odata.nextLink pagination."""
+    """List child items of a OneDrive/SharePoint folder with @odata.nextLink pagination."""
+    base = drive_base_path(drive_id=drive_id, encoded_upn=encoded_upn)
     encoded_parent = quote(parent_item_id, safe="")
     res = courrier_get(
-        f"/users/{encoded_upn}/drive/items/{encoded_parent}/children",
+        f"{base}/items/{encoded_parent}/children",
         params={"$select": select, "$top": 200},
         immutable_id=False,
         follow_next=True,
@@ -1016,21 +1038,26 @@ def verifier_connexion() -> dict[str, Any]:
             result["reconsentement_requis"] = True
         probe_errors.append(f"Boîte de réception : {_probe_error_fr(exc)}")
 
-    encoded_root = quote(racine_onedrive, safe="/")
-    try:
-        drive_data = courrier_get(
-            f"/users/{encoded_upn}/drive/root:/{encoded_root}",
-            params={"$select": "id,folder"},
-            immutable_id=False,
-        )
-        if isinstance(drive_data.get("folder"), dict):
-            result["onedrive_accessible"] = True
-        else:
-            probe_errors.append("OneDrive : le chemin racine n'est pas un dossier.")
-    except CourrierGraphError as exc:
-        if exc.status_code in (401, 403):
-            result["reconsentement_requis"] = True
-        probe_errors.append(f"OneDrive : {_probe_error_fr(exc)}")
+    drive_id = (Config.MIROIR_SHAREPOINT_DRIVE_ID or "").strip()
+    if drive_id:
+        encoded_drive = quote(drive_id, safe="")
+        try:
+            drive_data = courrier_get(
+                f"/drives/{encoded_drive}/root",
+                params={"$select": "id,folder"},
+                immutable_id=False,
+            )
+            if isinstance(drive_data.get("folder"), dict):
+                result["onedrive_accessible"] = True
+            elif Config.MIROIR_ONEDRIVE_ACTIF:
+                probe_errors.append("SharePoint : le chemin racine n'est pas un dossier.")
+        except CourrierGraphError as exc:
+            if exc.status_code in (401, 403):
+                result["reconsentement_requis"] = True
+            if Config.MIROIR_ONEDRIVE_ACTIF:
+                probe_errors.append(f"SharePoint : {_probe_error_fr(exc)}")
+    elif Config.MIROIR_ONEDRIVE_ACTIF:
+        probe_errors.append("SharePoint : MIROIR_SHAREPOINT_DRIVE_ID manquant.")
 
     if probe_errors:
         result["erreur"] = " ".join(probe_errors)

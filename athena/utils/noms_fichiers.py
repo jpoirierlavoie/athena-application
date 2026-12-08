@@ -22,35 +22,93 @@ __all__ = [
 # Expected MIME type for each allowed extension (used to detect a
 # mismatch between the sniffed content and the client-supplied name).
 EXTENSION_MIME_TYPES = {
+    # Documents & texte
     ".pdf": "application/pdf",
     ".doc": "application/msword",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".odt": "application/vnd.oasis.opendocument.text",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
+    ".odp": "application/vnd.oasis.opendocument.presentation",
+    ".rtf": "application/rtf",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".md": "text/markdown",
+    # Courriels
+    ".eml": "message/rfc822",
+    ".msg": "application/vnd.ms-outlook",
+    # Images inertes (SVG/HTML strictement exclus)
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".png": "image/png",
     ".tiff": "image/tiff",
     ".tif": "image/tiff",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    # Audio & vidéo
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    # Archives inertes (jamais décompressées côté serveur)
     ".zip": "application/zip",
-    ".eml": "message/rfc822",
-    ".msg": "application/vnd.ms-outlook",
-    ".xls": "application/vnd.ms-excel",
-    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ".txt": "text/plain",
-    ".csv": "text/csv",
+    ".7z": "application/x-7z-compressed",
+    ".rar": "application/vnd.rar",
 }
 
 # Download-filename extensions, deterministic across platforms —
 # mimetypes reads OS registries and may return ".jpe" for JPEG,
-# ".mht"/None for rfc822/ms-outlook depending on the host.
+# ".mht"/None for rfc822/ms-outlook/heic/mkv depending on the host.
 DOWNLOAD_EXTENSIONS = {
-    "image/jpeg": ".jpg",
-    "application/zip": ".zip",
-    "message/rfc822": ".eml",
-    "application/vnd.ms-outlook": ".msg",
+    "application/pdf": ".pdf",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
     "application/vnd.ms-excel": ".xls",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.oasis.opendocument.text": ".odt",
+    "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+    "application/vnd.oasis.opendocument.presentation": ".odp",
+    "application/rtf": ".rtf",
     "text/plain": ".txt",
     "text/csv": ".csv",
+    "text/markdown": ".md",
+    "message/rfc822": ".eml",
+    "application/vnd.ms-outlook": ".msg",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/tiff": ".tiff",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/wav": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/flac": ".flac",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+    "video/x-msvideo": ".avi",
+    "application/zip": ".zip",
+    "application/x-7z-compressed": ".7z",
+    "application/vnd.rar": ".rar",
 }
 
 # Caractères que l'extraction Windows refuse — un zip ou un miroir OneDrive
@@ -95,7 +153,7 @@ def zip_component(name: str) -> str:
     if len(propre) > 150:
         base, ext = os.path.splitext(propre)
         garde = ext if len(ext) <= 10 else ""
-        propre = base[: 150 - len(garde)] + garde
+        propre = (base[: 150 - len(garde)] + garde) if garde else propre[:150]
     return propre
 
 

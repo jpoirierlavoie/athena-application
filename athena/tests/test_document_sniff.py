@@ -57,12 +57,20 @@ def test_sniff_magies_reelles(data, ext, attendu):
 def test_sniff_pk_par_extension():
     assert _sniff(_PK, ".docx") == _DOCX_MIME
     assert _sniff(_PK, ".zip") == "application/zip"
-    # Excel versable depuis la décision 2026-08-13.
     assert _sniff(_PK, ".xlsx") == (
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
-    # Tout autre couple PK + extension est refusé (fail-closed).
-    assert _sniff(_PK, ".pptx") is None
+    assert _sniff(_PK, ".pptx") == (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    )
+    assert _sniff(_PK, ".odt") == "application/vnd.oasis.opendocument.text"
+    assert _sniff(_PK, ".ods") == "application/vnd.oasis.opendocument.spreadsheet"
+    assert _sniff(_PK, ".odp") == "application/vnd.oasis.opendocument.presentation"
+    # Macro-enabled Office (.docm/.xlsm/.pptm) and unknown ZIPs remain strictly refused.
+    assert _sniff(_PK, ".pptm") is None
+    assert _sniff(_PK, ".xlsm") is None
+    assert _sniff(_PK, ".docm") is None
+    assert _sniff(_PK, ".jar") is None
     assert _sniff(_PK, "") is None
 
 
@@ -78,11 +86,8 @@ def test_sniff_zip_vide_refuse():
 def test_sniff_ole_par_extension():
     assert _sniff(_OLE, ".doc") == "application/msword"
     assert _sniff(_OLE, ".msg") == "application/vnd.ms-outlook"
-    # Excel hérité versable depuis la décision 2026-08-13.
     assert _sniff(_OLE, ".xls") == "application/vnd.ms-excel"
-    # Un conteneur OLE sous toute autre extension est refusé (fail-closed —
-    # avant 2026-08-11 il sniffait msword et échouait plus haut au contrôle
-    # d'accord extension ; même issue, chemin plus franc).
+    assert _sniff(_OLE, ".ppt") == "application/vnd.ms-powerpoint"
     assert _sniff(_OLE, ".pdf") is None
 
 
@@ -136,13 +141,22 @@ def test_sniff_repositionne_le_flux():
 
 
 def test_validate_file_nouvelles_extensions():
-    for nom in ("pieces.zip", "courriel.eml", "message.msg",
-                "classeur.xls", "classeur.xlsx", "notes.txt", "tableau.csv"):
+    for nom in (
+        "pieces.zip", "courriel.eml", "message.msg", "classeur.xls",
+        "classeur.xlsx", "notes.txt", "tableau.csv", "diapos.ppt",
+        "diapos.pptx", "texte.odt", "feuille.ods", "pres.odp", "acte.rtf",
+        "notes.md", "photo.heic", "photo.heif", "image.webp", "anim.gif",
+        "scan.bmp", "audio.mp3", "memo.m4a", "son.wav", "voix.ogg",
+        "lossless.flac", "video.mp4", "clip.mov", "extrait.webm",
+        "film.mkv", "capture.avi", "archive.7z", "archive.rar",
+    ):
         assert doc._validate_file(nom, 100) == []
-    for nom in ("archive.7z", "archive.rar", "diapos.pptx"):
+    for nom in (
+        "classeur.xlsm", "macro.docm", "slides.pptm", "page.html",
+        "page.htm", "vecteur.svg", "prog.exe", "script.ps1", "app.js",
+    ):
         erreurs = doc._validate_file(nom, 100)
-        assert erreurs and "Excel (XLS/XLSX)" in erreurs[0]
-        assert "TXT/CSV" in erreurs[0]
+        assert erreurs and "Format" in erreurs[0] and "PDF" in erreurs[0]
 
 
 # ── upload_document bout-en-bout (stockage + Firestore mockés) ───────────
@@ -362,3 +376,65 @@ def test_upload_et_ingest_txt_csv_attachment_only(monkeypatch):
     assert ingested["file_type"] == "text/plain"
     assert dest.content_type == "text/plain"
     assert dest.content_disposition == "attachment"
+
+
+# ── Widened safe inert types (2026-12, 39 extensions total) ──────────────
+
+
+def test_portail_and_athena_allowed_extensions_aligned():
+    from client.config import PORTAIL_EXTENSIONS
+
+    assert len(doc.ALLOWED_EXTENSIONS) == 39
+    assert {f".{ext}" for ext in PORTAIL_EXTENSIONS} == set(doc.ALLOWED_EXTENSIONS)
+
+
+@pytest.mark.parametrize("ext,magic,expected_mime", [
+    (".ppt", _OLE, "application/vnd.ms-powerpoint"),
+    (".pptx", _PK, "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    (".odt", _PK, "application/vnd.oasis.opendocument.text"),
+    (".ods", _PK, "application/vnd.oasis.opendocument.spreadsheet"),
+    (".odp", _PK, "application/vnd.oasis.opendocument.presentation"),
+    (".rtf", b"{\\rtf1\\ansi\\deff0 Bonjour}", "application/rtf"),
+    (".md", b"# Titre\n\nParagraphe Markdown.\n", "text/markdown"),
+    (".heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1", "image/heic"),
+    (".heif", b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic", "image/heif"),
+    (".webp", b"RIFF\x24\x00\x00\x00WEBPVP8 ", "image/webp"),
+    (".gif", b"GIF89a\x01\x00\x01\x00\x00", "image/gif"),
+    (".bmp", b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00", "image/bmp"),
+    (".mp3", b"ID3\x04\x00\x00\x00\x00\x00\x00", "audio/mpeg"),
+    (".mp3", b"\xff\xfb\x90\x64" + b"\x00" * 16, "audio/mpeg"),
+    (".m4a", b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom", "audio/mp4"),
+    (".wav", b"RIFF\x24\x00\x00\x00WAVEfmt ", "audio/wav"),
+    (".ogg", b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00", "audio/ogg"),
+    (".flac", b"fLaC\x00\x00\x00\x22" + b"\x00" * 16, "audio/flac"),
+    (".mp4", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2", "video/mp4"),
+    (".mov", b"\x00\x00\x00\x14ftypqt  \x20\x05\x03\x00qt  ", "video/quicktime"),
+    (".mov", b"\x00\x00\x00\x20moov\x00\x00\x00\x00", "video/quicktime"),
+    (".webm", b"\x1a\x45\xdf\xa3\x93\x42\x82\x84webm", "video/webm"),
+    (".mkv", b"\x1a\x45\xdf\xa3\x93\x42\x82\x88matroska", "video/x-matroska"),
+    (".avi", b"RIFF\x24\x00\x00\x00AVI LIST", "video/x-msvideo"),
+    (".7z", b"7z\xbc\xaf\x27\x1c\x00\x04" + b"\x00" * 16, "application/x-7z-compressed"),
+    (".rar", b"Rar!\x1a\x07\x00" + b"\x00" * 16, "application/vnd.rar"),
+    (".rar", b"Rar!\x1a\x07\x01\x00" + b"\x00" * 16, "application/vnd.rar"),
+])
+def test_sniff_24_nouveaux_formats_surs(ext, magic, expected_mime):
+    assert _sniff(magic, ext) == expected_mime
+    assert doc.get_file_icon(expected_mime) in {
+        "pdf", "word", "sheet", "image", "archive", "mail", "file"
+    }
+
+
+def test_sniff_nouveaux_formats_refus_usurpation_et_extensions_dangereuses():
+    # Binary magic spoofed as text/markdown must still refuse
+    assert _sniff(b"%PDF-1.7", ".md") == "application/pdf"
+    assert _sniff(b"RIFF\x24\x00\x00\x00XXXX", ".wav") is None
+    assert _sniff(b"ID3\x04\x00\x00", ".wav") == "audio/mpeg"
+    # Plain text containing "ftyp" at offset 4 must not spoof ISO-BMFF.
+    assert _sniff(b"Noteftyp: bonjour\n", ".txt") == "text/plain"
+    # Active/dangerous formats remain rejected
+    for blocked in (".html", ".htm", ".svg", ".docm", ".xlsm", ".pptm", ".exe", ".ps1", ".js"):
+        assert blocked not in doc.ALLOWED_EXTENSIONS
+    assert "image/heic" in doc._ATTACHMENT_ONLY_TYPES
+    assert "video/mp4" in doc._ATTACHMENT_ONLY_TYPES
+    assert "application/rtf" in doc._ATTACHMENT_ONLY_TYPES
+    assert "image/webp" not in doc._ATTACHMENT_ONLY_TYPES

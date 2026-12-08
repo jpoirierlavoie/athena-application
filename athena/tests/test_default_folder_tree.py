@@ -88,11 +88,12 @@ EXPECTED_PATHS = {
     "Mandat", "Mandat / Vérifications", "Mandat / Conventions",
     "Mandat / Factures", "Mandat / Déboursés",
     "Procédures", "Procédures / Notification", "Procédures / Pièces",
-    "Procédures / Engagements", "Procédures / Transcriptions",
-    "Procédures / Procès-verbaux", "Procédures / Jugements",
+    "Procédures / Transcriptions", "Procédures / Procès-verbaux",
+    "Procédures / Jugements",
     "Correspondance", "Correspondance / Courriels",
-    "Interne", "Interne / Projets",
-    "Autres", "Autres / Reçus du portail", "Autres / Documents du client",
+    "Correspondance / Engagements", "Correspondance / Documents du client",
+    "Correspondance / Reçus du portail",
+    "Travaux", "Travaux / Projets",
 }
 
 
@@ -100,17 +101,20 @@ EXPECTED_PATHS = {
 
 
 def test_the_registry_is_the_tree_the_lawyer_asked_for():
-    assert len(folder.DEFAULT_TREE) == 19
+    assert len(folder.DEFAULT_TREE) == 18
     assert folder.VALID_SYSTEM_ROLES == (
-        "mandat", "factures", "debourses", "interne", "projets", "autres", "portail",
+        "mandat", "factures", "debourses", "correspondance", "portail",
+        "interne", "projets",
     )
     assert folder.LEGACY_ROLES == ("projets", "portail")
     assert folder.SYSTEM_FOLDER_PARENTS == {
         "mandat": "", "factures": "mandat", "debourses": "mandat",
-        "interne": "", "projets": "interne", "autres": "", "portail": "autres",
+        "correspondance": "", "portail": "correspondance",
+        "interne": "", "projets": "interne",
     }
     assert folder.SYSTEM_FOLDER_NAMES["projets"] == "Projets"
     assert folder.SYSTEM_FOLDER_NAMES["portail"] == "Reçus du portail"
+    assert folder.SYSTEM_FOLDER_NAMES["interne"] == "Travaux"
     assert folder.DEFAULT_TREE_BUTTON == "Créer l'arborescence par défaut"
     for node in folder.DEFAULT_TREE:          # every name stores as given
         assert folder._name_errors(node.name) == [], node.key
@@ -123,7 +127,7 @@ def test_a_new_dossier_gets_the_eighteen_folders_in_one_commit(store, events):
     report, errors = folder.ensure_default_tree("d1")
 
     assert errors == []
-    assert len(store.commits) == 1 and len(store.commits[0].ops) == 19
+    assert len(store.commits) == 1 and len(store.commits[0].ops) == 18
     tree = _tree(store)
     assert set(tree) == EXPECTED_PATHS
     for node in folder.DEFAULT_TREE:
@@ -131,9 +135,9 @@ def test_a_new_dossier_gets_the_eighteen_folders_in_one_commit(store, events):
         assert stored["name"] == node.name
         assert stored["system_role"] == node.role
         assert stored["etag"] and stored["created_via"] == "script"
-    assert report.counts()["created"] == 19
+    assert report.counts()["created"] == 18
     assert events == [("default_folder_tree_created", {
-        "created": 19, "adopted": 0, "reused": 0, "relocated": 0,
+        "created": 18, "adopted": 0, "reused": 0, "relocated": 0,
         "blocked": 0, "present": 0,
     })]
 
@@ -148,7 +152,7 @@ def test_a_second_run_writes_nothing(store, events):
 
     assert errors == [] and store.commits == []
     assert {k: v["etag"] for k, v in _folders(store).items()} == etags
-    assert report.counts()["present"] == 19 and not report.pending
+    assert report.counts()["present"] == 18 and not report.pending
     assert events == []
 
 
@@ -159,7 +163,7 @@ def test_every_write_is_idempotent_for_the_connector(store):
     with provenance.writing_via("mcp", tool="create_dossier"):
         folder.ensure_default_tree("d1")
         assert provenance.committed_writes() == ()
-        assert len(provenance.idempotent_writes()) == 19
+        assert len(provenance.idempotent_writes()) == 18
 
 
 def test_the_tree_refuses_an_unknown_dossier_and_an_unreadable_one(
@@ -185,7 +189,7 @@ def test_the_dry_run_never_writes(store):
     assert errors == [] and store.commits == []
     assert store.reads_outside_transactions() == store.reads
     assert report.pending and "projets" in report.relocated
-    assert report.counts()["created"] == 18
+    assert report.counts()["created"] == 17
 
 
 def test_a_document_of_another_dossier_at_a_node_id_is_never_overwritten(store):
@@ -204,8 +208,8 @@ def test_a_document_of_another_dossier_at_a_node_id_is_never_overwritten(store):
 
 
 def test_a_folder_created_during_the_transaction_is_found_not_duplicated(store):
-    """Another writer creates « Interne » between the engine's read and its
-    commit: the transaction aborts, re-reads, and finds it — one Interne."""
+    """Another writer creates « Travaux » between the engine's read and its
+    commit: the transaction aborts, re-reads, and finds it — one Travaux."""
     interne = SID("d1", "interne")
     fired = []
 
@@ -213,7 +217,7 @@ def test_a_folder_created_during_the_transaction_is_found_not_duplicated(store):
         if not fired and any(p == f"folders/{interne}" for _k, p in info.ops):
             fired.append(True)
             store.external_write(f"folders/{interne}", {
-                "id": interne, "dossier_id": "d1", "name": "Interne",
+                "id": interne, "dossier_id": "d1", "name": "Travaux",
                 "parent_folder_id": None, "order": 0, "system_role": "interne",
                 "etag": "e-autre", "created_at": T0, "updated_at": T0,
             })
@@ -223,7 +227,7 @@ def test_a_folder_created_during_the_transaction_is_found_not_duplicated(store):
 
     assert fired and errors == []
     assert store.peek(f"folders/{interne}")["etag"] == "e-autre"
-    assert sum(1 for p in _tree(store) if p == "Interne") == 1
+    assert sum(1 for p in _tree(store) if p == "Travaux") == 1
     assert set(_tree(store)) == EXPECTED_PATHS
 
 
@@ -231,11 +235,11 @@ def test_a_folder_created_during_the_transaction_is_found_not_duplicated(store):
 
 
 def test_homonyms_are_adopted_where_they_belong_and_left_alone_elsewhere(store, events):
-    """Production holds root « Correspondance », « Mandat », « Autres »,
+    """Production holds root « Procédures », « Mandat »,
     and « Déboursés » at the ROOT (not under Mandat). A same-name folder
     where the node goes is ADOPTED (never a second one beside it); a system
     node stamps it. One elsewhere is the lawyer's: untouched, ordinary."""
-    _seed_folder(store, "corr", "Correspondance")
+    _seed_folder(store, "proc", "Procédures")
     _seed_folder(store, "mandat", "mandat")
     _seed_folder(store, "deb", "Déboursés")
 
@@ -243,18 +247,18 @@ def test_homonyms_are_adopted_where_they_belong_and_left_alone_elsewhere(store, 
 
     assert errors == []
     tree = _tree(store)
-    assert tree["Correspondance"]["id"] == "corr"
-    assert tree["Correspondance"]["etag"] == "e-corr"      # ordinary: not written
+    assert tree["Procédures"]["id"] == "proc"
+    assert tree["Procédures"]["etag"] == "e-proc"          # ordinary: not written
     assert tree["mandat"]["id"] == "mandat"
     assert tree["mandat"]["system_role"] == "mandat"       # system: stamped
     assert tree["mandat / Déboursés"]["id"] == SID("d1", "debourses")
     assert tree["Déboursés"]["id"] == "deb"                # the root one stays
     assert not tree["Déboursés"].get("system_role")
-    # « Mandat » is STAMPED (adopted); « Correspondance » is only matched by
+    # « Mandat » is STAMPED (adopted); « Procédures » is only matched by
     # name — nothing written for it, now or on any later run.
-    assert report.adopted == ["mandat"] and report.reused == ["correspondance"]
+    assert report.adopted == ["mandat"] and report.reused == ["procedures"]
     again, _ = folder.plan_default_tree("d1", relocate=True)
-    assert not again.pending and again.reused == ["correspondance"]
+    assert not again.pending and again.reused == ["procedures"]
     assert ("system_folder_adopted", {
         "folder_id": "mandat", "role": "mandat", "legacy_candidates": 1,
     }) in events
@@ -293,7 +297,7 @@ def test_a_stamped_root_projets_the_current_code_creates_moves_too(store):
 
     assert errors == []
     assert store.peek(f"folders/{pid}")["parent_folder_id"] == SID("d1", "interne")
-    assert store.peek(f"folders/{rid}")["parent_folder_id"] == SID("d1", "autres")
+    assert store.peek(f"folders/{rid}")["parent_folder_id"] == SID("d1", "correspondance")
     assert sorted(report.relocated) == ["portail", "projets"]
 
 
@@ -324,11 +328,11 @@ def test_without_relocate_a_legacy_projets_stays_at_the_root(store):
 
 @pytest.mark.parametrize("form", ["NFC", "NFD"])
 def test_a_relocation_onto_a_homonym_is_blocked_and_the_rest_is_written(store, form):
-    """Interne already holds a « Projets » the lawyer made: the legacy root
+    """Travaux already holds a « Projets » the lawyer made: the legacy root
     one cannot move there without a duplicate — reported for a merge by
     hand, never an error of the whole tree."""
     _seed_folder(store, "legacy", "Projets")
-    _seed_folder(store, "int", "Interne")
+    _seed_folder(store, "int", "Travaux")
     _seed_folder(store, "fait-main", unicodedata.normalize(form, "Projets"), "int")
 
     report, errors = folder.ensure_default_tree("d1", relocate=True)
@@ -339,7 +343,7 @@ def test_a_relocation_onto_a_homonym_is_blocked_and_the_rest_is_written(store, f
     assert store.peek("folders/legacy")["system_role"] == "projets"
     assert not store.peek("folders/fait-main").get("system_role")
     assert store.peek("folders/int")["system_role"] == "interne"
-    assert len(_tree(store)) == 20                  # 18 new/adopted + 2 kept
+    assert len(_tree(store)) == 19                  # 17 new/adopted + 2 kept
 
 
 def test_a_relocation_that_would_exceed_the_depth_is_blocked(store):
@@ -395,7 +399,7 @@ def test_a_root_mandat_or_factures_is_an_ordinary_folder(store):
     """Only « Projets » and « Reçus du portail » keep the legacy rules. A
     root « Mandat » is the lawyer's folder: creatable, renamable, never
     presumed system, never reported with a role."""
-    for name in ("Mandat", "Factures", "Déboursés", "Interne", "Autres"):
+    for name in ("Mandat", "Factures", "Déboursés", "Travaux", "Correspondance"):
         created, errors = folder.create_folder("d1", name)
         assert errors == [], name
         assert not folder.is_system_folder(created)
@@ -453,7 +457,7 @@ def test_the_tree_of_one_dossier_never_touches_another(store):
     assert set(_tree(store, "d1")) == set(_tree(store, "d2")) == EXPECTED_PATHS
     ids_d1 = {f["id"] for f in _tree(store, "d1").values()}
     ids_d2 = {f["id"] for f in _tree(store, "d2").values()}
-    assert len(ids_d1) == len(ids_d2) == 19 and not ids_d1 & ids_d2
+    assert len(ids_d1) == len(ids_d2) == 18 and not ids_d1 & ids_d2
 
 
 def test_the_plan_is_pure_over_the_folders_it_is_given(store):
@@ -510,7 +514,7 @@ def test_ensure_tree_folder_creates_ordinary_leaf_and_parent(store):
     got, errors = folder.ensure_tree_folder("d1", "documents_client")
     assert errors == [] and got is not None
     assert got["name"] == "Documents du client"
-    assert got["parent_folder_id"] == SID("d1", "autres")
+    assert got["parent_folder_id"] == SID("d1", "correspondance")
 
     courriels, errs2 = folder.ensure_tree_folder("d1", "courriels")
     assert errs2 == [] and courriels is not None

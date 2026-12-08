@@ -89,11 +89,11 @@ def test_versable_pdf_recu():
     assert rc._versable(_entree()) is True
 
 
-@pytest.mark.parametrize("nom", ["archive.zip", "courriel.eml", "message.msg",
-                                 "classeur.xls", "classeur.xlsx"])
+@pytest.mark.parametrize("nom", [
+    "archive.zip", "courriel.eml", "message.msg", "classeur.xls",
+    "classeur.xlsx", "photo.heic", "video.mp4", "diapos.pptx",
+])
 def test_versable_nouveaux_types(nom):
-    # Décisions utilisateur 2026-08-11 (ZIP + courriels) et 2026-08-13
-    # (Excel) : versables au dossier.
     assert rc._versable(_entree(name=nom)) is True
 
 
@@ -106,9 +106,9 @@ def test_versable_gros_fichier_200mo():
 
 
 @pytest.mark.parametrize("entree", [
-    _entree(name="photo.heic", content_type="image/heic"),
-    _entree(name="video.mp4"),
-    _entree(name="diapos.pptx"),
+    _entree(name="classeur.xlsm"),
+    _entree(name="page.html"),
+    _entree(name="dessin.svg"),
     _entree(size_gcs=201 * 1024 * 1024),          # > 200 Mo
     _entree(name="archive.zip", size_gcs=201 * 1024 * 1024),  # zip > 200 Mo
     _entree(size_gcs=0),
@@ -180,12 +180,12 @@ def test_verser_ingere_avec_provenance(web, monkeypatch):
 
 
 @pytest.mark.parametrize("parent, chemin", [
-    # L'arborescence par défaut (2026-09-30) : « Reçus du portail » vit sous
-    # « Autres ». ÉCHOUE sur l'ancienne route, qui nommait le seul dossier.
-    ("f-autres", "Autres › Reçus du portail"),
+    # L'arborescence par défaut : « Reçus du portail » vit sous
+    # « Correspondance ». ÉCHOUE sur l'ancienne route, qui nommait le seul dossier.
+    ("f-correspondance", "Correspondance › Reçus du portail"),
     # Un dossier pas encore doté de l'arborescence garde son ANCIEN dossier
     # à la racine (trouvé par son rôle, utilisé où il est) : la bannière ne
-    # doit pas envoyer le juriste chercher sous un « Autres » qui ne le
+    # doit pas envoyer le juriste chercher sous un « Correspondance » qui ne le
     # contient pas.
     (None, "Reçus du portail"),
 ])
@@ -285,7 +285,7 @@ def test_verser_refuse_un_uid_de_session_inutilisable_avant_toute_ecriture(
 
 
 def test_verser_non_versable_refuse_sans_ingestion(web, monkeypatch):
-    manifeste = _manifeste(_entree(name="photo.heic"))
+    manifeste = _manifeste(_entree(name="classeur.xlsm"))
     monkeypatch.setattr(rc, "_lire_manifeste", lambda i, b: manifeste)
     ingest = mock.Mock()
     monkeypatch.setattr(rc, "ingest_blob_as_document", ingest)
@@ -893,7 +893,7 @@ def test_verser_dont_l_issue_est_inconnue_le_dit_et_garde_le_fichier(
     assert "réessayer" not in erreur.lower()
     assert "n'a pas pu être confirmé" in erreur
     assert "2026-001-0042" in erreur
-    assert "« Autres › Reçus du portail »" in erreur
+    assert "« Correspondance › Reçus du portail »" in erreur
     # Found there, it is REFUSED to close the lot (traiter_lot archives
     # nothing while a file is « reçu ») — never versed a second time.
     assert erreur.endswith("S'il y figure, refusez-le pour clore le lot.")

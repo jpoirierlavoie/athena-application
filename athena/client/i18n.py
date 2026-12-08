@@ -74,9 +74,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "docs_page_title": "Transmission de documents",
         "docs_heading": "Transmission de documents",
         "docs_formats_notice": (
-            "Formats admis : PDF, images (JPEG, PNG, HEIC, TIFF), documents Office, "
-            "texte, courriels (EML, MSG), archives ZIP, audio et vidéo. "
-            "Taille maximale : {max_mb} Mo par fichier."
+            "Formats admis : PDF, images (JPEG, PNG, HEIC/HEIF, TIFF, WEBP, GIF, BMP), "
+            "documents Office/OpenDocument/RTF, texte/CSV/MD, courriels (EML, MSG), "
+            "archives (ZIP, 7Z, RAR), audio et vidéo. Taille maximale : {max_mb} Mo par fichier."
         ),
         "docs_remaining": "Il vous reste {count} fichier(s) pour cette transmission.",
         "docs_personal_warning": "Ce lien est strictement personnel et ne doit pas être transféré.",
@@ -86,8 +86,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "docs_submit": "Soumettre la transmission",
         "upload_bad_ext": (
             "Type de fichier non admis. Formats acceptés : PDF, images "
-            "(JPEG, PNG, HEIC, TIFF), documents Office, texte, courriels "
-            "(EML, MSG), archives ZIP, audio et vidéo."
+            "(JPEG, PNG, HEIC/HEIF, TIFF, WEBP, GIF, BMP), documents "
+            "Office/OpenDocument/RTF, texte/CSV/MD, courriels (EML, MSG), "
+            "archives (ZIP, 7Z, RAR), audio et vidéo."
         ),
         "upload_bad_size": "Chaque fichier doit faire entre 1 octet et {max_mb} Mo.",
         "upload_quota_files": "Nombre maximal de fichiers atteint pour cette transmission.",
@@ -415,9 +416,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "docs_page_title": "Document Upload",
         "docs_heading": "Document Upload",
         "docs_formats_notice": (
-            "Accepted formats: PDF, images (JPEG, PNG, HEIC, TIFF), Office documents, "
-            "text, emails (EML, MSG), ZIP archives, audio, and video. "
-            "Maximum size: {max_mb} MB per file."
+            "Accepted formats: PDF, images (JPEG, PNG, HEIC/HEIF, TIFF, WEBP, GIF, BMP), "
+            "Office/OpenDocument/RTF documents, text/CSV/MD, emails (EML, MSG), "
+            "archives (ZIP, 7Z, RAR), audio, and video. Maximum size: {max_mb} MB per file."
         ),
         "docs_remaining": "You have {count} file(s) remaining for this upload.",
         "docs_personal_warning": "This link is strictly personal and must not be forwarded.",
@@ -427,8 +428,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "docs_submit": "Submit documents",
         "upload_bad_ext": (
             "File type not allowed. Accepted formats: PDF, images "
-            "(JPEG, PNG, HEIC, TIFF), Office documents, text, emails "
-            "(EML, MSG), ZIP archives, audio, and video."
+            "(JPEG, PNG, HEIC/HEIF, TIFF, WEBP, GIF, BMP), Office/OpenDocument/RTF "
+            "documents, text/CSV/MD, emails (EML, MSG), archives (ZIP, 7Z, RAR), "
+            "audio, and video."
         ),
         "upload_bad_size": "Each file must be between 1 byte and {max_mb} MB.",
         "upload_quota_files": "Maximum number of files reached for this upload.",

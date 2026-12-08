@@ -1835,11 +1835,11 @@ def test_the_default_tree_texts_are_true_and_trip_no_false_claim():
         # « Projets », and the two legacy names stay reserved at the root.
         "<strong>toujours</strong> dans «&nbsp;Projets&nbsp;»",
         "« Projets » and « Reçus du portail » stay reserved names at the ROOT.",
-        "« mandat » | « factures » | « debourses » | « interne » | "
-        "« projets » | « autres » | « portail »",
+        "« mandat » | « factures » | « debourses » | « correspondance » | "
+        "« portail » | « interne » | « projets »",
     ):
         assert not _false_claims_in(true), true[:80]
-    assert "dans son répertoire « Projets » (sous « Interne »)" in desc["fill_gabarit"]
+    assert "dans son répertoire « Projets » (sous « Travaux »)" in desc["fill_gabarit"]
     assert ("dans « Factures » (sous « Mandat »"
             in desc["create_document"])
     assert "Atterrissent dans « Projets » sauf `folder_id`" in desc["create_document"]

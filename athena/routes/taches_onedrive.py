@@ -33,7 +33,7 @@ def event():
 
     if not Config.MIROIR_ONEDRIVE_ACTIF:
         return jsonify({"actif": False, "outcome": "disabled"}), 200
-    if not Config.courrier_configured():
+    if not Config.miroir_onedrive_configured():
         return jsonify({"actif": True, "configured": False, "outcome": "skipped"}), 200
 
     payload = request.get_json(silent=True)
@@ -68,7 +68,7 @@ def sync():
 
     if not Config.MIROIR_ONEDRIVE_ACTIF:
         return jsonify({"actif": False, "synced": 0, "deleted": 0, "errors": 0}), 200
-    if not Config.courrier_configured():
+    if not Config.miroir_onedrive_configured():
         return jsonify(
             {"actif": True, "configured": False, "synced": 0, "deleted": 0, "errors": 0}
         ), 200

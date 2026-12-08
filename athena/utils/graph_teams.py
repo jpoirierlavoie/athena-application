@@ -532,8 +532,8 @@ def verifier_connexion_teams() -> dict[str, Any]:
             "EnableGraphTranscriptAccess et la politique d'application Teams."
         )
 
-    courrier_fn = getattr(Config, "courrier_configured", None)
-    if callable(courrier_fn) and courrier_fn():
+    miroir_fn = getattr(Config, "miroir_onedrive_configured", None)
+    if callable(miroir_fn) and miroir_fn():
         result["onedrive_configure"] = True
         try:
             from utils import graph_courrier
@@ -542,13 +542,13 @@ def verifier_connexion_teams() -> dict[str, Any]:
             result["onedrive_accessible"] = bool(
                 courrier_diag.get("onedrive_accessible")
             )
-            if not result["onedrive_accessible"]:
+            if Config.MIROIR_ONEDRIVE_ACTIF and not result["onedrive_accessible"]:
                 result["erreurs"].append(
-                    "Dossier racine OneDrive inaccessible (module Courrier)."
+                    "Bibliothèque SharePoint miroir inaccessible (module Courrier)."
                 )
         except Exception as exc:
             result["erreurs"].append(
-                f"Vérification OneDrive impossible ({type(exc).__name__})."
+                f"Vérification SharePoint impossible ({type(exc).__name__})."
             )
 
     return result

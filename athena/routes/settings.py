@@ -279,14 +279,19 @@ _DEPLOY_ONLY_FR: dict[str, tuple[str, str]] = {
         "vit dans Secret Manager.",
     ),
     "courrier_upn": (
-        "Boîte et OneDrive du module Courrier",
+        "Boîte du module Courrier",
         "Doit correspondre à la boîte couverte par la portée Exchange RBAC "
-        "de l'application Courrier et au compte OneDrive cible.",
+        "de l'application Courrier.",
     ),
     "courrier_onedrive_root": (
-        "Dossier racine OneDrive (Courrier)",
-        "Sous-dossier à la racine du OneDrive cible (par défaut "
-        "`Dossiers`) hors duquel toute écriture est refusée.",
+        "Dossier racine historique OneDrive (audit)",
+        "Sous-dossier à la racine du OneDrive personnel utilisé pour "
+        "l'audit historique; l'écriture directe est retirée.",
+    ),
+    "miroir_sharepoint_drive_id": (
+        "Bibliothèque SharePoint du miroir (Drive ID)",
+        "Identifiant Graph Drive (`Sites.Selected`) de la bibliothèque "
+        "SharePoint centrale recevant le miroir en lecture seule.",
     ),
 }
 

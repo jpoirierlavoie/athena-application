@@ -562,7 +562,7 @@ _DETAIL_MESSAGES = {
     ),
     "arborescence": (
         "L'arborescence par défaut est en place : Mandat, Procédures, "
-        "Correspondance, Interne et Autres. Les dossiers de classement "
+        "Correspondance et Travaux. Les dossiers de classement "
         "existants sont conservés."
     ),
     # One code per folder ACTUALLY moved (_relocation_message_code): the
@@ -571,15 +571,15 @@ _DETAIL_MESSAGES = {
     "arborescence_rangee": (
         "L'arborescence par défaut est en place, et les anciens « Projets » "
         "et « Reçus du portail » ont été rangés, avec leur contenu, sous "
-        "« Interne » et « Autres »."
+        "« Travaux » et « Correspondance »."
     ),
     "arborescence_rangee_projets": (
         "L'arborescence par défaut est en place, et l'ancien « Projets » a "
-        "été rangé, avec son contenu, sous « Interne »."
+        "été rangé, avec son contenu, sous « Travaux »."
     ),
     "arborescence_rangee_portail": (
         "L'arborescence par défaut est en place, et l'ancien « Reçus du "
-        "portail » a été rangé, avec son contenu, sous « Autres »."
+        "portail » a été rangé, avec son contenu, sous « Correspondance »."
     ),
     # Also what a run whose commit RAISED and then re-planned nothing left
     # answers (models/folder._landed_plan): that run DID write, so the text
@@ -1413,7 +1413,7 @@ def dossier_delete(dossier_id: str) -> str:
 def dossier_arborescence(dossier_id: str) -> str:
     """« Créer l'arborescence par défaut » — create or complete the
     dossier's default filing tree, and range an old root « Projets » /
-    « Reçus du portail » under « Interne » / « Autres » (``relocate``).
+    « Reçus du portail » under « Travaux » / « Correspondance » (``relocate``).
 
     Idempotent: a second click writes nothing and says so. A plain form
     POST answered by a redirect to the Fichiers tab — the outcome travels

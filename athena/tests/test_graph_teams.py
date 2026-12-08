@@ -320,7 +320,7 @@ def test_verifier_connexion_teams_reports_missing_roles_and_403_policy(
     monkeypatch.setattr(graph, "graph_get", fake_get)
     monkeypatch.setattr(
         Config,
-        "courrier_configured",
+        "miroir_onedrive_configured",
         classmethod(lambda cls: True),
         raising=False,
     )
@@ -357,7 +357,7 @@ def test_verifier_connexion_teams_treats_404_on_valid_probe_url_as_accessible(
     )
     monkeypatch.setattr(
         Config,
-        "courrier_configured",
+        "miroir_onedrive_configured",
         classmethod(lambda cls: False),
         raising=False,
     )
@@ -400,7 +400,7 @@ def test_verifier_connexion_teams_transcript_probe_stops_after_one_page(
     )
     monkeypatch.setattr(
         Config,
-        "courrier_configured",
+        "miroir_onedrive_configured",
         classmethod(lambda cls: False),
         raising=False,
     )

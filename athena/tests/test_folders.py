@@ -395,7 +395,7 @@ def test_ensure_creates_the_system_folder_at_its_deterministic_id(store):
     assert stored["name"] == "Projets" and stored["system_role"] == "projets"
     assert stored["parent_folder_id"] == interne_id and stored["etag"]
     interne = store.peek(f"folders/{interne_id}")
-    assert interne["name"] == "Interne" and interne["system_role"] == "interne"
+    assert interne["name"] == "Travaux" and interne["system_role"] == "interne"
     assert interne["parent_folder_id"] is None
     assert store.commits[-1].ops == (
         ("create", f"folders/{interne_id}"), ("create", f"folders/{expected_id}"),
@@ -412,7 +412,7 @@ def test_the_deterministic_id_is_per_dossier_and_per_role():
     assert len(ids) == 2 * len(folder.VALID_SYSTEM_ROLES) == 14
     nodes = {folder.node_folder_id(d, n.key) for d in ("d1", "d2")
              for n in folder.DEFAULT_TREE}
-    assert len(nodes) == 2 * len(folder.DEFAULT_TREE) == 38 and ids <= nodes
+    assert len(nodes) == 2 * len(folder.DEFAULT_TREE) == 36 and ids <= nodes
     assert folder.system_folder_id("d1", "projets") == folder.system_folder_id("d1", "projets")
     with pytest.raises(ValueError):
         folder.system_folder_id("d1", "autre")
@@ -454,8 +454,8 @@ def test_parallel_ensures_never_fork_the_system_folder(store, monkeypatch):
     second, second_errors = interleaved[0]
     assert second_errors == []
     assert first["id"] == second["id"] == folder.system_folder_id("d1", "projets")
-    # Default tree: « Projets » comes with its parent « Interne » — one each.
-    assert sorted(f["name"] for f in _folders(store).values()) == ["Interne", "Projets"]
+    # Default tree: « Projets » comes with its parent « Travaux » — one each.
+    assert sorted(f["name"] for f in _folders(store).values()) == ["Projets", "Travaux"]
     # Review of T2: the loser READ BACK the winner's folder — it did not
     # overwrite it. A `set()` at the deterministic id would pass every
     # assertion above (one folder, one id) while replacing the winner's

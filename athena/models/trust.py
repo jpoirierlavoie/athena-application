@@ -3142,7 +3142,6 @@ def complete_reconciliation(
         "trust_reconciliation_completed", reconciliation_id=rec_id,
         account_id=account_id, cleared_count=result["cleared_count"],
     )
-    _dispatch_onedrive("sync_reconciliation", register="trust", reconciliation_id=rec_id)
     return result["reconciliation"], []
 
 
@@ -3734,21 +3733,6 @@ def attach_receipt(
         "trust_receipt_attached", transaction_id=tx_id,
         account_id=existing.get("account_id"), size=int(size or 0),
     )
-    _dispatch_onedrive("sync_receipt", register="trust", tx_id=tx_id)
     merged = {**existing, **updates}
     merged["_previous_receipt_path"] = existing.get("receipt_storage_path")
     return merged, []
-
-
-def _dispatch_onedrive(action: str, **payload) -> None:
-    """Best-effort post-commit async mirror dispatch (never raises)."""
-    try:
-        from services import miroir_onedrive
-
-        miroir_onedrive.enqueue_event(action, **payload)
-    except Exception as exc:
-        logger.warning(
-            "trust onedrive dispatch failed (%s): %s",
-            action,
-            type(exc).__name__,
-        )
