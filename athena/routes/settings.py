@@ -288,10 +288,20 @@ _DEPLOY_ONLY_FR: dict[str, tuple[str, str]] = {
         "Sous-dossier à la racine du OneDrive personnel utilisé pour "
         "l'audit historique; l'écriture directe est retirée.",
     ),
-    "miroir_sharepoint_drive_id": (
-        "Bibliothèque SharePoint du miroir (Drive ID)",
+    "miroir_sharepoint_dossiers_drive_id": (
+        "Bibliothèque SharePoint « Dossiers » (Drive ID)",
         "Identifiant Graph Drive (`Sites.Selected`) de la bibliothèque "
-        "SharePoint centrale recevant le miroir en lecture seule.",
+        "SharePoint en lecture seule recevant `Actifs/` et `Archives/`.",
+    ),
+    "miroir_sharepoint_bibliotheque_drive_id": (
+        "Bibliothèque SharePoint « Bibliothèque » (Drive ID)",
+        "Identifiant Graph Drive (`Sites.Selected`) de la bibliothèque "
+        "SharePoint en lecture seule recevant `Gabarits/` et `Modèles/`.",
+    ),
+    "miroir_sharepoint_cabinet_drive_id": (
+        "Bibliothèque SharePoint « Cabinet » (Drive ID)",
+        "Identifiant Graph Drive (`Sites.Selected`) de la bibliothèque "
+        "SharePoint en lecture seule recevant `Comptabilité/`.",
     ),
 }
 

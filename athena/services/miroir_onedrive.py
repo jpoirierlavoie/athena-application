@@ -1,11 +1,12 @@
-"""One-way SharePoint mirroring service (Athena -> SharePoint Option A).
+"""One-way SharePoint mirroring service (Athena -> 3 SharePoint Libraries Option A).
 
-Mirrors Athena client dossiers (``Dossiers/Actifs/{file_number}/...`` and
-``Dossiers/Archives/{file_number}/...`` using bare ``file_number`` only,
-never dossier titles), Admin/Trust receipts, completed reconciliation
-statements, and active FR/EN Word templates into a central read-only
-SharePoint document library (``/drives/{MIROIR_SHAREPOINT_DRIVE_ID}`` via
-``Sites.Selected``), while keeping Firestore + Firebase Storage as the sole
+Mirrors Athena client dossiers (``Dossiers`` library: ``Actifs/{file_number}/...``
+and ``Archives/{file_number}/...`` using bare ``file_number`` only, never dossier
+titles), Admin/Trust receipts & completed reconciliation statements (``Cabinet``
+library: ``Comptabilité/...``), and active FR/EN Word templates & models
+(``Bibliothèque`` library: ``Gabarits/{FR|EN}/...`` and ``Modèles/{FR|EN}/...``)
+across three dedicated read-only SharePoint document libraries via
+``Sites.Selected``, while keeping Firestore + Firebase Storage as the sole
 source of truth.
 
 Collections
@@ -13,16 +14,17 @@ Collections
 ``onedrive_miroir``
     Top-level bookkeeping collection (Architecture Rule 7 exception: no user
     provenance stamps, no ``etag``, no DAV UID) mapping each mirrored Athena
-    entity (keyed ``{kind}:{id}``) to its SharePoint driveItem id, parent id,
-    filename, content hash, generation, pending chunked upload checkpoint, or
-    pending deletion flag. Also stores the singleton ``_curseur_sync``
-    incremental ``updated_at`` watermark and rolling orphan cursor.
+    entity (keyed ``{kind}:{id}``) to its target ``drive_id`` / ``library``,
+    SharePoint driveItem id, parent id, filename, content hash, generation,
+    pending chunked upload checkpoint, or pending deletion flag. Also stores the
+    singleton ``_curseur_sync`` incremental ``updated_at`` watermark and
+    rolling orphan cursor.
 
 Security & privacy boundaries
 -----------------------------
 * Strictly gated behind ``Config.MIROIR_ONEDRIVE_ACTIF`` and
-  ``Config.miroir_onedrive_configured()`` (including non-empty
-  ``Config.MIROIR_SHAREPOINT_DRIVE_ID``).
+  ``Config.miroir_onedrive_configured()`` (all three
+  ``Config.MIROIR_SHAREPOINT_*_DRIVE_ID`` values non-empty).
 * Identity-verification files uploaded on contacts (under
   ``users/*/parties/...``) and transient ``staging/...`` blobs are NEVER
   mirrored: every Storage read validates against an explicit allowlist of
@@ -65,14 +67,18 @@ logger = logging.getLogger(__name__)
 MIROIR_COLLECTION = "onedrive_miroir"
 CURSOR_DOC_ID = "_curseur_sync"
 
-DOSSIERS_ROOT_DIR = "Dossiers"
+LIB_DOSSIERS = "dossiers"
+LIB_BIBLIOTHEQUE = "bibliotheque"
+LIB_CABINET = "cabinet"
+
 DOSSIERS_ACTIFS_DIR = "Actifs"
 DOSSIERS_ARCHIVES_DIR = "Archives"
 CLOSED_DOSSIER_STATUSES = frozenset({"fermé", "archivé"})
 
-CABINET_ROOT_NAME = "Cabinet"
 COMPTABILITE_DIR = "Comptabilité"
 GABARITS_DIR = "Gabarits"
+MODELES_DIR = "Modèles"
+MODELE_KIND = "modele"
 TRUST_DIR = "Fidéicommis"
 ADMIN_DIR = "Administration"
 RECEIPTS_DIR = "Pièces justificatives"
@@ -497,6 +503,7 @@ def _same_effective_name(
     current_name: str,
     entity_id: str,
     *,
+    drive_id: str,
     dir_segments: Sequence[str] = (),
     is_folder: bool = False,
     max_segment_chars: int = _MAX_FOLDER_SEGMENT_CHARS,
@@ -513,7 +520,7 @@ def _same_effective_name(
             target_name, entity_id, dir_segments=dir_segments
         )
     if current_name == fallback_name:
-        return session._get_child_by_path(parent_id, target_name) is not None
+        return session._get_child_by_path(parent_id, target_name, drive_id=drive_id) is not None
     return False
 
 
@@ -521,72 +528,121 @@ def _same_effective_name(
 
 
 class _MirrorSession:
-    """In-memory per-invocation cache targeting the central SharePoint drive."""
+    """In-memory per-invocation cache targeting the three SharePoint drives."""
 
     def __init__(self) -> None:
-        drive_id = (Config.MIROIR_SHAREPOINT_DRIVE_ID or "").strip()
-        if not drive_id:
-            raise ValueError("MIROIR_SHAREPOINT_DRIVE_ID manquant.")
-        self.drive_id: str = drive_id
-        self.base_prefix: str = graph_courrier.drive_base_path(drive_id=self.drive_id)
-        self._root_cache: dict[str, dict[str, Any]] = {}
-        self._children_cache: dict[str, list[dict[str, Any]]] = {}
-        self._subfolder_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        dossiers_drive_id = (Config.MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID or "").strip()
+        bibliotheque_drive_id = (Config.MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID or "").strip()
+        cabinet_drive_id = (Config.MIROIR_SHAREPOINT_CABINET_DRIVE_ID or "").strip()
+        if not (dossiers_drive_id and bibliotheque_drive_id and cabinet_drive_id):
+            raise ValueError("MIROIR_SHAREPOINT_*_DRIVE_ID manquant.")
+        self.dossiers_drive_id: str = dossiers_drive_id
+        self.bibliotheque_drive_id: str = bibliotheque_drive_id
+        self.cabinet_drive_id: str = cabinet_drive_id
+        self._drives_by_lib: dict[str, str] = {
+            LIB_DOSSIERS: dossiers_drive_id,
+            LIB_BIBLIOTHEQUE: bibliotheque_drive_id,
+            LIB_CABINET: cabinet_drive_id,
+        }
+        self._known_drive_ids: frozenset[str] = frozenset(self._drives_by_lib.values())
+        self._root_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._children_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._subfolder_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._dossier_root_cache: dict[str, dict[str, Any]] = {}
         self._dossier_folder_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._dossier_folder_names: dict[tuple[str, str], str] = {}
+        self._dossier_doc_cache: dict[str, Optional[dict[str, Any]]] = {}
+        self._dossier_folders_map_cache: dict[str, dict[str, dict[str, Any]]] = {}
         self._sibling_docs_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._account_names: dict[tuple[str, str], str] = {}
         self._register_accounts_cache: dict[str, list[dict[str, Any]]] = {}
         self._account_dir_cache: dict[tuple[str, str, str], tuple[dict[str, Any], str]] = {}
 
-    def invalidate_children(self, parent_id: str) -> None:
-        if parent_id:
-            self._children_cache.pop(parent_id, None)
+    def drive_id_for(
+        self, entity_type: str, record: Optional[dict[str, Any]] = None
+    ) -> str:
+        if record:
+            stored = str(record.get("drive_id") or "").strip()
+            if stored in self._known_drive_ids:
+                return stored
+        if entity_type in ("dossier", "folder", "document"):
+            return self.dossiers_drive_id
+        if entity_type == "template":
+            return self.bibliotheque_drive_id
+        if entity_type in ("receipt", "reconciliation", "statement", "account_dir"):
+            return self.cabinet_drive_id
+        raise ValueError(f"Type d'entité SharePoint inconnu: {entity_type}")
 
-    def _get_item_by_id(self, item_id: str) -> Optional[dict[str, Any]]:
-        if not item_id:
+    def get_dossier(self, dossier_id: str) -> Optional[dict[str, Any]]:
+        if dossier_id not in self._dossier_doc_cache:
+            d_snap = db.collection("dossiers").document(dossier_id).get()
+            self._dossier_doc_cache[dossier_id] = (
+                {**(d_snap.to_dict() or {}), "id": d_snap.id} if d_snap.exists else None
+            )
+        return self._dossier_doc_cache[dossier_id]
+
+    def get_dossier_folders(self, dossier_id: str) -> dict[str, dict[str, Any]]:
+        if dossier_id not in self._dossier_folders_map_cache:
+            self._dossier_folders_map_cache[dossier_id] = _load_dossier_folders(dossier_id)
+        return self._dossier_folders_map_cache[dossier_id]
+
+    def _base_prefix(self, drive_id: str) -> str:
+        return graph_courrier.drive_base_path(drive_id=drive_id)
+
+    def invalidate_children(self, parent_id: str, *, drive_id: str) -> None:
+        if parent_id and drive_id:
+            self._children_cache.pop((drive_id, parent_id), None)
+
+    def _get_item_by_id(self, item_id: str, *, drive_id: str) -> Optional[dict[str, Any]]:
+        if not item_id or not drive_id:
             return None
         encoded_item = quote(item_id, safe="")
         return graph_courrier.courrier_lire_element_onedrive(
-            f"{self.base_prefix}/items/{encoded_item}",
+            f"{self._base_prefix(drive_id)}/items/{encoded_item}",
             params={"$select": "id,name,size,folder,file,parentReference"},
         )
 
-    def _get_child_by_path(self, parent_id: str, name: str) -> Optional[dict[str, Any]]:
+    def _get_child_by_path(
+        self, parent_id: str, name: str, *, drive_id: str
+    ) -> Optional[dict[str, Any]]:
         encoded_parent = quote(parent_id, safe="")
         encoded_name = quote(name, safe="")
         return graph_courrier.courrier_lire_element_onedrive(
-            f"{self.base_prefix}/items/{encoded_parent}:/{encoded_name}",
+            f"{self._base_prefix(drive_id)}/items/{encoded_parent}:/{encoded_name}",
             params={"$select": "id,name,size,folder,file,parentReference"},
         )
 
-    def list_children(self, parent_id: str, *, refresh: bool = False) -> list[dict[str, Any]]:
-        if refresh or parent_id not in self._children_cache:
-            self._children_cache[parent_id] = graph_courrier.courrier_lister_enfants_onedrive(
+    def list_children(
+        self, parent_id: str, *, drive_id: str, refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        cache_key = (drive_id, parent_id)
+        if refresh or cache_key not in self._children_cache:
+            self._children_cache[cache_key] = graph_courrier.courrier_lister_enfants_onedrive(
                 parent_id,
-                drive_id=self.drive_id,
+                drive_id=drive_id,
                 select="id,name,size,folder,file,parentReference",
             )
-        return self._children_cache[parent_id]
+        return self._children_cache[cache_key]
 
-    def ensure_path_root(self, rel_path: str) -> dict[str, Any]:
+    def ensure_path_root(self, rel_path: str, *, drive_id: str) -> dict[str, Any]:
         """Resolve (or create segment-by-segment) a root-relative SharePoint folder."""
         cleaned = rel_path.strip().strip("/")
-        if cleaned in self._root_cache:
-            return self._root_cache[cleaned]
+        cache_key = (drive_id, cleaned)
+        if cache_key in self._root_cache:
+            return self._root_cache[cache_key]
 
+        base_prefix = self._base_prefix(drive_id)
         encoded_rel = quote(cleaned, safe="/")
         existing = graph_courrier.courrier_lire_element_onedrive(
-            f"{self.base_prefix}/root:/{encoded_rel}",
+            f"{base_prefix}/root:/{encoded_rel}",
             params={"$select": "id,name,folder"},
         )
         if existing is not None and isinstance(existing.get("folder"), dict):
-            self._root_cache[cleaned] = existing
+            self._root_cache[cache_key] = existing
             return existing
 
         root_drive = graph_courrier.courrier_lire_element_onedrive(
-            f"{self.base_prefix}/root",
+            f"{base_prefix}/root",
             params={"$select": "id,name,folder"},
         )
         if not root_drive or not root_drive.get("id"):
@@ -596,45 +652,58 @@ class _MirrorSession:
         accum: list[str] = []
         for seg in [s for s in cleaned.split("/") if s]:
             accum.append(seg)
-            sub_key = "/".join(accum)
+            sub_key = (drive_id, "/".join(accum))
             if sub_key in self._root_cache:
                 current = self._root_cache[sub_key]
             else:
-                current = self.ensure_child_folder(str(current["id"]), seg)
+                current = self.ensure_child_folder(str(current["id"]), seg, drive_id=drive_id)
                 self._root_cache[sub_key] = current
         return current
 
-    def ensure_child_folder(self, parent_id: str, name: str) -> dict[str, Any]:
+    def ensure_child_folder(self, parent_id: str, name: str, *, drive_id: str) -> dict[str, Any]:
         clean = _safe_folder_segment(name, "Dossier")
-        cache_key = (parent_id, clean)
+        cache_key = (drive_id, parent_id, clean)
         if cache_key in self._subfolder_cache:
             return self._subfolder_cache[cache_key]
 
         item, _created = graph_courrier.courrier_creer_dossier_onedrive(
-            parent_id, clean, drive_id=self.drive_id
+            parent_id, clean, drive_id=drive_id
         )
         self._subfolder_cache[cache_key] = item
-        self.invalidate_children(parent_id)
+        self.invalidate_children(parent_id, drive_id=drive_id)
         return item
 
-    def ensure_folder_segments(self, base_item: dict[str, Any], segments: list[str]) -> dict[str, Any]:
+    def ensure_folder_segments(
+        self, base_item: dict[str, Any], segments: list[str], *, drive_id: str
+    ) -> dict[str, Any]:
         current = base_item
         for seg in segments:
-            current = self.ensure_child_folder(str(current["id"]), seg)
+            current = self.ensure_child_folder(str(current["id"]), seg, drive_id=drive_id)
         return current
 
-    def ensure_cabinet_subpath(self, segments: list[str]) -> tuple[dict[str, Any], list[str]]:
-        base = self.ensure_path_root(CABINET_ROOT_NAME)
-        clean_segs = [_safe_folder_segment(s, "Sous-dossier") for s in segments]
-        target = self.ensure_folder_segments(base, clean_segs)
-        return target, [CABINET_ROOT_NAME, *clean_segs]
+    def ensure_library_subpath(
+        self, library: str, segments: list[str]
+    ) -> tuple[dict[str, Any], list[str]]:
+        drive_id = self._drives_by_lib[library]
+        clean_segs = [_safe_folder_segment(s, "Sous-dossier") for s in segments if s]
+        if not clean_segs:
+            root_drive = graph_courrier.courrier_lire_element_onedrive(
+                f"{self._base_prefix(drive_id)}/root",
+                params={"$select": "id,name,folder"},
+            )
+            if not root_drive or not root_drive.get("id"):
+                raise graph_courrier.CourrierGraphError("Racine SharePoint introuvable.")
+            return root_drive, []
+        first = self.ensure_path_root(clean_segs[0], drive_id=drive_id)
+        target = self.ensure_folder_segments(first, clean_segs[1:], drive_id=drive_id)
+        return target, clean_segs
 
     def dossier_status_bucket(self, dossier: dict[str, Any]) -> str:
         status = str(dossier.get("status") or "").strip().lower()
         return DOSSIERS_ARCHIVES_DIR if status in CLOSED_DOSSIER_STATUSES else DOSSIERS_ACTIFS_DIR
 
     def ensure_dossier_root_with_outcome(self, dossier: dict[str, Any]) -> tuple[dict[str, Any], str]:
-        """Ensure ``Dossiers/{Actifs|Archives}/{file_number}`` (bare number only).
+        """Ensure ``{Actifs|Archives}/{file_number}`` inside the ``Dossiers`` library.
 
         Moves or renames the existing folder via ``PATCH`` whenever the dossier
         transitions between active and closed/archived status or changes ``file_number``.
@@ -646,6 +715,7 @@ class _MirrorSession:
         if not dossier_id or not file_number:
             raise ValueError("Dossier sans identifiant ou numéro.")
 
+        drive_id = self.dossiers_drive_id
         bucket_dir = self.dossier_status_bucket(dossier)
         clean_desired = _safe_folder_segment(
             file_number, dossier_id[:8], max_chars=_MAX_DOSSIER_ROOT_CHARS
@@ -653,17 +723,22 @@ class _MirrorSession:
         cached = self._dossier_root_cache.get(dossier_id)
         if cached is not None:
             cached_parent = _item_parent_id(cached)
-            expected_bucket = self.ensure_path_root(f"{DOSSIERS_ROOT_DIR}/{bucket_dir}")
+            expected_bucket = self.ensure_path_root(bucket_dir, drive_id=drive_id)
             if cached_parent == str(expected_bucket["id"]) and cached.get("name") == clean_desired:
                 return cached, "unchanged"
 
-        bucket_folder = self.ensure_path_root(f"{DOSSIERS_ROOT_DIR}/{bucket_dir}")
+        bucket_folder = self.ensure_path_root(bucket_dir, drive_id=drive_id)
         target_parent_id = str(bucket_folder["id"])
 
         book_key = _item_key("dossier", dossier_id)
         book = _get_mirror_record(book_key)
-        if book and book.get("onedrive_item_id") and not book.get("pending_delete"):
-            od_item = self._get_item_by_id(str(book["onedrive_item_id"]))
+        if (
+            book
+            and book.get("onedrive_item_id")
+            and not book.get("pending_delete")
+            and (not book.get("drive_id") or book.get("drive_id") == drive_id)
+        ):
+            od_item = self._get_item_by_id(str(book["onedrive_item_id"]), drive_id=drive_id)
             if od_item is not None and isinstance(od_item.get("folder"), dict):
                 cur_parent = _item_parent_id(od_item)
                 cur_name = str(od_item.get("name") or "")
@@ -671,6 +746,7 @@ class _MirrorSession:
                 if cur_parent != target_parent_id or cur_name != clean_desired:
                     moved = _move_or_rename_item(
                         self,
+                        drive_id=drive_id,
                         item_id=str(od_item["id"]),
                         target_parent_id=target_parent_id,
                         target_name=clean_desired,
@@ -680,11 +756,13 @@ class _MirrorSession:
                     )
                     if moved is not None and moved.get("id"):
                         od_item = moved
-                        self.invalidate_children(cur_parent)
-                        self.invalidate_children(target_parent_id)
+                        self.invalidate_children(cur_parent, drive_id=drive_id)
+                        self.invalidate_children(target_parent_id, drive_id=drive_id)
                         outcome = "updated"
                 if (
                     outcome != "unchanged"
+                    or book.get("drive_id") != drive_id
+                    or book.get("library") != LIB_DOSSIERS
                     or book.get("file_number") != file_number
                     or book.get("status_bucket") != bucket_dir
                     or book.get("parent_id") != (_item_parent_id(od_item) or target_parent_id)
@@ -694,6 +772,8 @@ class _MirrorSession:
                         book_key,
                         entity_type="dossier",
                         entity_id=dossier_id,
+                        drive_id=drive_id,
+                        library=LIB_DOSSIERS,
                         file_number=file_number,
                         status_bucket=bucket_dir,
                         onedrive_item_id=str(od_item["id"]),
@@ -705,13 +785,15 @@ class _MirrorSession:
                 return od_item, outcome
 
         od_item, created_flag = graph_courrier.courrier_creer_dossier_onedrive(
-            target_parent_id, clean_desired, drive_id=self.drive_id
+            target_parent_id, clean_desired, drive_id=drive_id
         )
-        self.invalidate_children(target_parent_id)
+        self.invalidate_children(target_parent_id, drive_id=drive_id)
         _save_mirror_record(
             book_key,
             entity_type="dossier",
             entity_id=dossier_id,
+            drive_id=drive_id,
+            library=LIB_DOSSIERS,
             file_number=file_number,
             status_bucket=bucket_dir,
             onedrive_item_id=str(od_item["id"]),
@@ -723,7 +805,7 @@ class _MirrorSession:
         return od_item, ("created" if created_flag else "updated")
 
     def ensure_dossier_root(self, dossier: dict[str, Any]) -> dict[str, Any]:
-        """Ensure ``Dossiers/{Actifs|Archives}/{file_number}`` exists and return it."""
+        """Ensure ``{Actifs|Archives}/{file_number}`` exists and return it."""
         od_item, _outcome = self.ensure_dossier_root_with_outcome(dossier)
         return od_item
 
@@ -770,8 +852,11 @@ class _MirrorSession:
         account_id: str,
         leaf_dir: str,
     ) -> tuple[dict[str, Any], list[str]]:
+        drive_id = self.cabinet_drive_id
         reg_dir = ADMIN_DIR if register == "admin" else TRUST_DIR
-        kind_parent, prefix_segs = self.ensure_cabinet_subpath([COMPTABILITE_DIR, reg_dir, kind_dir])
+        kind_parent, prefix_segs = self.ensure_library_subpath(
+            LIB_CABINET, [COMPTABILITE_DIR, reg_dir, kind_dir]
+        )
         parent_id = str(kind_parent["id"])
         desired_name = self.account_name(register, account_id)
         acct_cache_key = (register, kind_dir, account_id)
@@ -788,6 +873,7 @@ class _MirrorSession:
                     desired_name,
                     str(cached_item.get("name") or ""),
                     account_id or "Compte",
+                    drive_id=drive_id,
                     is_folder=True,
                 )
             ):
@@ -796,12 +882,17 @@ class _MirrorSession:
         if acct_item is None:
             acct_key = _item_key("account_dir", register, kind_dir, account_id or "default")
             rec = _get_mirror_record(acct_key)
-            if rec and rec.get("onedrive_item_id") and not rec.get("pending_delete"):
+            if (
+                rec
+                and rec.get("onedrive_item_id")
+                and not rec.get("pending_delete")
+                and (not rec.get("drive_id") or rec.get("drive_id") == drive_id)
+            ):
                 od_id = str(rec["onedrive_item_id"])
                 if not _item_owned_by_other_mirror(
-                    od_id, current_key=acct_key, entity_type="account_dir"
+                    od_id, current_key=acct_key, entity_type="account_dir", drive_id=drive_id
                 ):
-                    existing_od = self._get_item_by_id(od_id)
+                    existing_od = self._get_item_by_id(od_id, drive_id=drive_id)
                     if existing_od is not None and isinstance(existing_od.get("folder"), dict):
                         cur_parent = _item_parent_id(existing_od)
                         cur_name = str(existing_od.get("name") or "")
@@ -812,10 +903,12 @@ class _MirrorSession:
                             desired_name,
                             cur_name,
                             account_id or "Compte",
+                            drive_id=drive_id,
                             is_folder=True,
                         ):
                             updated = _move_or_rename_item(
                                 self,
+                                drive_id=drive_id,
                                 item_id=od_id,
                                 target_parent_id=parent_id,
                                 target_name=desired_name,
@@ -824,13 +917,15 @@ class _MirrorSession:
                             )
                             if updated is not None and updated.get("id"):
                                 existing_od = updated
-                                self.invalidate_children(parent_id)
-                                self.invalidate_children(cur_parent)
+                                self.invalidate_children(parent_id, drive_id=drive_id)
+                                self.invalidate_children(cur_parent, drive_id=drive_id)
                                 moved_flag = True
                         acct_item = existing_od
                         actual_name = str(acct_item.get("name") or desired_name)
                         if (
                             moved_flag
+                            or rec.get("drive_id") != drive_id
+                            or rec.get("library") != LIB_CABINET
                             or rec.get("parent_id") != (_item_parent_id(acct_item) or parent_id)
                             or rec.get("name") != actual_name
                         ):
@@ -840,6 +935,8 @@ class _MirrorSession:
                                 entity_id=account_id,
                                 register=register,
                                 kind_dir=kind_dir,
+                                drive_id=drive_id,
+                                library=LIB_CABINET,
                                 onedrive_item_id=str(acct_item["id"]),
                                 parent_id=_item_parent_id(acct_item) or parent_id,
                                 name=actual_name,
@@ -848,24 +945,29 @@ class _MirrorSession:
 
             if acct_item is None:
                 acct_item, created_flag = graph_courrier.courrier_creer_dossier_onedrive(
-                    parent_id, desired_name, drive_id=self.drive_id
+                    parent_id, desired_name, drive_id=drive_id
                 )
                 if not created_flag and _item_owned_by_other_mirror(
-                    str(acct_item["id"]), current_key=acct_key, entity_type="account_dir"
+                    str(acct_item["id"]),
+                    current_key=acct_key,
+                    entity_type="account_dir",
+                    drive_id=drive_id,
                 ):
                     alt_name = _disambiguate_folder_segment(
                         desired_name, account_id or "Compte", fallback="Compte"
                     )
                     acct_item, _ = graph_courrier.courrier_creer_dossier_onedrive(
-                        parent_id, alt_name, drive_id=self.drive_id
+                        parent_id, alt_name, drive_id=drive_id
                     )
-                self.invalidate_children(parent_id)
+                self.invalidate_children(parent_id, drive_id=drive_id)
                 _save_mirror_record(
                     acct_key,
                     entity_type="account_dir",
                     entity_id=account_id,
                     register=register,
                     kind_dir=kind_dir,
+                    drive_id=drive_id,
+                    library=LIB_CABINET,
                     onedrive_item_id=str(acct_item["id"]),
                     parent_id=parent_id,
                     name=str(acct_item.get("name") or desired_name),
@@ -878,7 +980,7 @@ class _MirrorSession:
 
         acct_seg = str(acct_item.get("name") or desired_name)
         clean_leaf = _safe_folder_segment(leaf_dir, "Sous-dossier")
-        leaf_item = self.ensure_child_folder(str(acct_item["id"]), clean_leaf)
+        leaf_item = self.ensure_child_folder(str(acct_item["id"]), clean_leaf, drive_id=drive_id)
         return leaf_item, [*prefix_segs, acct_seg, str(leaf_item.get("name") or clean_leaf)]
 
     def list_sibling_documents(
@@ -942,6 +1044,7 @@ def _item_owned_by_other_mirror(
     *,
     current_key: str,
     entity_type: str,
+    drive_id: str = "",
 ) -> bool:
     if not item_id:
         return False
@@ -954,7 +1057,11 @@ def _item_owned_by_other_mirror(
         if snap.id in (current_key, CURSOR_DOC_ID):
             continue
         data = snap.to_dict() or {}
-        if data.get("entity_type") == entity_type and not data.get("pending_delete"):
+        if (
+            data.get("entity_type") == entity_type
+            and not data.get("pending_delete")
+            and (not drive_id or not data.get("drive_id") or data.get("drive_id") == drive_id)
+        ):
             return True
     return False
 
@@ -1024,6 +1131,7 @@ def _stream_upload_chunks(
     start_offset: int,
     session_name: str,
     parent_id: str,
+    drive_id: str,
     conflict_behavior: str,
     mirror_key: str,
     record_meta: dict[str, Any],
@@ -1051,6 +1159,7 @@ def _stream_upload_chunks(
                     "storage_path": storage_path,
                     "storage_generation": generation,
                     "parent_id": parent_id,
+                    "drive_id": drive_id,
                     "target_name": session_name,
                     "conflict_behavior": conflict_behavior,
                 },
@@ -1083,6 +1192,7 @@ def _stream_upload_chunks(
 def _sync_small_blob(
     session: _MirrorSession,
     *,
+    drive_id: str,
     blob: Any,
     size: int,
     generation: Any,
@@ -1105,11 +1215,18 @@ def _sync_small_blob(
         od_name = str(existing_item.get("name") or "")
         if _item_matches_bytes(existing_item, expected_size=len(data), expected_qxh=qxh):
             if od_parent == parent_id and _same_effective_name(
-                session, parent_id, target_name, od_name, entity_id, dir_segments=dir_segments
+                session,
+                parent_id,
+                target_name,
+                od_name,
+                entity_id,
+                drive_id=drive_id,
+                dir_segments=dir_segments,
             ):
                 return existing_item, "unchanged", qxh, sha256_hex
             moved = _move_or_rename_item(
                 session,
+                drive_id=drive_id,
                 item_id=od_id,
                 target_parent_id=parent_id,
                 target_name=target_name,
@@ -1120,30 +1237,36 @@ def _sync_small_blob(
                 return moved, "updated", _item_quickxorhash(moved) or qxh, sha256_hex
         else:
             if od_parent == parent_id and _same_effective_name(
-                session, parent_id, target_name, od_name, entity_id, dir_segments=dir_segments
+                session,
+                parent_id,
+                target_name,
+                od_name,
+                entity_id,
+                drive_id=drive_id,
+                dir_segments=dir_segments,
             ):
                 replace_name = od_name or target_name
                 replaced = graph_courrier.courrier_deposer_petit_fichier_onedrive(
                     parent_id,
                     replace_name,
                     data,
-                    drive_id=session.drive_id,
+                    drive_id=drive_id,
                     conflict_behavior="replace",
                 )
                 if replaced is not None and replaced.get("id"):
                     return replaced, "replaced", _item_quickxorhash(replaced) or qxh, sha256_hex
             graph_courrier.courrier_supprimer_element_onedrive(
-                od_id, drive_id=session.drive_id
+                od_id, drive_id=drive_id
             )
 
-    existing_at_target = session._get_child_by_path(parent_id, target_name)
+    existing_at_target = session._get_child_by_path(parent_id, target_name, drive_id=drive_id)
     if existing_at_target is not None:
         occ_id = str(existing_at_target.get("id") or "")
         if (
             occ_id
             and _item_matches_bytes(existing_at_target, expected_size=len(data), expected_qxh=qxh)
             and not _item_owned_by_other_mirror(
-                occ_id, current_key=mirror_key, entity_type=entity_type
+                occ_id, current_key=mirror_key, entity_type=entity_type, drive_id=drive_id
             )
         ):
             return existing_at_target, "deduplicated", qxh, sha256_hex
@@ -1154,7 +1277,7 @@ def _sync_small_blob(
             parent_id,
             candidate_name,
             data,
-            drive_id=session.drive_id,
+            drive_id=drive_id,
             conflict_behavior="fail",
         )
         if created is None:
@@ -1162,7 +1285,7 @@ def _sync_small_blob(
                 parent_id,
                 candidate_name,
                 data,
-                drive_id=session.drive_id,
+                drive_id=drive_id,
                 conflict_behavior="rename",
             )
         if not created or not created.get("id"):
@@ -1173,19 +1296,22 @@ def _sync_small_blob(
         parent_id,
         target_name,
         data,
-        drive_id=session.drive_id,
+        drive_id=drive_id,
         conflict_behavior="fail",
     )
     if created is not None and created.get("id"):
         return created, "uploaded", _item_quickxorhash(created) or qxh, sha256_hex
 
-    occupant = session._get_child_by_path(parent_id, target_name)
+    occupant = session._get_child_by_path(parent_id, target_name, drive_id=drive_id)
     if (
         occupant is not None
         and occupant.get("id")
         and _item_matches_bytes(occupant, expected_size=len(data), expected_qxh=qxh)
         and not _item_owned_by_other_mirror(
-            str(occupant["id"]), current_key=mirror_key, entity_type=entity_type
+            str(occupant["id"]),
+            current_key=mirror_key,
+            entity_type=entity_type,
+            drive_id=drive_id,
         )
     ):
         return occupant, "deduplicated", qxh, sha256_hex
@@ -1197,7 +1323,7 @@ def _sync_small_blob(
         parent_id,
         candidate_name,
         data,
-        drive_id=session.drive_id,
+        drive_id=drive_id,
         conflict_behavior="rename",
     )
     if not created or not created.get("id"):
@@ -1212,11 +1338,14 @@ def _can_resume_pending(
     generation: Any,
     size: int,
     parent_id: str,
+    drive_id: str,
     target_name: str,
     entity_id: str,
     dir_segments: Sequence[str],
 ) -> bool:
     if not isinstance(pu, dict) or not pu.get("upload_url"):
+        return False
+    if pu.get("drive_id") != drive_id:
         return False
     if pu.get("storage_path") != storage_path:
         return False
@@ -1237,6 +1366,7 @@ def _can_resume_pending(
 def _sync_large_blob(
     session: _MirrorSession,
     *,
+    drive_id: str,
     blob: Any,
     size: int,
     generation: Any,
@@ -1262,6 +1392,7 @@ def _sync_large_blob(
             generation=generation,
             size=size,
             parent_id=parent_id,
+            drive_id=drive_id,
             target_name=target_name,
             entity_id=entity_id,
             dir_segments=dir_segments,
@@ -1281,6 +1412,7 @@ def _sync_large_blob(
                         start_offset=remote_offset,
                         session_name=str(pu["target_name"]),
                         parent_id=parent_id,
+                        drive_id=drive_id,
                         conflict_behavior=str(pu.get("conflict_behavior") or "fail"),
                         mirror_key=mirror_key,
                         record_meta=record_meta,
@@ -1307,11 +1439,18 @@ def _sync_large_blob(
         qxh_streamed = _compute_blob_qxh_streamed(blob, size, generation=generation)
         if _item_matches_bytes(existing_item, expected_size=size, expected_qxh=qxh_streamed):
             if od_parent == parent_id and _same_effective_name(
-                session, parent_id, target_name, od_name, entity_id, dir_segments=dir_segments
+                session,
+                parent_id,
+                target_name,
+                od_name,
+                entity_id,
+                drive_id=drive_id,
+                dir_segments=dir_segments,
             ):
                 return existing_item, "unchanged", qxh_streamed, None
             moved = _move_or_rename_item(
                 session,
+                drive_id=drive_id,
                 item_id=od_id,
                 target_parent_id=parent_id,
                 target_name=target_name,
@@ -1322,19 +1461,25 @@ def _sync_large_blob(
                 return moved, "updated", _item_quickxorhash(moved) or qxh_streamed, None
         else:
             if od_parent == parent_id and _same_effective_name(
-                session, parent_id, target_name, od_name, entity_id, dir_segments=dir_segments
+                session,
+                parent_id,
+                target_name,
+                od_name,
+                entity_id,
+                drive_id=drive_id,
+                dir_segments=dir_segments,
             ):
                 replace_name = od_name or target_name
             else:
                 graph_courrier.courrier_supprimer_element_onedrive(
-                    od_id, drive_id=session.drive_id
+                    od_id, drive_id=drive_id
                 )
 
     session_name = replace_name or target_name
     conflict_behavior = "replace" if replace_name else "fail"
 
     if not replace_name:
-        occupant = session._get_child_by_path(parent_id, target_name)
+        occupant = session._get_child_by_path(parent_id, target_name, drive_id=drive_id)
         if occupant is not None:
             occ_id = str(occupant.get("id") or "")
             qxh_streamed = _compute_blob_qxh_streamed(blob, size, generation=generation)
@@ -1344,7 +1489,7 @@ def _sync_large_blob(
                     occupant, expected_size=size, expected_qxh=qxh_streamed
                 )
                 and not _item_owned_by_other_mirror(
-                    occ_id, current_key=mirror_key, entity_type=entity_type
+                    occ_id, current_key=mirror_key, entity_type=entity_type, drive_id=drive_id
                 )
             ):
                 return occupant, "deduplicated", qxh_streamed, None
@@ -1358,7 +1503,7 @@ def _sync_large_blob(
     upload_url = graph_courrier.courrier_ouvrir_session_onedrive(
         parent_id,
         session_name,
-        drive_id=session.drive_id,
+        drive_id=drive_id,
         conflict_behavior=conflict_behavior,
     )
     if upload_url is not None:
@@ -1372,6 +1517,7 @@ def _sync_large_blob(
                 start_offset=0,
                 session_name=session_name,
                 parent_id=parent_id,
+                drive_id=drive_id,
                 conflict_behavior=conflict_behavior,
                 mirror_key=mirror_key,
                 record_meta=record_meta,
@@ -1389,14 +1535,17 @@ def _sync_large_blob(
                 raise
 
     # 409 conflict on session open or final chunk: check occupant fail-closed, else disambiguate
-    occupant = session._get_child_by_path(parent_id, target_name)
+    occupant = session._get_child_by_path(parent_id, target_name, drive_id=drive_id)
     qxh_streamed = _compute_blob_qxh_streamed(blob, size, generation=generation)
     if (
         occupant is not None
         and occupant.get("id")
         and _item_matches_bytes(occupant, expected_size=size, expected_qxh=qxh_streamed)
         and not _item_owned_by_other_mirror(
-            str(occupant["id"]), current_key=mirror_key, entity_type=entity_type
+            str(occupant["id"]),
+            current_key=mirror_key,
+            entity_type=entity_type,
+            drive_id=drive_id,
         )
     ):
         return occupant, "deduplicated", qxh_streamed, None
@@ -1407,7 +1556,7 @@ def _sync_large_blob(
     fallback_url = graph_courrier.courrier_ouvrir_session_onedrive(
         parent_id,
         candidate_name,
-        drive_id=session.drive_id,
+        drive_id=drive_id,
         conflict_behavior="rename",
     )
     if fallback_url is None:
@@ -1421,6 +1570,7 @@ def _sync_large_blob(
         start_offset=0,
         session_name=candidate_name,
         parent_id=parent_id,
+        drive_id=drive_id,
         conflict_behavior="rename",
         mirror_key=mirror_key,
         record_meta=record_meta,
@@ -1433,6 +1583,7 @@ def _sync_large_blob(
 def _sync_blob_to_sharepoint(
     session: _MirrorSession,
     *,
+    drive_id: str,
     storage_kind: str,
     storage_path: str,
     mirror_key: str,
@@ -1464,11 +1615,18 @@ def _sync_blob_to_sharepoint(
         cur_name = str(existing_item.get("name") or "")
         qxh = _item_quickxorhash(existing_item) or str(record.get("quickxorhash") or "")
         if cur_parent == parent_id and _same_effective_name(
-            session, parent_id, target_name, cur_name, entity_id, dir_segments=dir_segments
+            session,
+            parent_id,
+            target_name,
+            cur_name,
+            entity_id,
+            drive_id=drive_id,
+            dir_segments=dir_segments,
         ):
             return existing_item, "unchanged", qxh, None, generation
         moved = _move_or_rename_item(
             session,
+            drive_id=drive_id,
             item_id=str(existing_item["id"]),
             target_parent_id=parent_id,
             target_name=target_name,
@@ -1490,6 +1648,7 @@ def _sync_blob_to_sharepoint(
             return None, "deferred", "", None, generation
         item, outcome, qxh, sha_hex = _sync_small_blob(
             session,
+            drive_id=drive_id,
             blob=blob,
             size=size,
             generation=generation,
@@ -1506,6 +1665,7 @@ def _sync_blob_to_sharepoint(
 
     item, outcome, qxh, sha_hex = _sync_large_blob(
         session,
+        drive_id=drive_id,
         blob=blob,
         size=size,
         generation=generation,
@@ -1528,6 +1688,7 @@ def _sync_blob_to_sharepoint(
 def _move_or_rename_item(
     session: _MirrorSession,
     *,
+    drive_id: str,
     item_id: str,
     target_parent_id: str,
     target_name: str,
@@ -1539,7 +1700,7 @@ def _move_or_rename_item(
     try:
         return graph_courrier.courrier_mettre_a_jour_element_onedrive(
             item_id,
-            drive_id=session.drive_id,
+            drive_id=drive_id,
             name=target_name,
             parent_item_id=target_parent_id,
         )
@@ -1556,7 +1717,7 @@ def _move_or_rename_item(
             )
         return graph_courrier.courrier_mettre_a_jour_element_onedrive(
             item_id,
-            drive_id=session.drive_id,
+            drive_id=drive_id,
             name=alt_name,
             parent_item_id=target_parent_id,
         )
@@ -1588,18 +1749,13 @@ def _folder_chain_segments(
     dossier_root = session.ensure_dossier_root(dossier)
     bucket_dir = session.dossier_status_bucket(dossier)
     root_name = str(dossier_root.get("name") or _safe_od_segment(str(dossier.get("file_number") or "")))
-    dir_segments = [DOSSIERS_ROOT_DIR, bucket_dir, root_name]
+    dir_segments = [bucket_dir, root_name]
     if not folder_id:
         return dossier_root, dir_segments
 
     dossier_id = str(dossier["id"])
-    cached = session._dossier_folder_cache.get((dossier_id, str(folder_id)))
-    if cached is not None and folders_by_id is None:
-        # Rebuild full segment list when cached
-        folders_by_id = _load_dossier_folders(dossier_id)
-
     if folders_by_id is None:
-        folders_by_id = _load_dossier_folders(dossier_id)
+        folders_by_id = session.get_dossier_folders(dossier_id)
 
     chain: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1687,6 +1843,7 @@ def _sync_single_folder_with_outcome(
     depth_idx: int = 1,
 ) -> tuple[dict[str, Any], str]:
     fid = str(folder["id"])
+    drive_id = session.dossiers_drive_id
     parent_od_id = str(parent_od_item["id"])
     seg_budget = (
         _folder_segment_budget(parent_dir_segments, depth_idx)
@@ -1708,6 +1865,7 @@ def _sync_single_folder_with_outcome(
             clean_name,
             str(cached.get("name") or ""),
             fid,
+            drive_id=drive_id,
             is_folder=True,
             max_segment_chars=seg_budget,
         )
@@ -1717,10 +1875,16 @@ def _sync_single_folder_with_outcome(
     mirror_key = _item_key("folder", fid)
     record = _get_mirror_record(mirror_key)
 
-    if record and record.get("onedrive_item_id"):
+    if (
+        record
+        and record.get("onedrive_item_id")
+        and (not record.get("drive_id") or record.get("drive_id") == drive_id)
+    ):
         od_id = str(record["onedrive_item_id"])
-        if not _item_owned_by_other_mirror(od_id, current_key=mirror_key, entity_type="folder"):
-            od_item = session._get_item_by_id(od_id)
+        if not _item_owned_by_other_mirror(
+            od_id, current_key=mirror_key, entity_type="folder", drive_id=drive_id
+        ):
+            od_item = session._get_item_by_id(od_id, drive_id=drive_id)
             if od_item is not None and isinstance(od_item.get("folder"), dict):
                 cur_parent = _item_parent_id(od_item)
                 cur_name = str(od_item.get("name") or "")
@@ -1731,11 +1895,13 @@ def _sync_single_folder_with_outcome(
                     clean_name,
                     cur_name,
                     fid,
+                    drive_id=drive_id,
                     is_folder=True,
                     max_segment_chars=seg_budget,
                 ):
                     updated = _move_or_rename_item(
                         session,
+                        drive_id=drive_id,
                         item_id=od_id,
                         target_parent_id=parent_od_id,
                         target_name=clean_name,
@@ -1745,12 +1911,14 @@ def _sync_single_folder_with_outcome(
                     )
                     if updated is not None:
                         od_item = updated
-                        session.invalidate_children(parent_od_id)
-                        session.invalidate_children(cur_parent)
+                        session.invalidate_children(parent_od_id, drive_id=drive_id)
+                        session.invalidate_children(cur_parent, drive_id=drive_id)
                         outcome = "updated"
                 if (
                     outcome != "unchanged"
                     or bool(record.get("pending_delete"))
+                    or record.get("drive_id") != drive_id
+                    or record.get("library") != LIB_DOSSIERS
                     or record.get("parent_id") != (_item_parent_id(od_item) or parent_od_id)
                     or record.get("name") != str(od_item.get("name") or clean_name)
                 ):
@@ -1759,6 +1927,8 @@ def _sync_single_folder_with_outcome(
                         entity_type="folder",
                         entity_id=fid,
                         dossier_id=dossier_id,
+                        drive_id=drive_id,
+                        library=LIB_DOSSIERS,
                         onedrive_item_id=str(od_item["id"]),
                         parent_id=_item_parent_id(od_item) or parent_od_id,
                         name=str(od_item.get("name") or clean_name),
@@ -1768,31 +1938,33 @@ def _sync_single_folder_with_outcome(
                 return od_item, outcome
 
     created, created_flag = graph_courrier.courrier_creer_dossier_onedrive(
-        parent_od_id, clean_name, drive_id=session.drive_id
+        parent_od_id, clean_name, drive_id=drive_id
     )
     if not created_flag and _item_owned_by_other_mirror(
-        str(created["id"]), current_key=mirror_key, entity_type="folder"
+        str(created["id"]), current_key=mirror_key, entity_type="folder", drive_id=drive_id
     ):
         alt_name = _disambiguate_folder_segment(
             str(folder.get("name") or ""), fid, max_chars=seg_budget
         )
         created, _ = graph_courrier.courrier_creer_dossier_onedrive(
-            parent_od_id, alt_name, drive_id=session.drive_id
+            parent_od_id, alt_name, drive_id=drive_id
         )
         if _item_owned_by_other_mirror(
-            str(created["id"]), current_key=mirror_key, entity_type="folder"
+            str(created["id"]), current_key=mirror_key, entity_type="folder", drive_id=drive_id
         ):
             raise graph_courrier.CourrierGraphError(
                 "Conflit de dossier SharePoint entre deux dossiers Athéna.",
                 status_code=409,
                 reason="conflict",
             )
-    session.invalidate_children(parent_od_id)
+    session.invalidate_children(parent_od_id, drive_id=drive_id)
     _save_mirror_record(
         mirror_key,
         entity_type="folder",
         entity_id=fid,
         dossier_id=dossier_id,
+        drive_id=drive_id,
+        library=LIB_DOSSIERS,
         onedrive_item_id=str(created["id"]),
         parent_id=parent_od_id,
         name=str(created.get("name") or clean_name),
@@ -1805,11 +1977,10 @@ def _sync_single_folder_with_outcome(
 def _sync_folder_internal(session: _MirrorSession, dossier_id: str, folder_id: str) -> str:
     if not dossier_id or not folder_id:
         return "skipped_invalid"
-    d_snap = db.collection("dossiers").document(dossier_id).get()
-    if not d_snap.exists:
+    dossier = session.get_dossier(dossier_id)
+    if dossier is None:
         return "skipped_missing"
-    dossier = {**(d_snap.to_dict() or {}), "id": d_snap.id}
-    folders = _load_dossier_folders(dossier_id)
+    folders = session.get_dossier_folders(dossier_id)
     if folder_id not in folders:
         return "skipped_missing"
     _sync_folder_chain(session, dossier, folder_id, folders_by_id=folders)
@@ -1819,12 +1990,11 @@ def _sync_folder_internal(session: _MirrorSession, dossier_id: str, folder_id: s
 def _sync_dossier_tree_internal(session: _MirrorSession, dossier_id: str) -> str:
     if not dossier_id:
         return "skipped_invalid"
-    d_snap = db.collection("dossiers").document(dossier_id).get()
-    if not d_snap.exists:
+    dossier = session.get_dossier(dossier_id)
+    if dossier is None:
         return "skipped_missing"
-    dossier = {**(d_snap.to_dict() or {}), "id": d_snap.id}
     session.ensure_dossier_root(dossier)
-    folders = _load_dossier_folders(dossier_id)
+    folders = session.get_dossier_folders(dossier_id)
 
     depths: dict[str, int] = {}
 
@@ -1852,6 +2022,7 @@ def _delete_folder_internal(
     moved_document_ids: list[str],
     deleted_document_ids: list[str],
 ) -> str:
+    session._dossier_folders_map_cache.pop(dossier_id, None)
     for doc_id in moved_document_ids or []:
         _sync_document_internal(session, str(doc_id))
 
@@ -1864,7 +2035,7 @@ def _delete_folder_internal(
         rec = _get_mirror_record(key)
         if rec and rec.get("onedrive_item_id"):
             graph_courrier.courrier_supprimer_element_onedrive(
-                str(rec["onedrive_item_id"]), drive_id=session.drive_id
+                str(rec["onedrive_item_id"]), drive_id=session.drive_id_for("folder", rec)
             )
         if rec is not None:
             _delete_mirror_record(key)
@@ -1880,13 +2051,15 @@ def _delete_dossier_internal(
     if not dossier_id:
         return "skipped_invalid"
     session._dossier_root_cache.pop(dossier_id, None)
+    session._dossier_doc_cache.pop(dossier_id, None)
+    session._dossier_folders_map_cache.pop(dossier_id, None)
     for fid in reversed(folder_ids or []):
         session._dossier_folder_cache.pop((dossier_id, str(fid)), None)
         key = _item_key("folder", str(fid))
         rec = _get_mirror_record(key)
         if rec and rec.get("onedrive_item_id"):
             graph_courrier.courrier_supprimer_element_onedrive(
-                str(rec["onedrive_item_id"]), drive_id=session.drive_id
+                str(rec["onedrive_item_id"]), drive_id=session.drive_id_for("folder", rec)
             )
         if rec is not None:
             _delete_mirror_record(key)
@@ -1895,7 +2068,7 @@ def _delete_dossier_internal(
     deleted_any = bool(folder_ids)
     if book and book.get("onedrive_item_id"):
         graph_courrier.courrier_supprimer_element_onedrive(
-            str(book["onedrive_item_id"]), drive_id=session.drive_id
+            str(book["onedrive_item_id"]), drive_id=session.drive_id_for("dossier", book)
         )
         deleted_any = True
     if book is not None:
@@ -1972,11 +2145,11 @@ def _sync_document_internal(
         )
         return "skipped_excluded"
 
-    d_snap = db.collection("dossiers").document(dossier_id).get()
-    if not d_snap.exists:
+    dossier = session.get_dossier(dossier_id)
+    if dossier is None:
         return "skipped_missing"
-    dossier = {**(d_snap.to_dict() or {}), "id": d_snap.id}
 
+    drive_id = session.dossiers_drive_id
     target_parent_od, dir_segments = _folder_chain_segments(
         session, dossier, doc.get("folder_id") or None
     )
@@ -1986,16 +2159,26 @@ def _sync_document_internal(
     record = _get_mirror_record(mirror_key)
 
     existing_item: Optional[dict[str, Any]] = None
-    if record and record.get("onedrive_item_id") and not record.get("pending_delete"):
-        existing_item = session._get_item_by_id(str(record["onedrive_item_id"]))
+    if (
+        record
+        and record.get("onedrive_item_id")
+        and not record.get("pending_delete")
+        and (not record.get("drive_id") or record.get("drive_id") == drive_id)
+    ):
+        existing_item = session._get_item_by_id(
+            str(record["onedrive_item_id"]), drive_id=drive_id
+        )
 
     record_meta = {
         "entity_type": "document",
         "entity_id": document_id,
         "dossier_id": dossier_id,
+        "drive_id": drive_id,
+        "library": LIB_DOSSIERS,
     }
     item, outcome, qxh, _sha, generation = _sync_blob_to_sharepoint(
         session,
+        drive_id=drive_id,
         storage_kind="document",
         storage_path=storage_path,
         mirror_key=mirror_key,
@@ -2044,14 +2227,14 @@ def _delete_document_internal(
     ).strip()
     if target_id:
         graph_courrier.courrier_supprimer_element_onedrive(
-            target_id, drive_id=session.drive_id
+            target_id, drive_id=session.drive_id_for("document", record)
         )
     if record is not None:
         _delete_mirror_record(mirror_key)
     return "deleted" if target_id else "skipped_unmapped"
 
 
-# ── Templates (``SharePoint/Cabinet/Gabarits/{FR|EN}/{category}/...``) ───────
+# ── Templates (``Bibliothèque/{Gabarits|Modèles}/{FR|EN}/{category}/...``) ──
 
 
 def _sync_template_stream(
@@ -2068,11 +2251,13 @@ def _sync_template_stream(
     storage_path = str(tpl.get(storage_key) or "")
     mirror_key = _item_key("template", tpl_id, lang)
     record = _get_mirror_record(mirror_key)
+    drive_id = session.bibliotheque_drive_id
 
     if not storage_path:
         if record and record.get("onedrive_item_id"):
             graph_courrier.courrier_supprimer_element_onedrive(
-                str(record["onedrive_item_id"]), drive_id=session.drive_id
+                str(record["onedrive_item_id"]),
+                drive_id=session.drive_id_for("template", record),
             )
             _delete_mirror_record(mirror_key)
             return "deleted"
@@ -2088,17 +2273,27 @@ def _sync_template_stream(
         )
         return "skipped_excluded"
 
+    kind_dir = MODELES_DIR if str(tpl.get("kind") or "") == MODELE_KIND else GABARITS_DIR
     lang_dir = TEMPLATE_LANG_DIRS[lang]
     cat_dir = TEMPLATE_CATEGORY_DIRS.get(str(tpl.get("category") or "autre"), "Autre")
-    target_folder, dir_segments = session.ensure_cabinet_subpath([GABARITS_DIR, lang_dir, cat_dir])
+    target_folder, dir_segments = session.ensure_library_subpath(
+        LIB_BIBLIOTHEQUE, [kind_dir, lang_dir, cat_dir]
+    )
     target_parent_id = str(target_folder["id"])
     raw_name = f"{_safe_od_segment(str(tpl.get('name') or ''), tpl_id[:8])}.docx"
     target_name = _fit_relative_path(dir_segments, raw_name)
     sha256 = str(tpl.get(sha_key) or "")
 
     existing_item: Optional[dict[str, Any]] = None
-    if record and record.get("onedrive_item_id") and not record.get("pending_delete"):
-        existing_item = session._get_item_by_id(str(record["onedrive_item_id"]))
+    if (
+        record
+        and record.get("onedrive_item_id")
+        and not record.get("pending_delete")
+        and (not record.get("drive_id") or record.get("drive_id") == drive_id)
+    ):
+        existing_item = session._get_item_by_id(
+            str(record["onedrive_item_id"]), drive_id=drive_id
+        )
 
     if (
         existing_item is not None
@@ -2110,11 +2305,18 @@ def _sync_template_stream(
         cur_parent = _item_parent_id(existing_item)
         cur_name = str(existing_item.get("name") or "")
         if cur_parent == target_parent_id and _same_effective_name(
-            session, target_parent_id, target_name, cur_name, tpl_id, dir_segments=dir_segments
+            session,
+            target_parent_id,
+            target_name,
+            cur_name,
+            tpl_id,
+            drive_id=drive_id,
+            dir_segments=dir_segments,
         ):
             return "unchanged"
         moved = _move_or_rename_item(
             session,
+            drive_id=drive_id,
             item_id=str(existing_item["id"]),
             target_parent_id=target_parent_id,
             target_name=target_name,
@@ -2127,6 +2329,8 @@ def _sync_template_stream(
                 entity_type="template",
                 entity_id=tpl_id,
                 lang=lang,
+                drive_id=drive_id,
+                library=LIB_BIBLIOTHEQUE,
                 storage_path=storage_path,
                 sha256=sha256,
                 onedrive_item_id=str(moved["id"]),
@@ -2140,9 +2344,16 @@ def _sync_template_stream(
             return "updated"
         existing_item = None
 
-    record_meta = {"entity_type": "template", "entity_id": tpl_id, "lang": lang}
+    record_meta = {
+        "entity_type": "template",
+        "entity_id": tpl_id,
+        "lang": lang,
+        "drive_id": drive_id,
+        "library": LIB_BIBLIOTHEQUE,
+    }
     item, outcome, qxh, sha_hex, generation = _sync_blob_to_sharepoint(
         session,
+        drive_id=drive_id,
         storage_kind="template",
         storage_path=storage_path,
         mirror_key=mirror_key,
@@ -2210,7 +2421,7 @@ def _delete_template_internal(session: _MirrorSession, template_id: str) -> str:
         rec = _get_mirror_record(mirror_key)
         if rec and rec.get("onedrive_item_id"):
             graph_courrier.courrier_supprimer_element_onedrive(
-                str(rec["onedrive_item_id"]), drive_id=session.drive_id
+                str(rec["onedrive_item_id"]), drive_id=session.drive_id_for("template", rec)
             )
             deleted_any = True
         if rec is not None:
@@ -2218,7 +2429,7 @@ def _delete_template_internal(session: _MirrorSession, template_id: str) -> str:
     return "deleted" if deleted_any else "skipped_unmapped"
 
 
-# ── Accounting receipts & completed reconciliations ──────────────────────────
+# ── Accounting receipts & completed reconciliations (``Cabinet`` library) ───
 
 
 def _sync_receipt_internal(
@@ -2239,10 +2450,11 @@ def _sync_receipt_internal(
     storage_path = str(tx.get("receipt_storage_path") or "")
     mirror_key = _item_key("receipt", register, tx_id)
     record = _get_mirror_record(mirror_key)
+    drive_id = session.cabinet_drive_id
     if not storage_path:
         if record and record.get("onedrive_item_id"):
             graph_courrier.courrier_supprimer_element_onedrive(
-                str(record["onedrive_item_id"]), drive_id=session.drive_id
+                str(record["onedrive_item_id"]), drive_id=session.drive_id_for("receipt", record)
             )
             _delete_mirror_record(mirror_key)
             return "deleted"
@@ -2278,12 +2490,26 @@ def _sync_receipt_internal(
     target_name = _fit_relative_path(dir_segments, f"{prefix}_{clean_receipt}")
 
     existing_item: Optional[dict[str, Any]] = None
-    if record and record.get("onedrive_item_id") and not record.get("pending_delete"):
-        existing_item = session._get_item_by_id(str(record["onedrive_item_id"]))
+    if (
+        record
+        and record.get("onedrive_item_id")
+        and not record.get("pending_delete")
+        and (not record.get("drive_id") or record.get("drive_id") == drive_id)
+    ):
+        existing_item = session._get_item_by_id(
+            str(record["onedrive_item_id"]), drive_id=drive_id
+        )
 
-    record_meta = {"entity_type": "receipt", "entity_id": tx_id, "register": register}
+    record_meta = {
+        "entity_type": "receipt",
+        "entity_id": tx_id,
+        "register": register,
+        "drive_id": drive_id,
+        "library": LIB_CABINET,
+    }
     item, outcome, qxh, _sha, generation = _sync_blob_to_sharepoint(
         session,
+        drive_id=drive_id,
         storage_kind=kind,
         storage_path=storage_path,
         mirror_key=mirror_key,
@@ -2325,7 +2551,7 @@ def _delete_receipt_internal(session: _MirrorSession, register: str, tx_id: str)
     target_id = str((record or {}).get("onedrive_item_id") or "").strip()
     if target_id:
         graph_courrier.courrier_supprimer_element_onedrive(
-            target_id, drive_id=session.drive_id
+            target_id, drive_id=session.drive_id_for("receipt", record)
         )
     if record is not None:
         _delete_mirror_record(mirror_key)
@@ -2342,7 +2568,7 @@ def _delete_reconciliation_internal(
     target_id = str((record or {}).get("onedrive_item_id") or "").strip()
     if target_id:
         graph_courrier.courrier_supprimer_element_onedrive(
-            target_id, drive_id=session.drive_id
+            target_id, drive_id=session.drive_id_for("reconciliation", record)
         )
     if record is not None:
         _delete_mirror_record(mirror_key)
@@ -2385,6 +2611,7 @@ def _sync_reconciliation_internal(
         )
         return "skipped_excluded"
 
+    drive_id = session.cabinet_drive_id
     account_id = str(rec.get("account_id") or "")
     period_day = _utc_date(rec.get("period_end"))
     year_dir = period_day.strftime("%Y") if period_day else "sans-annee"
@@ -2403,17 +2630,27 @@ def _sync_reconciliation_internal(
     record = _get_mirror_record(mirror_key)
     statement_id = str(rec.get("statement_id") or "")
     existing_item: Optional[dict[str, Any]] = None
-    if record and record.get("onedrive_item_id") and not record.get("pending_delete"):
-        existing_item = session._get_item_by_id(str(record["onedrive_item_id"]))
+    if (
+        record
+        and record.get("onedrive_item_id")
+        and not record.get("pending_delete")
+        and (not record.get("drive_id") or record.get("drive_id") == drive_id)
+    ):
+        existing_item = session._get_item_by_id(
+            str(record["onedrive_item_id"]), drive_id=drive_id
+        )
 
     record_meta = {
         "entity_type": "reconciliation",
         "entity_id": rec_id,
         "register": register,
         "statement_id": statement_id,
+        "drive_id": drive_id,
+        "library": LIB_CABINET,
     }
     item, outcome, qxh, _sha, generation = _sync_blob_to_sharepoint(
         session,
+        drive_id=drive_id,
         storage_kind=kind,
         storage_path=storage_path,
         mirror_key=mirror_key,
@@ -2677,7 +2914,7 @@ def _process_pending_delete_row(
             return "unchanged"
         if m.get("onedrive_item_id"):
             graph_courrier.courrier_supprimer_element_onedrive(
-                str(m["onedrive_item_id"]), drive_id=session.drive_id
+                str(m["onedrive_item_id"]), drive_id=session.drive_id_for("folder", m)
             )
         _delete_mirror_record(m_snap_id)
         return "deleted"
@@ -2687,8 +2924,13 @@ def _process_pending_delete_row(
             return "unchanged"
         return _delete_dossier_internal(session, eid, [])
     if m.get("onedrive_item_id"):
+        target_drive = (
+            str(m.get("drive_id") or "").strip()
+            if str(m.get("drive_id") or "").strip() in session._known_drive_ids
+            else session.drive_id_for(etype, m)
+        )
         graph_courrier.courrier_supprimer_element_onedrive(
-            str(m["onedrive_item_id"]), drive_id=session.drive_id
+            str(m["onedrive_item_id"]), drive_id=target_drive
         )
     _delete_mirror_record(m_snap_id)
     return "deleted"
@@ -2715,7 +2957,7 @@ def _delete_orphan_if_missing(
         if not db.collection("folders").document(eid).get().exists:
             if m.get("onedrive_item_id"):
                 graph_courrier.courrier_supprimer_element_onedrive(
-                    str(m["onedrive_item_id"]), drive_id=session.drive_id
+                    str(m["onedrive_item_id"]), drive_id=session.drive_id_for("folder", m)
                 )
             _delete_mirror_record(m_snap_id)
             return "deleted"
@@ -2724,7 +2966,7 @@ def _delete_orphan_if_missing(
         if not db.collection(col).document(eid).get().exists:
             if m.get("onedrive_item_id"):
                 graph_courrier.courrier_supprimer_element_onedrive(
-                    str(m["onedrive_item_id"]), drive_id=session.drive_id
+                    str(m["onedrive_item_id"]), drive_id=session.drive_id_for("account_dir", m)
                 )
             _delete_mirror_record(m_snap_id)
             return "deleted"

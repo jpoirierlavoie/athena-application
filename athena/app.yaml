@@ -154,8 +154,10 @@ env_variables:
   COURRIER_GRAPH_CLIENT_ID: "32925bdd-6028-4f4a-8a91-5f951bd205d7"
   COURRIER_UPN: "jason@poirierlavoie.ca"
   COURRIER_ONEDRIVE_ROOT: "Dossiers"
-  # Miroir unidirectionnel Athéna -> SharePoint (lect. seule).
-  MIROIR_SHAREPOINT_DRIVE_ID: "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDguo3e8jVwdpQJJ6_cOdczD6"
+  # Miroir unidirectionnel Athéna -> 3 bibliothèques SharePoint (lect. seule).
+  MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID: "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDguo3e8jVwdpQJJ6_cOdczD6"
+  MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID: "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDgvnCCeRcKDNQrJiO5h8Gr2R"
+  MIROIR_SHAREPOINT_CABINET_DRIVE_ID: "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDgtrIRbTfw5HTqT6I8HghHd6"
   MIROIR_ONEDRIVE_ACTIF: "true"
   FEATURE_INTAKE: "true"
   PIP_REQUIRE_HASHES: "1"

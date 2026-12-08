@@ -1673,7 +1673,9 @@ OWNER_LITERALS: dict[str, str] = {
     "Graph tenant id": "4c5c39a5-2e63-4b04-8408-973c58cd88c7",
     "Graph client id": "988bf117-3aef-463b-8062-7dac226e50d9",
     "Courrier Graph client id": "32925bdd-6028-4f4a-8a91-5f951bd205d7",
-    "SharePoint mirror drive id": "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDguo3e8jVwdpQJJ6_cOdczD6",
+    "SharePoint Dossiers mirror drive id": "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDguo3e8jVwdpQJJ6_cOdczD6",
+    "SharePoint Bibliotheque mirror drive id": "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDgvnCCeRcKDNQrJiO5h8Gr2R",
+    "SharePoint Cabinet mirror drive id": "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDgtrIRbTfw5HTqT6I8HghHd6",
     # La RÉGION App Engine. `client/config.py` la code en dur comme défaut de
     # `TASKS_LOCATION`, et ce fichier EST balayé — mais le balayage ne peut
     # signaler que ce qu'on lui donne à chercher. Un adoptant qui déploie

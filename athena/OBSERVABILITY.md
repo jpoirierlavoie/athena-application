@@ -537,7 +537,7 @@ Messages of the Documents landing (2026-11-12), each a READ whose failure is ans
 
 ### `log_onedrive_mirror_event(event, outcome='success', *, reason=None, **counts)` — logger `pallas.onedrive`
 
-Strict one-way mirror (`Athena → SharePoint Option A` via `/drives/{MIROIR_SHAREPOINT_DRIVE_ID}`, gated by `MIROIR_ONEDRIVE_ACTIF` and `miroir_onedrive_configured()`). Uses incremental `updated_at` watermarks, `pending_delete` tombstones, 3.2 MiB byte-range streaming up to 200 MiB with `42.0s` budget checkpoint/resume (`pending_upload`), and bare `file_number` folders (`Dossiers/Actifs/` & `Dossiers/Archives/`). Carries entity IDs, action/outcome codes, HTTP status codes, and integer counts ONLY — never filenames, folder names, client names, or amounts. Client identity proofs (`pieces_identite`) and draft reconciliations are hard-excluded and never mirrored.
+Strict one-way mirror (`Athena → SharePoint Option A` across three dedicated libraries `Dossiers`, `Bibliothèque`, and `Cabinet` via `MIROIR_SHAREPOINT_{DOSSIERS,BIBLIOTHEQUE,CABINET}_DRIVE_ID`, gated by `MIROIR_ONEDRIVE_ACTIF` and `miroir_onedrive_configured()`). Uses incremental `updated_at` watermarks, `pending_delete` tombstones, 3.2 MiB byte-range streaming up to 200 MiB with `42.0s` budget checkpoint/resume (`pending_upload`), and bare `file_number` folders (`Actifs/` & `Archives/` in `Dossiers`; `Gabarits/` & `Modèles/` in `Bibliothèque`; `Comptabilité/` in `Cabinet`). Carries entity IDs, action/outcome codes, HTTP status codes, and integer counts ONLY — never filenames, folder names, client names, or amounts. Client identity proofs (`pieces_identite`) and draft reconciliations are hard-excluded and never mirrored.
 
 | `event` | Typical outcome | Notes |
 |---|---|---|
@@ -547,7 +547,7 @@ Strict one-way mirror (`Athena → SharePoint Option A` via `/drives/{MIROIR_SHA
 | `miroir_onedrive_folder_delete` | success / failure | Deleted folder tree cleaned up (`dossier_id`, `folder_count`, `doc_count`) |
 | `miroir_onedrive_template_sync` | success / failure | Template (`FR` / `EN`) `.docx` mirrored (`template_id`, `lang`, `action`) |
 | `miroir_onedrive_template_delete` | success / failure | Template mirror removed (`template_id`, `deleted_count`) |
-| `miroir_onedrive_receipt_sync` | success / failure | Admin or Trust receipt mirrored under `Cabinet/Comptabilité` (`register`, `transaction_id`, `action`) |
+| `miroir_onedrive_receipt_sync` | success / failure | Admin or Trust receipt mirrored under `Comptabilité/` (library `Cabinet`) (`register`, `transaction_id`, `action`) |
 | `miroir_onedrive_statement_sync` | success / failure | Completed reconciliation bank statement mirrored (`register`, `reconciliation_id`, `action`); draft reconciliations are always skipped (`reason=not_completed`) |
 | `miroir_onedrive_sweep` | success / failure | Periodic catch-up cron sweep (`/taches/onedrive/sync`) counters (`dossiers`, `docs`, `templates`, `receipts`, `statements`, `errors`) |
 | `miroir_onedrive_dispatch_error` | refused / failure | Best-effort Cloud Tasks enqueue failed without failing user write (`action`, `error_type`) |

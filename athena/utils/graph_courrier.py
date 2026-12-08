@@ -1064,26 +1064,50 @@ def verifier_connexion() -> dict[str, Any]:
             result["reconsentement_requis"] = True
         probe_errors.append(f"Boîte de réception : {_probe_error_fr(exc)}")
 
-    drive_id = (Config.MIROIR_SHAREPOINT_DRIVE_ID or "").strip()
-    if drive_id:
-        encoded_drive = quote(drive_id, safe="")
-        try:
-            drive_data = courrier_get(
-                f"/drives/{encoded_drive}/root",
-                params={"$select": "id,folder"},
-                immutable_id=False,
-            )
-            if isinstance(drive_data.get("folder"), dict):
-                result["onedrive_accessible"] = True
-            elif Config.MIROIR_ONEDRIVE_ACTIF:
-                probe_errors.append("SharePoint : le chemin racine n'est pas un dossier.")
-        except CourrierGraphError as exc:
-            if exc.status_code in (401, 403):
-                result["reconsentement_requis"] = True
-            if Config.MIROIR_ONEDRIVE_ACTIF:
-                probe_errors.append(f"SharePoint : {_probe_error_fr(exc)}")
-    elif Config.MIROIR_ONEDRIVE_ACTIF:
-        probe_errors.append("SharePoint : MIROIR_SHAREPOINT_DRIVE_ID manquant.")
+    drives_cfg = (
+        (
+            "Dossiers",
+            "MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID",
+            (Config.MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID or "").strip(),
+        ),
+        (
+            "Bibliothèque",
+            "MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID",
+            (Config.MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID or "").strip(),
+        ),
+        (
+            "Cabinet",
+            "MIROIR_SHAREPOINT_CABINET_DRIVE_ID",
+            (Config.MIROIR_SHAREPOINT_CABINET_DRIVE_ID or "").strip(),
+        ),
+    )
+    any_drive_configured = any(drive_id for _label, _env, drive_id in drives_cfg)
+    if any_drive_configured or Config.MIROIR_ONEDRIVE_ACTIF:
+        ok_drives = 0
+        for label, env_name, drive_id in drives_cfg:
+            if not drive_id:
+                if Config.MIROIR_ONEDRIVE_ACTIF:
+                    probe_errors.append(f"SharePoint ({label}) : {env_name} manquant.")
+                continue
+            encoded_drive = quote(drive_id, safe="")
+            try:
+                drive_data = courrier_get(
+                    f"/drives/{encoded_drive}/root",
+                    params={"$select": "id,folder"},
+                    immutable_id=False,
+                )
+                if isinstance(drive_data.get("folder"), dict):
+                    ok_drives += 1
+                elif Config.MIROIR_ONEDRIVE_ACTIF:
+                    probe_errors.append(
+                        f"SharePoint ({label}) : le chemin racine n'est pas un dossier."
+                    )
+            except CourrierGraphError as exc:
+                if exc.status_code in (401, 403):
+                    result["reconsentement_requis"] = True
+                if Config.MIROIR_ONEDRIVE_ACTIF:
+                    probe_errors.append(f"SharePoint ({label}) : {_probe_error_fr(exc)}")
+        result["onedrive_accessible"] = ok_drives == len(drives_cfg)
 
     if probe_errors:
         result["erreur"] = " ".join(probe_errors)

@@ -219,7 +219,7 @@ def _login_session(client) -> None:
 
 
 class FakeOneDrive:
-    """In-memory OneDrive drive supporting GET/POST/PUT/PATCH/DELETE + upload sessions."""
+    """In-memory multi-library SharePoint drive supporting GET/POST/PUT/PATCH/DELETE + upload sessions."""
 
     def __init__(self) -> None:
         self._seq = 0
@@ -228,13 +228,22 @@ class FakeOneDrive:
         self.sessions: dict[str, dict] = {}
         self.expired_sessions: set[str] = set()
         self.ops: list[tuple[str, str]] = []
-        self.root_id = "od-root"
-        self.items[self.root_id] = {
-            "id": self.root_id,
-            "name": "root",
-            "folder": {"childCount": 0},
-            "parentReference": {},
-        }
+        self.roots: dict[str, str] = {}
+        for drive_id in ("sp-dossiers-1", "sp-biblio-1", "sp-cabinet-1"):
+            rid = f"od-root:{drive_id}"
+            self.roots[drive_id] = rid
+            self.items[rid] = {
+                "id": rid,
+                "name": "root",
+                "driveId": drive_id,
+                "folder": {"childCount": 0},
+                "parentReference": {},
+            }
+        self.root_id = self.roots["sp-dossiers-1"]
+
+    def drive_of(self, item_id: str) -> str | None:
+        it = self.items.get(item_id)
+        return it.get("driveId") if it else None
 
     def _next_id(self, prefix: str = "od") -> str:
         self._seq += 1
@@ -247,8 +256,8 @@ class FakeOneDrive:
                 return it
         return None
 
-    def _by_root_path(self, rel_path: str) -> dict | None:
-        cur = self.items[self.root_id]
+    def _by_root_path(self, rel_path: str, drive_id: str = "sp-dossiers-1") -> dict | None:
+        cur = self.items[self.roots[drive_id]]
         segs = [unquote(s) for s in rel_path.strip("/").split("/") if s]
         for s in segs:
             nxt = self._child(cur["id"], s)
@@ -257,8 +266,8 @@ class FakeOneDrive:
             cur = nxt
         return cur
 
-    def mkdir_path(self, rel_path: str) -> dict:
-        cur = self.items[self.root_id]
+    def mkdir_path(self, rel_path: str, drive_id: str = "sp-dossiers-1") -> dict:
+        cur = self.items[self.roots[drive_id]]
         for seg in [s for s in rel_path.strip("/").split("/") if s]:
             nxt = self._child(cur["id"], seg)
             if nxt is None:
@@ -266,16 +275,17 @@ class FakeOneDrive:
                 nxt = {
                     "id": iid,
                     "name": seg,
+                    "driveId": drive_id,
                     "folder": {"childCount": 0},
-                    "parentReference": {"id": cur["id"]},
+                    "parentReference": {"id": cur["id"], "driveId": drive_id},
                 }
                 self.items[iid] = nxt
             cur = nxt
         return cur
 
-    def put_file_direct(self, rel_path: str, data: bytes) -> dict:
+    def put_file_direct(self, rel_path: str, data: bytes, drive_id: str = "sp-dossiers-1") -> dict:
         parent_path, _, name = rel_path.strip("/").rpartition("/")
-        parent = self.mkdir_path(parent_path) if parent_path else self.items[self.root_id]
+        parent = self.mkdir_path(parent_path, drive_id=drive_id) if parent_path else self.items[self.roots[drive_id]]
         return self._store_file(parent["id"], name, data, replace=True)
 
     def _store_file(self, parent_id: str, name: str, data: bytes, *, replace: bool) -> dict:
@@ -286,11 +296,13 @@ class FakeOneDrive:
             iid = existing["id"]
         else:
             iid = self._next_id("file")
+        drive_id = (self.items.get(parent_id) or {}).get("driveId", "sp-dossiers-1")
         item = {
             "id": iid,
             "name": name,
+            "driveId": drive_id,
             "size": len(data),
-            "parentReference": {"id": parent_id},
+            "parentReference": {"id": parent_id, "driveId": drive_id},
             "file": {
                 "mimeType": "application/octet-stream",
                 "hashes": {"quickXorHash": quickxorhash_b64(data)},
@@ -304,7 +316,8 @@ class FakeOneDrive:
         parts = []
         cur = self.items.get(item_id)
         seen = set()
-        while cur and cur["id"] != self.root_id and cur["id"] not in seen:
+        root_ids = set(self.roots.values())
+        while cur and cur["id"] not in root_ids and cur["id"] not in seen:
             seen.add(cur["id"])
             parts.append(cur["name"])
             pid = (cur.get("parentReference") or {}).get("id")
@@ -372,17 +385,20 @@ class FakeOneDrive:
             return _Resp(202, {"nextExpectedRanges": [f"{len(sess['buf'])}-"]})
 
         # Strip /v1.0/users/<upn>/drive or /v1.0/drives/<drive_id> prefix
-        m = re.match(r"^/v1\.0/(?:users/[^/]+/drive|drives/[^/]+)(/.*)?$", path)
+        m = re.match(r"^/v1\.0/(?:users/[^/]+/drive|drives/([^/]+))(/.*)?$", path)
         if not m:
             return _Resp(404)
-        sub = m.group(1) or ""
+        drive_id = unquote(m.group(1) or "sp-dossiers-1")
+        if drive_id not in self.roots:
+            return _Resp(404)
+        sub = m.group(2) or ""
 
         if sub == "/root" and method == "GET":
-            return _Resp(200, self.items[self.root_id])
+            return _Resp(200, self.items[self.roots[drive_id]])
 
         if sub.startswith("/root:/"):
             rel = sub[len("/root:/") :]
-            it = self._by_root_path(rel)
+            it = self._by_root_path(rel, drive_id=drive_id)
             if it is None:
                 return _Resp(404)
             return _Resp(200, it)
@@ -394,7 +410,7 @@ class FakeOneDrive:
             name = unquote(m_content.group(2))
             behavior = (params or {}).get("@microsoft.graph.conflictBehavior", "fail")
             self.ops.append(("put_file", f"{parent_id}/{name}"))
-            if parent_id not in self.items:
+            if parent_id not in self.items or self.items[parent_id].get("driveId") != drive_id:
                 return _Resp(404)
             if behavior == "rename" and self._child(parent_id, name) is not None:
                 name = f"{name}.renamed"
@@ -411,6 +427,8 @@ class FakeOneDrive:
         if m_sess and method == "POST":
             parent_id = unquote(m_sess.group(1))
             name = unquote(m_sess.group(2))
+            if parent_id not in self.items or self.items[parent_id].get("driveId") != drive_id:
+                return _Resp(404)
             item_meta = (json_body or {}).get("item") or {}
             conflict = item_meta.get("@microsoft.graph.conflictBehavior", "fail")
             if conflict == "fail" and self._child(parent_id, name) is not None:
@@ -432,6 +450,8 @@ class FakeOneDrive:
         if m_child_path and method == "GET":
             parent_id = unquote(m_child_path.group(1))
             name = unquote(m_child_path.group(2))
+            if parent_id not in self.items or self.items[parent_id].get("driveId") != drive_id:
+                return _Resp(404)
             it = self._child(parent_id, name)
             return _Resp(200, it) if it is not None else _Resp(404)
 
@@ -439,7 +459,7 @@ class FakeOneDrive:
         m_children = re.match(r"^/items/([^/]+)/children$", sub)
         if m_children:
             parent_id = unquote(m_children.group(1))
-            if parent_id not in self.items:
+            if parent_id not in self.items or self.items[parent_id].get("driveId") != drive_id:
                 return _Resp(404)
             if method == "GET":
                 kids = [
@@ -457,8 +477,9 @@ class FakeOneDrive:
                 folder = {
                     "id": iid,
                     "name": name,
+                    "driveId": drive_id,
                     "folder": {"childCount": 0},
-                    "parentReference": {"id": parent_id},
+                    "parentReference": {"id": parent_id, "driveId": drive_id},
                 }
                 self.items[iid] = folder
                 self.ops.append(("mkdir", f"{parent_id}/{name}"))
@@ -469,25 +490,25 @@ class FakeOneDrive:
         if m_item:
             item_id = unquote(m_item.group(1))
             it = self.items.get(item_id)
+            if it is None or it.get("driveId") != drive_id:
+                return _Resp(404)
             if method == "GET":
-                return _Resp(200, it) if it is not None else _Resp(404)
+                return _Resp(200, it)
             if method == "PATCH":
-                if it is None:
-                    return _Resp(404)
                 new_name = (json_body or {}).get("name", it["name"])
                 new_parent = ((json_body or {}).get("parentReference") or {}).get(
                     "id", (it.get("parentReference") or {}).get("id")
                 )
+                if new_parent not in self.items or self.items[new_parent].get("driveId") != drive_id:
+                    return _Resp(404)
                 occ = self._child(new_parent, new_name)
                 if occ is not None and occ["id"] != item_id:
                     return _Resp(409)
                 it["name"] = new_name
-                it["parentReference"] = {"id": new_parent}
+                it["parentReference"] = {"id": new_parent, "driveId": drive_id}
                 self.ops.append(("patch", f"{item_id}->{new_parent}/{new_name}"))
                 return _Resp(200, it)
             if method == "DELETE":
-                if it is None:
-                    return _Resp(404)
                 # Delete subtree if folder
                 to_drop = [item_id]
                 changed = True
@@ -517,7 +538,9 @@ def onedrive_env(fake_db, monkeypatch):
     monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_SECRET", "csecret-1")
     monkeypatch.setattr(Config, "COURRIER_UPN", "cabinet@example.ca")
     monkeypatch.setattr(Config, "COURRIER_ONEDRIVE_ROOT", "Dossiers")
-    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DRIVE_ID", "sp-drive-1")
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID", "sp-dossiers-1")
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID", "sp-biblio-1")
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_CABINET_DRIVE_ID", "sp-cabinet-1")
 
     monkeypatch.setattr(
         graph_courrier,
@@ -1091,21 +1114,28 @@ def test_miroir_onedrive_kill_switch_and_origin_guards(fake_db, monkeypatch):
     assert cron.status_code == 200
     assert cron.get_json()["actif"] is False
 
-    # Kill switch ON without MIROIR_SHAREPOINT_DRIVE_ID -> inactive / configured=False
+    # Kill switch ON without all three MIROIR_SHAREPOINT_*_DRIVE_IDs -> inactive / configured=False
     monkeypatch.setattr(Config, "MIROIR_ONEDRIVE_ACTIF", True)
     monkeypatch.setattr(Config, "GRAPH_TENANT_ID", "t")
     monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_ID", "c")
     monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_SECRET", "s")
     monkeypatch.setattr(Config, "COURRIER_UPN", "u@x.ca")
     monkeypatch.setattr(Config, "COURRIER_ONEDRIVE_ROOT", "Dossiers")
-    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DRIVE_ID", "")
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID", "")
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID", "")
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_CABINET_DRIVE_ID", "")
     assert miroir_onedrive.is_active() is False
     unconf_cron = client.get("/taches/onedrive/sync", headers={"X-Appengine-Cron": "true"})
     assert unconf_cron.status_code == 200
     assert unconf_cron.get_json()["configured"] is False
 
-    # Configured with MIROIR_SHAREPOINT_DRIVE_ID: poison JSON -> 200 refused; transient raise -> 500 retry
-    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DRIVE_ID", "sp-drive-1")
+    # Partial config (missing Cabinet drive ID) still stays inactive / unconfigured
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID", "sp-dossiers-1")
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID", "sp-biblio-1")
+    assert miroir_onedrive.is_active() is False
+
+    # Configured with all three drive IDs: poison JSON -> 200 refused; transient raise -> 500 retry
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_CABINET_DRIVE_ID", "sp-cabinet-1")
     assert miroir_onedrive.is_active() is True
 
     bad_json = client.post(
@@ -1154,13 +1184,18 @@ def test_miroir_dossier_tree_docs_chunked_dedup_renames_moves_deletes(onedrive_e
     fake_db, _bucket, od = onedrive_env
     _seed_dossier(fake_db, dossier_id="d1", file_number="2026-001")
 
-    # Ensure Athena 18-folder tree and sync it under Dossiers/Actifs/2026-001 (bare number only)
+    # Ensure Athena 18-folder tree and sync it directly under Actifs/2026-001 in Dossiers library
     report, terrs = folder_model.ensure_default_tree("d1")
     assert terrs == []
     miroir_onedrive.handle_event({"action": "sync_dossier_tree", "dossier_id": "d1"})
 
     folder_paths = {od.path_of(it["id"]) for it in od.items.values() if "folder" in it}
-    assert any(p.startswith("Dossiers/Actifs/2026-001/") for p in folder_paths)
+    assert any(p.startswith("Actifs/2026-001/") for p in folder_paths)
+    assert all(
+        od.drive_of(it["id"]) == "sp-dossiers-1"
+        for it in od.items.values()
+        if "folder" in it and od.path_of(it["id"]).startswith("Actifs/")
+    )
     assert not any("Dossier Confidentiel Test" in p for p in folder_paths)
     pieces_folder = report.resolved.get("pieces") or next(iter(report.resolved.values()))
 
@@ -1249,8 +1284,9 @@ def test_miroir_sharepoint_status_moves_path_trim_collisions_budget_resume_and_d
     assert miroir_onedrive.handle_event({"action": "sync_document", "document_id": col_a["id"]})["outcome"] == "uploaded"
     b_a_rec = fake_db.collection("onedrive_miroir").document(f"doc:{col_a['id']}").get().to_dict()
     b_b_rec = fake_db.collection("onedrive_miroir").document(f"doc:{col_b['id']}").get().to_dict()
-    assert od.path_of(b_a_rec["onedrive_item_id"]) == "Dossiers/Actifs/2026-001/SourceTest/Contrat.pdf"
-    assert od.path_of(b_b_rec["onedrive_item_id"]) == f"Dossiers/Actifs/2026-001/SourceTest/contrat ({col_b['id'][:8]}).pdf"
+    assert od.drive_of(b_a_rec["onedrive_item_id"]) == "sp-dossiers-1"
+    assert od.path_of(b_a_rec["onedrive_item_id"]) == "Actifs/2026-001/SourceTest/Contrat.pdf"
+    assert od.path_of(b_b_rec["onedrive_item_id"]) == f"Actifs/2026-001/SourceTest/contrat ({col_b['id'][:8]}).pdf"
 
     # 2) Relative path cap <= 180 chars preserves extension & leading exhibit prefix
     long_title = "P-12.1 2026-03-01 " + ("TrèsLongIntituléDePièceJustificative" * 7)
@@ -1294,7 +1330,7 @@ def test_miroir_sharepoint_status_moves_path_trim_collisions_budget_resume_and_d
     assert res_mv["outcome"] == "updated"
     assert not any(op in ("put_file", "open_session") for op, _ in od.ops)
     book_n = fake_db.collection("onedrive_miroir").document(f"doc:{doc_normal['id']}").get().to_dict()
-    assert od.path_of(book_n["onedrive_item_id"]) == "Dossiers/Actifs/2026-001/DestTest/Pièce P-1 révisée.pdf"
+    assert od.path_of(book_n["onedrive_item_id"]) == "Actifs/2026-001/DestTest/Pièce P-1 révisée.pdf"
 
     # 4) Dossier status transition actif -> fermé -> actif moves tree between Actifs and Archives via PATCH
     c_stat, _ = partie_model.create_partie(
@@ -1307,13 +1343,13 @@ def test_miroir_sharepoint_status_moves_path_trim_collisions_budget_resume_and_d
     assert not u_errs and d_closed is not None
     od.ops.clear()
     miroir_onedrive.handle_event({"action": "sync_dossier_tree", "dossier_id": "d1"})
-    assert od.path_of(book_n["onedrive_item_id"]) == "Dossiers/Archives/2026-001/DestTest/Pièce P-1 révisée.pdf"
+    assert od.path_of(book_n["onedrive_item_id"]) == "Archives/2026-001/DestTest/Pièce P-1 révisée.pdf"
     assert not any(op in ("put_file", "open_session") for op, _ in od.ops)
 
     _d_reopened, u2_errs = dossier_model.update_dossier("d1", {"status": "actif"})
     assert not u2_errs
     miroir_onedrive.handle_event({"action": "sync_dossier_tree", "dossier_id": "d1"})
-    assert od.path_of(book_n["onedrive_item_id"]) == "Dossiers/Actifs/2026-001/DestTest/Pièce P-1 révisée.pdf"
+    assert od.path_of(book_n["onedrive_item_id"]) == "Actifs/2026-001/DestTest/Pièce P-1 révisée.pdf"
 
     # 5) Folder rename + move, then delete_folder(CONTENTS_MOVE) + cron cleanup
     f_child, _ = folder_model.create_folder("d1", "SousAncien", parent_folder_id=f_src["id"])
@@ -1322,7 +1358,7 @@ def test_miroir_sharepoint_status_moves_path_trim_collisions_budget_resume_and_d
     folder_model.move_folder("d1", f_child["id"], f_dst["id"], expected_etag=f_child_ren["etag"])
     miroir_onedrive.handle_event({"action": "sync_folder", "dossier_id": "d1", "folder_id": f_child["id"]})
     book_f = fake_db.collection("onedrive_miroir").document(f"folder:{f_child['id']}").get().to_dict()
-    assert od.path_of(book_f["onedrive_item_id"]) == "Dossiers/Actifs/2026-001/DestTest/SousNouveau"
+    assert od.path_of(book_f["onedrive_item_id"]) == "Actifs/2026-001/DestTest/SousNouveau"
 
     surv_bytes = b"%PDF-1.4 survivor\n"
     surviving_doc, _ = doc_model.upload_document(
@@ -1344,7 +1380,7 @@ def test_miroir_sharepoint_status_moves_path_trim_collisions_budget_resume_and_d
     sweep_mv = miroir_onedrive.executer_rattrapage_cron()
     assert sweep_mv["errors"] == 0
     book_surv = fake_db.collection("onedrive_miroir").document(f"doc:{surviving_doc['id']}").get().to_dict()
-    assert od.path_of(book_surv["onedrive_item_id"]) == "Dossiers/Actifs/2026-001/DestTest/Survivant.pdf"
+    assert od.path_of(book_surv["onedrive_item_id"]) == "Actifs/2026-001/DestTest/Survivant.pdf"
     assert book_f["onedrive_item_id"] not in od.items
 
     # 6) Delete document marks pending_delete and cron removes it cleanly even after GCS + Firestore gone
@@ -1473,12 +1509,15 @@ def test_miroir_incremental_watermarks_and_rolling_orphan_cursor(onedrive_env):
     sw3 = miroir_onedrive.executer_rattrapage_cron()
     assert sw3["errors"] == 0 and sw3["dossiers"] == 1
     b_doc = fake_db.collection("onedrive_miroir").document(f"doc:{doc1['id']}").get().to_dict()
-    assert od.path_of(b_doc["onedrive_item_id"]) == "Dossiers/Archives/2026-101/Piece W1.pdf"
+    assert od.drive_of(b_doc["onedrive_item_id"]) == "sp-dossiers-1"
+    assert od.path_of(b_doc["onedrive_item_id"]) == "Archives/2026-101/Piece W1.pdf"
 
     # Seed 30 orphan rows with SharePoint items -> bounded rolling batch clears <= 25 first, remainder on wrap
     orphan_od_ids = []
     for i in range(30):
-        oid = od.put_file_direct(f"Dossiers/Actifs/2026-101/orphan-{i:02d}.pdf", b"orphan")["id"]
+        oid = od.put_file_direct(
+            f"Actifs/2026-101/orphan-{i:02d}.pdf", b"orphan", drive_id="sp-dossiers-1"
+        )["id"]
         orphan_od_ids.append(oid)
         fake_db.collection("onedrive_miroir").document(f"doc:orphan-{i:02d}").set(
             {"entity_type": "document", "entity_id": f"orphan-{i:02d}", "onedrive_item_id": oid}
@@ -1570,8 +1609,10 @@ def test_miroir_firm_receipts_completed_statements_only_templates_and_proof_excl
     assert miroir_onedrive.handle_event({"action": "sync_receipt", "register": "trust", "tx_id": "tx-t1"})["outcome"] == "uploaded"
     b_adm = fake_db.collection("onedrive_miroir").document("receipt:admin:tx-a1").get().to_dict()
     b_tru = fake_db.collection("onedrive_miroir").document("receipt:trust:tx-t1").get().to_dict()
-    assert od.path_of(b_adm["onedrive_item_id"]) == "Cabinet/Comptabilité/Administration/Pièces justificatives/Courant BMO/2026-04/0012_hydro.pdf"
-    assert od.path_of(b_tru["onedrive_item_id"]) == "Cabinet/Comptabilité/Fidéicommis/Pièces justificatives/Fidéicommis BMO/2026-05/0003_cheque.pdf"
+    assert od.drive_of(b_adm["onedrive_item_id"]) == "sp-cabinet-1"
+    assert od.drive_of(b_tru["onedrive_item_id"]) == "sp-cabinet-1"
+    assert od.path_of(b_adm["onedrive_item_id"]) == "Comptabilité/Administration/Pièces justificatives/Courant BMO/2026-04/0012_hydro.pdf"
+    assert od.path_of(b_tru["onedrive_item_id"]) == "Comptabilité/Fidéicommis/Pièces justificatives/Fidéicommis BMO/2026-05/0003_cheque.pdf"
 
     # 2) Draft vs Completed reconciliations: NEVER mirror drafts!
     st_id_draft = str(uuid.uuid4())
@@ -1613,9 +1654,10 @@ def test_miroir_firm_receipts_completed_statements_only_templates_and_proof_excl
     )
     assert res_done["outcome"] == "uploaded"
     b_stmt = fake_db.collection("onedrive_miroir").document("statement:trust:rec-done-1234").get().to_dict()
-    assert od.path_of(b_stmt["onedrive_item_id"]) == "Cabinet/Comptabilité/Fidéicommis/Relevés bancaires/Fidéicommis BMO/2026/releve-2026-04-30-rec-done.pdf"
+    assert od.drive_of(b_stmt["onedrive_item_id"]) == "sp-cabinet-1"
+    assert od.path_of(b_stmt["onedrive_item_id"]) == "Comptabilité/Fidéicommis/Relevés bancaires/Fidéicommis BMO/2026/releve-2026-04-30-rec-done.pdf"
 
-    # 3) Word templates FR + EN, rename/recategorize, new version, delete
+    # 3) Word templates FR + EN (Gabarits & Modèles in Bibliothèque library), rename/recategorize/kind-switch, delete
     fr_docx = _minimal_docx_bytes("Version FR")
     en_docx = _minimal_docx_bytes("Version EN")
     tpl, tpl_errs = tpl_model.create_template(
@@ -1632,8 +1674,10 @@ def test_miroir_firm_receipts_completed_statements_only_templates_and_proof_excl
     miroir_onedrive.handle_event({"action": "sync_template", "template_id": tpl["id"]})
     b_fr = fake_db.collection("onedrive_miroir").document(f"template:{tpl['id']}:fr").get().to_dict()
     b_en = fake_db.collection("onedrive_miroir").document(f"template:{tpl['id']}:en").get().to_dict()
-    assert od.path_of(b_fr["onedrive_item_id"]) == "Cabinet/Gabarits/FR/Correspondance/Mise en demeure.docx"
-    assert od.path_of(b_en["onedrive_item_id"]) == "Cabinet/Gabarits/EN/Correspondance/Mise en demeure.docx"
+    assert od.drive_of(b_fr["onedrive_item_id"]) == "sp-biblio-1"
+    assert od.drive_of(b_en["onedrive_item_id"]) == "sp-biblio-1"
+    assert od.path_of(b_fr["onedrive_item_id"]) == "Gabarits/FR/Correspondance/Mise en demeure.docx"
+    assert od.path_of(b_en["onedrive_item_id"]) == "Gabarits/EN/Correspondance/Mise en demeure.docx"
 
     # Rename & recategorize + update FR file version
     fr_v2 = _minimal_docx_bytes("Version FR 2")
@@ -1649,14 +1693,43 @@ def test_miroir_firm_receipts_completed_statements_only_templates_and_proof_excl
     miroir_onedrive.handle_event({"action": "sync_template", "template_id": tpl["id"]})
     b_fr2 = fake_db.collection("onedrive_miroir").document(f"template:{tpl['id']}:fr").get().to_dict()
     b_en2 = fake_db.collection("onedrive_miroir").document(f"template:{tpl['id']}:en").get().to_dict()
-    assert od.path_of(b_fr2["onedrive_item_id"]) == "Cabinet/Gabarits/FR/Procédures/Demande introductive.docx"
+    assert od.path_of(b_fr2["onedrive_item_id"]) == "Gabarits/FR/Procédures/Demande introductive.docx"
     assert od.blobs[b_fr2["onedrive_item_id"]] == fr_v2
-    assert od.path_of(b_en2["onedrive_item_id"]) == "Cabinet/Gabarits/EN/Procédures/Demande introductive.docx"
+    assert od.path_of(b_en2["onedrive_item_id"]) == "Gabarits/EN/Procédures/Demande introductive.docx"
 
     tpl_model.delete_template(tpl["id"])
     miroir_onedrive.handle_event({"action": "delete_template", "template_id": tpl["id"]})
     assert b_fr2["onedrive_item_id"] not in od.items
     assert b_en2["onedrive_item_id"] not in od.items
+
+    # Modèle (kind == "modele") routes under Modèles/ at Bibliothèque root, and kind switch moves via PATCH
+    mod_bytes = _minimal_docx_bytes("Modèle de requête")
+    mod, mod_errs = tpl_model.create_template(
+        io.BytesIO(mod_bytes),
+        "requete_modele.docx",
+        len(mod_bytes),
+        {"name": "Requête type", "category": "procédure", "kind": tpl_model.MODELE_KIND},
+        UID,
+    )
+    assert mod_errs == []
+    miroir_onedrive.handle_event({"action": "sync_template", "template_id": mod["id"]})
+    b_mod = fake_db.collection("onedrive_miroir").document(f"template:{mod['id']}:fr").get().to_dict()
+    assert od.drive_of(b_mod["onedrive_item_id"]) == "sp-biblio-1"
+    assert od.path_of(b_mod["onedrive_item_id"]) == "Modèles/FR/Procédures/Requête type.docx"
+
+    _mod2, merrs, mchanged = tpl_model.update_template(
+        mod["id"],
+        {"kind": "gabarit"},
+        expected_etag=mod["etag"],
+    )
+    assert merrs == [] and mchanged is True
+    od.ops.clear()
+    miroir_onedrive.handle_event({"action": "sync_template", "template_id": mod["id"]})
+    assert not any(op in ("put_file", "open_session") for op, _ in od.ops)
+    assert od.path_of(b_mod["onedrive_item_id"]) == "Gabarits/FR/Procédures/Requête type.docx"
+    tpl_model.delete_template(mod["id"])
+    miroir_onedrive.handle_event({"action": "delete_template", "template_id": mod["id"]})
+    assert b_mod["onedrive_item_id"] not in od.items
 
     # 4) Hard exclusion: identity proofs under users/*/parties/... NEVER mirror!
     _seed_dossier(fake_db, dossier_id="d1", file_number="2026-001")
@@ -1679,7 +1752,7 @@ def test_miroir_firm_receipts_completed_statements_only_templates_and_proof_excl
 
     # 5) Periodic catch-up cron sweep syncs everything missing AND cleans orphans, skipping drafts & proofs
     fake_db.collection("documents").document("orphan-doc").delete()
-    orphan_od = od.put_file_direct("Dossiers/Actifs/2026-001/orphan.pdf", b"orphan")
+    orphan_od = od.put_file_direct("Actifs/2026-001/orphan.pdf", b"orphan", drive_id="sp-dossiers-1")
     fake_db.collection("onedrive_miroir").document("doc:orphan-doc").set(
         {"entity_type": "document", "entity_id": "orphan-doc", "onedrive_item_id": orphan_od["id"]}
     )
@@ -1929,7 +2002,7 @@ def test_miroir_onedrive_fail_closed_hash_409_session_rename_and_logging(onedriv
         UID,
     )
     assert not derrs_br
-    od.put_file_direct("Dossiers/Actifs/2026-001/Gros fichier.pdf", big_bytes)
+    od.put_file_direct("Actifs/2026-001/Gros fichier.pdf", big_bytes, drive_id="sp-dossiers-1")
     orig_upload_chunk = graph_courrier.courrier_televerser_tranche_onedrive
     monkeypatch.setattr(
         graph_courrier,
@@ -1944,12 +2017,12 @@ def test_miroir_onedrive_fail_closed_hash_409_session_rename_and_logging(onedriv
     orig_get_child = session._get_child_by_path
     child_calls = {"n": 0}
 
-    def _race_get_child(parent_id, name):
+    def _race_get_child(parent_id, name, **kw):
         child_calls["n"] += 1
         # Simulate pre-upload check missing the concurrent file, then 409 check finding it
         if child_calls["n"] == 1:
             return None
-        return orig_get_child(parent_id, name)
+        return orig_get_child(parent_id, name, **kw)
 
     monkeypatch.setattr(session, "_get_child_by_path", _race_get_child)
     with mock.patch.object(
@@ -1964,7 +2037,7 @@ def test_miroir_onedrive_fail_closed_hash_409_session_rename_and_logging(onedriv
     # 3) Disambiguated file stays unchanged on repeated syncs when blocker still exists
     col_bytes = b"%PDF-1.4\nnew-content"
     other_bytes = b"%PDF-1.4\nblocker-content"
-    od.put_file_direct("Dossiers/Actifs/2026-001/Piece.pdf", other_bytes)
+    od.put_file_direct("Actifs/2026-001/Piece.pdf", other_bytes, drive_id="sp-dossiers-1")
     d_col, derrs_col = doc_model.upload_document(
         "d1",
         "2026-001",
@@ -2141,7 +2214,7 @@ def test_miroir_review_hardening_collisions_tombstones_resume_and_path_budget(on
     assert live_det_rec["pending_delete"] is False
 
     f_del_fail = fake_db.collection("onedrive_miroir").document("folder:deleted-with-survivor-err")
-    od_surv_id = od.mkdir_path("Dossiers/Actifs/2026-001/KeepMe")["id"]
+    od_surv_id = od.mkdir_path("Actifs/2026-001/KeepMe", drive_id="sp-dossiers-1")["id"]
     f_del_fail.set({"entity_type": "folder", "entity_id": "deleted-with-survivor-err", "onedrive_item_id": od_surv_id, "pending_delete": True})
     bad_doc_path = f"users/{UID}/dossiers/d1/documents/missing.pdf"
     fake_db.collection("documents").document("doc-missing-blob").set(

@@ -217,8 +217,10 @@ design (spec L1 §8.1 — it cannot call Graph at all).
 | `COURRIER_GRAPH_CLIENT_SECRET` → secret `courrier-graph-client-secret` | ○ | `""` | Client secret for Courrier's Entra app registration (Secret Manager in prod, `required=False`) |
 | `COURRIER_UPN` | ○ | `""` | Target mailbox UPN for Courrier (`Mail.Read`, scoped via Exchange RBAC) and legacy OneDrive audit |
 | `COURRIER_ONEDRIVE_ROOT` | ○ | `Dossiers` | Top-level personal OneDrive folder inspected read-only by `scripts.auditer_onedrive_historique` (direct OneDrive writes retired) |
-| `MIROIR_SHAREPOINT_DRIVE_ID` | ○ | `""` | Target Microsoft Graph `driveId` (`Sites.Selected`) for the central read-only SharePoint mirror library |
-| `MIROIR_ONEDRIVE_ACTIF` | ○ | `false` | Kill switch for the one-way `Athena → SharePoint` mirror (`app.yaml` ships `"true"` alongside `MIROIR_SHAREPOINT_DRIVE_ID`; toggle to `"false"` to freeze the mirror in place) |
+| `MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID` | ○ | `""` | Target Microsoft Graph `driveId` (`Sites.Selected`) for the read-only SharePoint `Dossiers` library (`Actifs/` & `Archives/`) |
+| `MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID` | ○ | `""` | Target Microsoft Graph `driveId` (`Sites.Selected`) for the read-only SharePoint `Bibliothèque` library (`Gabarits/` & `Modèles/`) |
+| `MIROIR_SHAREPOINT_CABINET_DRIVE_ID` | ○ | `""` | Target Microsoft Graph `driveId` (`Sites.Selected`) for the read-only SharePoint `Cabinet` library (`Comptabilité/`) |
+| `MIROIR_ONEDRIVE_ACTIF` | ○ | `false` | Kill switch for the one-way `Athena → SharePoint` mirror (`app.yaml` ships `"true"` alongside the three `MIROIR_SHAREPOINT_*_DRIVE_ID` values; toggle to `"false"` to freeze the mirror in place) |
 | `MIROIR_ONEDRIVE_QUEUE` | ○ | `portail` | Cloud Tasks queue name used for optional on-demand mirror events (`/taches/onedrive/event`) |
 | `FEATURE_INTAKE` | ○ | `false` | Offers the portal's intake (dossier-opening) form when confirming a Bookings rendez-vous whose email matches no contact |
 
@@ -312,7 +314,9 @@ until 2026-09-12 and the checker already knew of fifteen.
 | Graph tenant id | `athena/app.yaml` |
 | Graph client id | `athena/app.yaml` |
 | Courrier Graph client id | `athena/app.yaml` |
-| SharePoint mirror drive id | `athena/app.yaml` |
+| SharePoint Dossiers mirror drive id | `athena/app.yaml` |
+| SharePoint Bibliotheque mirror drive id | `athena/app.yaml` |
+| SharePoint Cabinet mirror drive id | `athena/app.yaml` |
 | App Engine region | `athena/client/config.py` |
 
 **Also carrying the owner's identity, outside the scan.** The checker looks at
@@ -1386,38 +1390,45 @@ these two one-time Microsoft 365 steps on the main Entra app registration
    to verify token roles, `onlineMeetings` access, and transcript policy
    reachability before enabling `TEAMS_REUNIONS_ACTIF: "true"`.
 
-#### Central SharePoint Read-Only Mirror (Option A)
+#### Central SharePoint Read-Only Mirror (Option A — 3 Dedicated Libraries)
 
-Athena mirrors client files, templates, accounting receipts, and completed
-reconciliations strictly one-way (`Athena → SharePoint`) to a central SharePoint
-document library (`/drives/{MIROIR_SHAREPOINT_DRIVE_ID}`), replacing legacy
-per-write personal OneDrive uploads. Complete these M365 provisioning steps
-before enabling `MIROIR_ONEDRIVE_ACTIF: "true"`:
+Athena mirrors client files, templates/models, accounting receipts, and completed
+reconciliations strictly one-way (`Athena → SharePoint`) across three dedicated
+SharePoint document libraries on the `Athena` SharePoint site (`/drives/{id}`),
+replacing legacy per-write personal OneDrive uploads. Complete these M365
+provisioning steps before enabling `MIROIR_ONEDRIVE_ACTIF: "true"`:
 
-1. **SharePoint site & library:** Create a dedicated SharePoint team/document
-   site (e.g., `Athena`) and Document Library (e.g., `Miroir`). Place the
-   lawyer's M365 account (`AUTHORIZED_USER_EMAIL`) in **Site Visitors (`Read`)**
-   only so the library and synced local folder stay strictly read-only.
+1. **SharePoint site & 3 libraries:** On the SharePoint site (`Athena`), maintain
+   three Document Libraries (`Dossiers`, `Bibliothèque`, `Cabinet`). Break
+   permission inheritance on each library and grant the lawyer's M365 account
+   (`AUTHORIZED_USER_EMAIL`) **`Read` (`Lecture`) only** (while keeping Site
+   Collection Admin on an unlicensed admin account so the synced local folders
+   stay strictly read-only).
 2. **Entra `Sites.Selected` permission:** On `COURRIER_GRAPH_CLIENT_ID`, add
    application permission **`Sites.Selected`** (with Admin Consent), grant
-   `write` permission exclusively to the `Athena` site via Microsoft Graph
-   (`POST /sites/{site-id}/permissions`), and retrieve the `Miroir` library's
-   `driveId` (`GET /sites/{site-id}/drives`).
+   `write` permission exclusively to the SharePoint site via Microsoft Graph
+   (`POST /sites/{site-id}/permissions`), and retrieve each library's `driveId`
+   (`GET /sites/{site-id}/drives`).
 3. **One-time audit & folder tree migration (before dropping legacy OneDrive read):**
    Run `python -m scripts.auditer_onedrive_historique --json audit.json` while
    `COURRIER_UPN` still holds temporary read access, then remove `Files.ReadWrite.All`
    from `COURRIER_GRAPH_CLIENT_ID`. Rationalize existing dossiers' folder trees
    with `python -m scripts.migrer_arborescence_travaux --dry-run` then `--apply`.
-4. **Configure & activate:** Set `MIROIR_SHAREPOINT_DRIVE_ID` and
-   `MIROIR_ONEDRIVE_ACTIF: "true"` in `athena/app.yaml`, push to `main` (which
-   enables the 15-minute `/taches/onedrive/sync` incremental `updated_at` cron),
-   and test **Paramètres → Intégrations** / « Tester la connexion Courrier » for
-   SharePoint drive reachability.
-5. **Local Windows sync (path-length safety):** Sync the `Miroir` library using
-   the Windows OneDrive client into a short root such as `C:\OD\Athena - Miroir\`
-   (SharePoint relative paths are capped at 180 characters and dossier roots use
-   bare `file_number` under `Dossiers/Actifs/{file_number}` and
-   `Dossiers/Archives/{file_number}` so local Windows paths remain under 259 chars).
+4. **Configure & activate:** Set `MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID`,
+   `MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID`, and
+   `MIROIR_SHAREPOINT_CABINET_DRIVE_ID`, plus `MIROIR_ONEDRIVE_ACTIF: "true"` in
+   `athena/app.yaml`, push to `main` (which enables the 15-minute
+   `/taches/onedrive/sync` incremental `updated_at` cron), and test
+   **Paramètres → Intégrations** / « Tester la connexion Courrier » to verify all
+   three SharePoint drives.
+5. **Local Windows sync (path-length safety):** Sync the libraries using the
+   Windows OneDrive client into a short root such as `C:\OD` (`C:\OD\Athena -
+   Dossiers\`, `C:\OD\Athena - Bibliothèque\`, `C:\OD\Athena - Cabinet\`).
+   SharePoint relative paths are capped at 180 characters with no redundant
+   outer wrapper folder (`Actifs/{file_number}` and `Archives/{file_number}` in
+   `Dossiers`; `Gabarits/{FR|EN}/{category}/` and `Modèles/{FR|EN}/{category}/` in
+   `Bibliothèque`; `Comptabilité/{Administration|Fidéicommis}/...` in `Cabinet`),
+   keeping local Windows paths under 259 chars.
 
 ### 6.10 Alertes de sécurité (Cloud Monitoring)
 
