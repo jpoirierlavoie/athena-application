@@ -179,18 +179,24 @@ def test_verser_ingere_avec_provenance(web, monkeypatch):
     assert ecrits
 
 
-@pytest.mark.parametrize("parent, chemin", [
-    # L'arborescence par défaut : « Reçus du portail » vit sous
-    # « Correspondance ». ÉCHOUE sur l'ancienne route, qui nommait le seul dossier.
-    ("f-correspondance", "Correspondance › Reçus du portail"),
-    # Un dossier pas encore doté de l'arborescence garde son ANCIEN dossier
-    # à la racine (trouvé par son rôle, utilisé où il est) : la bannière ne
-    # doit pas envoyer le juriste chercher sous un « Correspondance » qui ne le
-    # contient pas.
-    (None, "Reçus du portail"),
+@pytest.mark.parametrize("parent, tree, chemin", [
+    # L'arborescence par défaut : « Reçus du portail » vit sous « Correspondance ».
+    ("f-correspondance", [
+        {"id": "f-correspondance", "name": "Correspondance", "parent_folder_id": None},
+        {"id": "f-portail", "name": "Reçus du portail", "parent_folder_id": "f-correspondance"},
+    ], "Correspondance › Reçus du portail"),
+    # Dossier hérité encore rangé sous « Autres » : refléter le parent réel.
+    ("f-autres", [
+        {"id": "f-autres", "name": "Autres", "parent_folder_id": None},
+        {"id": "f-portail", "name": "Reçus du portail", "parent_folder_id": "f-autres"},
+    ], "Autres › Reçus du portail"),
+    # Dossier à la racine : pas de préfixe.
+    (None, [], "Reçus du portail"),
+    # Lecture de l'arborescence en échec : repli sur le nom seul du dossier.
+    ("f-inconnu", RuntimeError("boom"), "Reçus du portail"),
 ])
 def test_verser_nomme_le_chemin_du_dossier_de_reception(
-    web, monkeypatch, parent, chemin,
+    web, monkeypatch, parent, tree, chemin,
 ):
     from urllib.parse import parse_qs, urlparse
 
@@ -203,8 +209,13 @@ def test_verser_nomme_le_chemin_du_dossier_de_reception(
     monkeypatch.setattr(rc, "get_dossier_strict",
                         lambda d: _dossier() if d == "d1" else None)
     monkeypatch.setattr(rc, "ensure_system_folder", lambda d, role: ({
-        "id": "f-portail", "system_role": role, "parent_folder_id": parent,
+        "id": "f-portail", "name": "Reçus du portail",
+        "system_role": role, "parent_folder_id": parent,
     }, []))
+    if isinstance(tree, Exception):
+        monkeypatch.setattr(rc, "list_dossier_folders", mock.Mock(side_effect=tree))
+    else:
+        monkeypatch.setattr(rc, "list_dossier_folders", lambda d: tree)
     monkeypatch.setattr(rc, "ingest_blob_as_document",
                         mock.Mock(return_value=({"id": "doc9"}, [])))
 

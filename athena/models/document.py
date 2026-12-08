@@ -955,6 +955,27 @@ def _sniff_iso_bmff(header: bytes, ext: str) -> Optional[str]:
     return None
 
 
+_BMP_DIB_HEADER_SIZES = frozenset({12, 16, 40, 52, 56, 64, 108, 124})
+
+
+def _is_valid_bmp_header(header: bytes) -> bool:
+    if len(header) < 18 or not header.startswith(b"BM"):
+        return False
+    if header[6:10] != b"\x00\x00\x00\x00":
+        return False
+    file_size = int.from_bytes(header[2:6], "little")
+    pixel_offset = int.from_bytes(header[10:14], "little")
+    dib_size = int.from_bytes(header[14:18], "little")
+    if dib_size not in _BMP_DIB_HEADER_SIZES:
+        return False
+    min_offset = 14 + dib_size
+    if pixel_offset < min_offset:
+        return False
+    if file_size and file_size < min_offset:
+        return False
+    return True
+
+
 def _sniff_header(header: bytes, ext: str) -> Optional[str]:
     """Decide the MIME type from already-read leading bytes.
 
@@ -975,7 +996,7 @@ def _sniff_header(header: bytes, ext: str) -> Optional[str]:
         return "image/tiff"
     if header.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
-    if len(header) >= 14 and header.startswith(b"BM"):
+    if _is_valid_bmp_header(header):
         return "image/bmp"
     if len(header) >= 12 and header[:4] == b"RIFF":
         riff_kind = header[8:12]

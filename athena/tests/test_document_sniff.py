@@ -400,7 +400,17 @@ def test_portail_and_athena_allowed_extensions_aligned():
     (".heif", b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic", "image/heif"),
     (".webp", b"RIFF\x24\x00\x00\x00WEBPVP8 ", "image/webp"),
     (".gif", b"GIF89a\x01\x00\x01\x00\x00", "image/gif"),
-    (".bmp", b"BM\x46\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00", "image/bmp"),
+    (
+        ".bmp",
+        b"BM"
+        + (70).to_bytes(4, "little")
+        + b"\x00\x00\x00\x00"
+        + (54).to_bytes(4, "little")
+        + (40).to_bytes(4, "little")
+        + b"\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x18\x00"
+        + b"\x00" * 24,
+        "image/bmp",
+    ),
     (".mp3", b"ID3\x04\x00\x00\x00\x00\x00\x00", "audio/mpeg"),
     (".mp3", b"\xff\xfb\x90\x64" + b"\x00" * 16, "audio/mpeg"),
     (".m4a", b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom", "audio/mp4"),
@@ -431,6 +441,10 @@ def test_sniff_nouveaux_formats_refus_usurpation_et_extensions_dangereuses():
     assert _sniff(b"ID3\x04\x00\x00", ".wav") == "audio/mpeg"
     # Plain text containing "ftyp" at offset 4 must not spoof ISO-BMFF.
     assert _sniff(b"Noteftyp: bonjour\n", ".txt") == "text/plain"
+    # Plain CSV/text starting with "BM" (e.g. BMO bank statements) must not sniff as BMP.
+    assert _sniff(b"BMO,Compte,Solde\n2026-04-01,Courant,1000.00\n", ".csv") == "text/csv"
+    assert _sniff(b"BMO releve mensuel du compte\n", ".txt") == "text/plain"
+    assert _sniff(b"BM123456789012345678", ".bmp") is None
     # Active/dangerous formats remain rejected
     for blocked in (".html", ".htm", ".svg", ".docm", ".xlsm", ".pptm", ".exe", ".ps1", ".js"):
         assert blocked not in doc.ALLOWED_EXTENSIONS

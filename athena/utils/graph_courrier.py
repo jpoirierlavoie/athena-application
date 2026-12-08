@@ -734,6 +734,32 @@ def courrier_lister_enfants_onedrive(
     return [it for it in items if isinstance(it, dict)]
 
 
+def courrier_etat_session_onedrive(upload_url: str) -> Optional[int]:
+    """Query a pre-authenticated upload session URL for its next expected byte offset.
+
+    Returns ``None`` if the session expired/completed (HTTP 404/410) or reports no range.
+    """
+    validated_url = _validate_upload_url(upload_url)
+    response = _request_with_retry("GET", validated_url, headers={})
+    if response.status_code in (404, 410):
+        return None
+    if response.status_code != 200:
+        raise CourrierGraphError(
+            f"Échec de lecture de session OneDrive (HTTP {response.status_code}).",
+            status_code=response.status_code,
+        )
+    payload = _parse_json_object(response, "état session OneDrive")
+    ranges = payload.get("nextExpectedRanges")
+    if not isinstance(ranges, list) or not ranges or not isinstance(ranges[0], str):
+        return None
+    head = ranges[0].split("-", 1)[0].strip()
+    try:
+        offset = int(head)
+    except ValueError:
+        return None
+    return offset if offset >= 0 else None
+
+
 def courrier_televerser_tranche_onedrive(
     upload_url: str,
     chunk: bytes,

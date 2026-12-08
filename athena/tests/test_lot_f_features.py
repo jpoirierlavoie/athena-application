@@ -335,7 +335,7 @@ class FakeOneDrive:
             def json(self):
                 return self._body
 
-        # Upload session slice PUT
+        # Upload session status GET or slice PUT
         if path.startswith("/upload-session/"):
             sid = path.split("/")[-1]
             if sid in self.expired_sessions:
@@ -344,11 +344,15 @@ class FakeOneDrive:
             sess = self.sessions.get(sid)
             if not sess:
                 return _Resp(404)
+            if method == "GET":
+                return _Resp(200, {"nextExpectedRanges": [f"{len(sess['buf'])}-"]})
             chunk = raw_bytes or b""
             cr = (headers or {}).get("Content-Range", "")
             m = re.match(r"bytes (\d+)-(\d+)/(\d+)", cr)
             if m:
                 start_b = int(m.group(1))
+                if start_b < len(sess["buf"]):
+                    return _Resp(416)
                 assert start_b == len(sess["buf"]), f"gap {start_b} != {len(sess['buf'])}"
             sess["buf"].extend(chunk)
             if m and int(m.group(2)) + 1 == int(m.group(3)):
@@ -2048,4 +2052,158 @@ def test_miroir_onedrive_fail_closed_hash_409_session_rename_and_logging(onedriv
     assert all(k in sweep for k in ("dossiers", "docs", "templates", "receipts", "statements", "errors"))
     sweep_logs = [kw for ev, kw in captured_logs if ev == "miroir_onedrive_sweep"]
     assert sweep_logs and all(k in sweep_logs[-1] for k in ("dossiers", "docs", "templates", "receipts", "statements", "errors"))
+
+
+def test_miroir_review_hardening_collisions_tombstones_resume_and_path_budget(onedrive_env, monkeypatch):
+    fake_db, bucket, od = onedrive_env
+    _seed_dossier(fake_db, dossier_id="d1", file_number="2026-001")
+
+    # 1) Accounting accounts sharing first 60 chars get distinct dirs & rename reconciles via PATCH
+    shared_prefix = "Compte Fidéicommis Immobilier Commercial Poirier Lavoie Inc "
+    fake_db.collection("trust_accounts").document("acc-t1").set(
+        {"id": "acc-t1", "name": f"{shared_prefix} CAD", "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+    )
+    fake_db.collection("trust_accounts").document("acc-t2").set(
+        {"id": "acc-t2", "name": f"{shared_prefix} USD", "created_at": datetime(2026, 1, 2, tzinfo=timezone.utc)}
+    )
+    for tx_id, acct_id in (("tx-1", "acc-t1"), ("tx-2", "acc-t2")):
+        p = f"users/{UID}/fideicommis/{tx_id}/recu.pdf"
+        bucket.put(p, f"%PDF-1.4\n{tx_id}".encode(), content_type="application/pdf")
+        fake_db.collection("trust_transactions").document(tx_id).set(
+            {
+                "id": tx_id,
+                "account_id": acct_id,
+                "date": datetime(2026, 5, 1, tzinfo=timezone.utc),
+                "sequence": 1,
+                "receipt_storage_path": p,
+                "receipt_filename": "recu.pdf",
+                "receipt_file_type": "application/pdf",
+            }
+        )
+    assert miroir_onedrive.handle_event({"action": "sync_receipt", "register": "trust", "tx_id": "tx-1"})["outcome"] == "uploaded"
+    assert miroir_onedrive.handle_event({"action": "sync_receipt", "register": "trust", "tx_id": "tx-2"})["outcome"] == "uploaded"
+    rec1 = fake_db.collection("onedrive_miroir").document("receipt:trust:tx-1").get().to_dict()
+    rec2 = fake_db.collection("onedrive_miroir").document("receipt:trust:tx-2").get().to_dict()
+    assert rec1["parent_id"] != rec2["parent_id"]
+    assert "(acc-t2)" in od.path_of(rec2["onedrive_item_id"])
+
+    fake_db.collection("trust_accounts").document("acc-t2").update({"name": "Compte USD Distinct"})
+    assert miroir_onedrive.handle_event({"action": "sync_receipt", "register": "trust", "tx_id": "tx-2"})["outcome"] == "unchanged"
+    assert "Compte USD Distinct" in od.path_of(rec2["onedrive_item_id"])
+
+    # 2) Sibling folders sharing first 60 chars + 5 nested 60-char levels keep total path <= 180 chars
+    f_sib1, _ = folder_model.create_folder("d1", f"{shared_prefix} Alpha")
+    f_sib2, _ = folder_model.create_folder("d1", f"{shared_prefix} Beta")
+    miroir_onedrive.handle_event({"action": "sync_dossier_tree", "dossier_id": "d1"})
+    mf1 = fake_db.collection("onedrive_miroir").document(f"folder:{f_sib1['id']}").get().to_dict()
+    mf2 = fake_db.collection("onedrive_miroir").document(f"folder:{f_sib2['id']}").get().to_dict()
+    assert mf1["onedrive_item_id"] != mf2["onedrive_item_id"]
+    assert f"({f_sib2['id'][:8]})" in od.path_of(mf2["onedrive_item_id"])
+
+    parent_id = None
+    for depth in range(5):
+        sub_f, sub_errs = folder_model.create_folder("d1", f"{shared_prefix} N{depth}", parent_folder_id=parent_id)
+        assert not sub_errs
+        parent_id = sub_f["id"]
+    deep_doc, derrs = doc_model.upload_document(
+        "d1",
+        "2026-001",
+        io.BytesIO(b"%PDF-1.4\ndeep"),
+        "deep.pdf",
+        13,
+        {"display_name": "Document Très Long Dans Une Profondeur Maximale", "category": "pièce", "folder_id": parent_id},
+        UID,
+    )
+    assert not derrs
+    assert miroir_onedrive.handle_event({"action": "sync_document", "document_id": deep_doc["id"]})["outcome"] == "uploaded"
+    deep_path = od.path_of(fake_db.collection("onedrive_miroir").document(f"doc:{deep_doc['id']}").get().to_dict()["onedrive_item_id"])
+    assert len(deep_path) <= miroir_onedrive.MAX_RELATIVE_PATH_CHARS
+    assert deep_path.endswith(".pdf")
+
+    with pytest.raises(ValueError):
+        miroir_onedrive._fit_relative_path(["A" * 180], "test.pdf")
+
+    # 3) Recreated deterministic folder cancels stale tombstone in cron; survivor error defers container delete
+    det_report, _ = folder_model.ensure_default_tree("d1")
+    travaux_fid = det_report.resolved["interne"]["id"]
+    miroir_onedrive.handle_event({"action": "sync_dossier_tree", "dossier_id": "d1"})
+    travaux_rec = fake_db.collection("onedrive_miroir").document(f"folder:{travaux_fid}").get().to_dict()
+    travaux_od_id = travaux_rec["onedrive_item_id"]
+    assert travaux_od_id in od.items
+    fake_db.collection("onedrive_miroir").document(f"folder:{travaux_fid}").set(
+        {"pending_delete": True},
+        merge=True,
+    )
+    sw_recreate = miroir_onedrive.executer_rattrapage_cron()
+    assert sw_recreate["errors"] == 0
+    assert travaux_od_id in od.items
+    live_det_rec = fake_db.collection("onedrive_miroir").document(f"folder:{travaux_fid}").get().to_dict()
+    assert live_det_rec["pending_delete"] is False
+
+    f_del_fail = fake_db.collection("onedrive_miroir").document("folder:deleted-with-survivor-err")
+    od_surv_id = od.mkdir_path("Dossiers/Actifs/2026-001/KeepMe")["id"]
+    f_del_fail.set({"entity_type": "folder", "entity_id": "deleted-with-survivor-err", "onedrive_item_id": od_surv_id, "pending_delete": True})
+    bad_doc_path = f"users/{UID}/dossiers/d1/documents/missing.pdf"
+    fake_db.collection("documents").document("doc-missing-blob").set(
+        {"id": "doc-missing-blob", "dossier_id": "d1", "storage_path": bad_doc_path, "display_name": "Missing", "updated_at": datetime.now(timezone.utc) + timedelta(minutes=5)}
+    )
+    sw_err = miroir_onedrive.executer_rattrapage_cron()
+    assert sw_err["errors"] >= 1
+    assert od_surv_id in od.items
+    assert f_del_fail.get().to_dict()["pending_delete"] is True
+    fake_db.collection("documents").document("doc-missing-blob").delete()
+    f_del_fail.delete()
+    od.items.pop(od_surv_id, None)
+
+    # 4) Stale next_offset reconciles via nextExpectedRanges and 416 restarts cleanly
+    monkeypatch.setattr(graph_courrier, "ONEDRIVE_SIMPLE_MAX_BYTES", 100)
+    monkeypatch.setattr(graph_courrier, "ONEDRIVE_UPLOAD_CHUNK_BYTES", 64)
+    stale_bytes = b"%PDF-1.4\n" + (b"R" * 180)
+    d_stale, _ = doc_model.upload_document(
+        "d1", "2026-001", io.BytesIO(stale_bytes), "stale.pdf", len(stale_bytes),
+        {"display_name": "Reprise Range", "category": "procédure"}, UID,
+    )
+    calls = {"n": 0}
+    orig_tranche = graph_courrier.courrier_televerser_tranche_onedrive
+    monkeypatch.setattr(
+        graph_courrier,
+        "courrier_televerser_tranche_onedrive",
+        lambda u, c, *, start, total: (calls.__setitem__("n", calls["n"] + 1) or orig_tranche(u, c, start=start, total=total)),
+    )
+    miroir_onedrive.executer_rattrapage_cron(
+        budget_seconds=10.0, clock=lambda: 100.0 if calls["n"] >= 1 else 0.0
+    )
+    monkeypatch.setattr(graph_courrier, "courrier_televerser_tranche_onedrive", orig_tranche)
+    rec_stale = fake_db.collection("onedrive_miroir").document(f"doc:{d_stale['id']}").get().to_dict()
+    sid = rec_stale["pending_upload"]["upload_url"].split("/")[-1]
+    # Advance server buffer as if chunk 2 succeeded before Firestore saved next_offset=64
+    od.sessions[sid]["buf"].extend(stale_bytes[64:128])
+    sw_rec = miroir_onedrive.executer_rattrapage_cron()
+    assert sw_rec["errors"] == 0
+    done_rec = fake_db.collection("onedrive_miroir").document(f"doc:{d_stale['id']}").get().to_dict()
+    assert done_rec["has_pending_upload"] is False
+    assert od.blobs[done_rec["onedrive_item_id"]] == stale_bytes
+
+    # Force a 416 during PUT on resume -> clears pending_upload and restarts cleanly
+    stale_416 = b"%PDF-1.4\n" + (b"S" * 180)
+    d_416, _ = doc_model.upload_document(
+        "d1", "2026-001", io.BytesIO(stale_416), "stale416.pdf", len(stale_416),
+        {"display_name": "Reprise 416", "category": "procédure"}, UID,
+    )
+    calls["n"] = 0
+    monkeypatch.setattr(
+        graph_courrier,
+        "courrier_televerser_tranche_onedrive",
+        lambda u, c, *, start, total: (calls.__setitem__("n", calls["n"] + 1) or orig_tranche(u, c, start=start, total=total)),
+    )
+    miroir_onedrive.executer_rattrapage_cron(
+        budget_seconds=10.0, clock=lambda: 100.0 if calls["n"] >= 1 else 0.0
+    )
+    monkeypatch.setattr(graph_courrier, "courrier_televerser_tranche_onedrive", orig_tranche)
+    monkeypatch.setattr(graph_courrier, "courrier_etat_session_onedrive", lambda _u: 32)
+    sw_416 = miroir_onedrive.executer_rattrapage_cron()
+    assert sw_416["errors"] == 0
+    done_416 = fake_db.collection("onedrive_miroir").document(f"doc:{d_416['id']}").get().to_dict()
+    assert done_416["has_pending_upload"] is False
+    assert od.blobs[done_416["onedrive_item_id"]] == stale_416
 

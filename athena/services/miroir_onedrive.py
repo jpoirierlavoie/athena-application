@@ -50,6 +50,7 @@ from client.config import TASKS_LOCATION
 from config import Config
 from firebase_admin import storage
 from google.cloud.firestore_v1 import FieldFilter
+from google.cloud.firestore_v1.field_path import FieldPath
 from models import db
 from utils import graph_courrier
 from utils.logging_setup import log_onedrive_mirror_event, sanitize_log_value
@@ -93,6 +94,11 @@ SYNC_TIME_BUDGET_SECONDS = 42.0
 MAX_MIRROR_BYTES = 200 * 1024 * 1024  # 200 MiB safety ceiling
 MAX_RELATIVE_PATH_CHARS = 180
 _MAX_FOLDER_SEGMENT_CHARS = 60
+_MAX_DOSSIER_ROOT_CHARS = 40
+_MAX_FOLDER_DEPTH = 5
+_MIN_FILENAME_BUDGET = 26
+_MIN_SUBFOLDER_SLOT = 16
+_BOOTSTRAP_PAGE_SIZE = 100
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
@@ -297,11 +303,50 @@ def _safe_od_segment(raw: str, fallback: str = "element") -> str:
     return cleaned or fallback
 
 
-def _safe_folder_segment(raw: str, fallback: str = "Dossier") -> str:
+def _safe_folder_segment(
+    raw: str,
+    fallback: str = "Dossier",
+    *,
+    max_chars: int = _MAX_FOLDER_SEGMENT_CHARS,
+) -> str:
     cleaned = _safe_od_segment(raw, fallback)
-    if len(cleaned) > _MAX_FOLDER_SEGMENT_CHARS:
-        cleaned = cleaned[:_MAX_FOLDER_SEGMENT_CHARS].rstrip(" .") or fallback
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip(" .") or fallback
     return cleaned
+
+
+def _disambiguate_folder_segment(
+    raw: str,
+    entity_id: str,
+    *,
+    max_chars: int = _MAX_FOLDER_SEGMENT_CHARS,
+    fallback: str = "Dossier",
+) -> str:
+    suffix = _collision_suffix_for(entity_id)
+    base = _safe_od_segment(raw, fallback)
+    if base.endswith(suffix) and len(base) <= max_chars:
+        return base
+    stem_budget = max(1, max_chars - len(suffix))
+    trimmed = (
+        base[:stem_budget].rstrip(" .")
+        or base[:stem_budget]
+        or fallback[:stem_budget]
+        or "d"
+    )
+    return f"{trimmed}{suffix}"
+
+
+def _folder_segment_budget(parent_dir_segments: Sequence[str], depth_idx: int) -> int:
+    """Compute safe max folder segment length so 5 nested levels still fit in 180 chars."""
+    parent_overhead = sum(len(s) + 1 for s in parent_dir_segments if s)
+    hard_avail = MAX_RELATIVE_PATH_CHARS - parent_overhead - 1 - _MIN_FILENAME_BUDGET
+    if hard_avail < 12:
+        raise ValueError(
+            "Profondeur de dossiers incompatible avec la limite SharePoint de 180 caractères."
+        )
+    remaining_levels = max(0, _MAX_FOLDER_DEPTH - depth_idx)
+    raw_budget = hard_avail - remaining_levels * _MIN_SUBFOLDER_SLOT
+    return min(_MAX_FOLDER_SEGMENT_CHARS, max(min(15, hard_avail), raw_budget))
 
 
 def _clean_filename(
@@ -347,7 +392,7 @@ def _fit_relative_path(
     fixed_tail = f"{collision_suffix}{dot_ext}"
     avail_stem = max_rel_chars - dir_overhead - len(fixed_tail)
     if avail_stem < 1:
-        avail_stem = 1
+        raise ValueError("Chemin relatif SharePoint dépasse la limite de 180 caractères.")
 
     if len(stem) > avail_stem:
         trimmed = stem[:avail_stem].rstrip(" .")
@@ -453,13 +498,20 @@ def _same_effective_name(
     entity_id: str,
     *,
     dir_segments: Sequence[str] = (),
+    is_folder: bool = False,
+    max_segment_chars: int = _MAX_FOLDER_SEGMENT_CHARS,
 ) -> bool:
     """True if *current_name* already satisfies *target_name* (or its blocked fallback)."""
     if current_name == target_name:
         return True
-    fallback_name = _disambiguate_filename(
-        target_name, entity_id, dir_segments=dir_segments
-    )
+    if is_folder:
+        fallback_name = _disambiguate_folder_segment(
+            target_name, entity_id, max_chars=max_segment_chars
+        )
+    else:
+        fallback_name = _disambiguate_filename(
+            target_name, entity_id, dir_segments=dir_segments
+        )
     if current_name == fallback_name:
         return session._get_child_by_path(parent_id, target_name) is not None
     return False
@@ -485,6 +537,8 @@ class _MirrorSession:
         self._dossier_folder_names: dict[tuple[str, str], str] = {}
         self._sibling_docs_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._account_names: dict[tuple[str, str], str] = {}
+        self._register_accounts_cache: dict[str, list[dict[str, Any]]] = {}
+        self._account_dir_cache: dict[tuple[str, str, str], tuple[dict[str, Any], str]] = {}
 
     def invalidate_children(self, parent_id: str) -> None:
         if parent_id:
@@ -593,7 +647,9 @@ class _MirrorSession:
             raise ValueError("Dossier sans identifiant ou numéro.")
 
         bucket_dir = self.dossier_status_bucket(dossier)
-        clean_desired = _safe_od_segment(file_number, dossier_id[:8])
+        clean_desired = _safe_folder_segment(
+            file_number, dossier_id[:8], max_chars=_MAX_DOSSIER_ROOT_CHARS
+        )
         cached = self._dossier_root_cache.get(dossier_id)
         if cached is not None:
             cached_parent = _item_parent_id(cached)
@@ -619,6 +675,8 @@ class _MirrorSession:
                         target_parent_id=target_parent_id,
                         target_name=clean_desired,
                         fallback_disambig_id=dossier_id,
+                        is_folder=True,
+                        max_segment_chars=_MAX_DOSSIER_ROOT_CHARS,
                     )
                     if moved is not None and moved.get("id"):
                         od_item = moved
@@ -669,20 +727,159 @@ class _MirrorSession:
         od_item, _outcome = self.ensure_dossier_root_with_outcome(dossier)
         return od_item
 
+    def _list_register_accounts(self, register: str) -> list[dict[str, Any]]:
+        if register not in self._register_accounts_cache:
+            col = "trust_accounts" if register == "trust" else "admin_accounts"
+            rows = []
+            for snap in db.collection(col).stream():
+                data = snap.to_dict() or {}
+                rows.append({**data, "id": str(data.get("id") or snap.id)})
+            self._register_accounts_cache[register] = rows
+        return self._register_accounts_cache[register]
+
     def account_name(self, register: str, account_id: str) -> str:
         key = (register, account_id)
         if key in self._account_names:
             return self._account_names[key]
-        col = "trust_accounts" if register == "trust" else "admin_accounts"
-        name = account_id
-        if account_id:
-            snap = db.collection(col).document(account_id).get()
-            if snap.exists:
-                data = snap.to_dict() or {}
-                name = str(data.get("name") or account_id)
-        clean = _safe_folder_segment(name, account_id or "Compte")
-        self._account_names[key] = clean
-        return clean
+        accounts = self._list_register_accounts(register)
+        by_id = {a["id"]: a for a in accounts}
+        raw_name = str((by_id.get(account_id) or {}).get("name") or account_id)
+        base = _safe_folder_segment(raw_name, account_id or "Compte")
+        if not account_id:
+            self._account_names[key] = base
+            return base
+        colliding = [
+            a
+            for a in accounts
+            if _safe_folder_segment(str(a.get("name") or a["id"]), a["id"] or "Compte").casefold()
+            == base.casefold()
+        ]
+        if len(colliding) > 1:
+            colliding.sort(key=lambda a: (_utc_datetime(a.get("created_at")), str(a.get("id") or "")))
+            for idx, acct in enumerate(colliding):
+                if acct["id"] == account_id and idx > 0:
+                    base = _disambiguate_folder_segment(raw_name, account_id, fallback="Compte")
+                    break
+        self._account_names[key] = base
+        return base
+
+    def ensure_account_subpath(
+        self,
+        register: str,
+        kind_dir: str,
+        account_id: str,
+        leaf_dir: str,
+    ) -> tuple[dict[str, Any], list[str]]:
+        reg_dir = ADMIN_DIR if register == "admin" else TRUST_DIR
+        kind_parent, prefix_segs = self.ensure_cabinet_subpath([COMPTABILITE_DIR, reg_dir, kind_dir])
+        parent_id = str(kind_parent["id"])
+        desired_name = self.account_name(register, account_id)
+        acct_cache_key = (register, kind_dir, account_id)
+        acct_item: Optional[dict[str, Any]] = None
+
+        cached_pair = self._account_dir_cache.get(acct_cache_key)
+        if cached_pair is not None:
+            cached_item, _cached_name = cached_pair
+            if (
+                _item_parent_id(cached_item) == parent_id
+                and _same_effective_name(
+                    self,
+                    parent_id,
+                    desired_name,
+                    str(cached_item.get("name") or ""),
+                    account_id or "Compte",
+                    is_folder=True,
+                )
+            ):
+                acct_item = cached_item
+
+        if acct_item is None:
+            acct_key = _item_key("account_dir", register, kind_dir, account_id or "default")
+            rec = _get_mirror_record(acct_key)
+            if rec and rec.get("onedrive_item_id") and not rec.get("pending_delete"):
+                od_id = str(rec["onedrive_item_id"])
+                if not _item_owned_by_other_mirror(
+                    od_id, current_key=acct_key, entity_type="account_dir"
+                ):
+                    existing_od = self._get_item_by_id(od_id)
+                    if existing_od is not None and isinstance(existing_od.get("folder"), dict):
+                        cur_parent = _item_parent_id(existing_od)
+                        cur_name = str(existing_od.get("name") or "")
+                        moved_flag = False
+                        if cur_parent != parent_id or not _same_effective_name(
+                            self,
+                            parent_id,
+                            desired_name,
+                            cur_name,
+                            account_id or "Compte",
+                            is_folder=True,
+                        ):
+                            updated = _move_or_rename_item(
+                                self,
+                                item_id=od_id,
+                                target_parent_id=parent_id,
+                                target_name=desired_name,
+                                fallback_disambig_id=account_id or "Compte",
+                                is_folder=True,
+                            )
+                            if updated is not None and updated.get("id"):
+                                existing_od = updated
+                                self.invalidate_children(parent_id)
+                                self.invalidate_children(cur_parent)
+                                moved_flag = True
+                        acct_item = existing_od
+                        actual_name = str(acct_item.get("name") or desired_name)
+                        if (
+                            moved_flag
+                            or rec.get("parent_id") != (_item_parent_id(acct_item) or parent_id)
+                            or rec.get("name") != actual_name
+                        ):
+                            _save_mirror_record(
+                                acct_key,
+                                entity_type="account_dir",
+                                entity_id=account_id,
+                                register=register,
+                                kind_dir=kind_dir,
+                                onedrive_item_id=str(acct_item["id"]),
+                                parent_id=_item_parent_id(acct_item) or parent_id,
+                                name=actual_name,
+                                pending_delete=False,
+                            )
+
+            if acct_item is None:
+                acct_item, created_flag = graph_courrier.courrier_creer_dossier_onedrive(
+                    parent_id, desired_name, drive_id=self.drive_id
+                )
+                if not created_flag and _item_owned_by_other_mirror(
+                    str(acct_item["id"]), current_key=acct_key, entity_type="account_dir"
+                ):
+                    alt_name = _disambiguate_folder_segment(
+                        desired_name, account_id or "Compte", fallback="Compte"
+                    )
+                    acct_item, _ = graph_courrier.courrier_creer_dossier_onedrive(
+                        parent_id, alt_name, drive_id=self.drive_id
+                    )
+                self.invalidate_children(parent_id)
+                _save_mirror_record(
+                    acct_key,
+                    entity_type="account_dir",
+                    entity_id=account_id,
+                    register=register,
+                    kind_dir=kind_dir,
+                    onedrive_item_id=str(acct_item["id"]),
+                    parent_id=parent_id,
+                    name=str(acct_item.get("name") or desired_name),
+                    pending_delete=False,
+                )
+            self._account_dir_cache[acct_cache_key] = (
+                acct_item,
+                str(acct_item.get("name") or desired_name),
+            )
+
+        acct_seg = str(acct_item.get("name") or desired_name)
+        clean_leaf = _safe_folder_segment(leaf_dir, "Sous-dossier")
+        leaf_item = self.ensure_child_folder(str(acct_item["id"]), clean_leaf)
+        return leaf_item, [*prefix_segs, acct_seg, str(leaf_item.get("name") or clean_leaf)]
 
     def list_sibling_documents(
         self, dossier_id: str, folder_id: Optional[str]
@@ -1070,24 +1267,29 @@ def _sync_large_blob(
             dir_segments=dir_segments,
         ):
             try:
-                item, outcome, qxh = _stream_upload_chunks(
-                    blob=blob,
-                    size=size,
-                    generation=generation,
-                    storage_path=storage_path,
-                    upload_url=str(pu["upload_url"]),
-                    start_offset=int(pu["next_offset"]),
-                    session_name=str(pu["target_name"]),
-                    parent_id=parent_id,
-                    conflict_behavior=str(pu.get("conflict_behavior") or "fail"),
-                    mirror_key=mirror_key,
-                    record_meta=record_meta,
-                    deadline=deadline,
-                    clock=clock,
-                )
-                return item, outcome, qxh, None
+                upload_url = str(pu["upload_url"])
+                remote_offset = graph_courrier.courrier_etat_session_onedrive(upload_url)
+                if remote_offset is None or remote_offset <= 0 or remote_offset >= size:
+                    _clear_pending_upload(record, mirror_key)
+                else:
+                    item, outcome, qxh = _stream_upload_chunks(
+                        blob=blob,
+                        size=size,
+                        generation=generation,
+                        storage_path=storage_path,
+                        upload_url=upload_url,
+                        start_offset=remote_offset,
+                        session_name=str(pu["target_name"]),
+                        parent_id=parent_id,
+                        conflict_behavior=str(pu.get("conflict_behavior") or "fail"),
+                        mirror_key=mirror_key,
+                        record_meta=record_meta,
+                        deadline=deadline,
+                        clock=clock,
+                    )
+                    return item, outcome, qxh, None
             except graph_courrier.CourrierGraphError as exc:
-                if exc.status_code not in (404, 410):
+                if exc.status_code not in (404, 410, 416):
                     raise
                 _clear_pending_upload(record, mirror_key)
         else:
@@ -1331,6 +1533,8 @@ def _move_or_rename_item(
     target_name: str,
     fallback_disambig_id: str,
     dir_segments: Sequence[str] = (),
+    is_folder: bool = False,
+    max_segment_chars: int = _MAX_FOLDER_SEGMENT_CHARS,
 ) -> Optional[dict[str, Any]]:
     try:
         return graph_courrier.courrier_mettre_a_jour_element_onedrive(
@@ -1342,9 +1546,14 @@ def _move_or_rename_item(
     except graph_courrier.CourrierGraphError as exc:
         if exc.reason != "conflict":
             raise
-        alt_name = _disambiguate_filename(
-            target_name, fallback_disambig_id, dir_segments=dir_segments
-        )
+        if is_folder:
+            alt_name = _disambiguate_folder_segment(
+                target_name, fallback_disambig_id, max_chars=max_segment_chars
+            )
+        else:
+            alt_name = _disambiguate_filename(
+                target_name, fallback_disambig_id, dir_segments=dir_segments
+            )
         return graph_courrier.courrier_mettre_a_jour_element_onedrive(
             item_id,
             drive_id=session.drive_id,
@@ -1405,11 +1614,22 @@ def _folder_chain_segments(
     chain.reverse()
 
     current_parent = dossier_root
-    for f in chain:
+    for idx, f in enumerate(chain, start=1):
         current_parent, _ = _sync_single_folder_with_outcome(
-            session, dossier_id, f, current_parent
+            session,
+            dossier_id,
+            f,
+            current_parent,
+            folders_by_id=folders_by_id,
+            parent_dir_segments=dir_segments,
+            depth_idx=idx,
         )
-        dir_segments.append(str(current_parent.get("name") or _safe_folder_segment(str(f.get("name") or ""), f["id"][:8])))
+        dir_segments.append(
+            str(
+                current_parent.get("name")
+                or _safe_folder_segment(str(f.get("name") or ""), f["id"][:8])
+            )
+        )
     return current_parent, dir_segments
 
 
@@ -1427,21 +1647,69 @@ def _sync_folder_chain(
     return item
 
 
+def _resolve_folder_target_name(
+    folder: dict[str, Any],
+    folders_by_id: dict[str, dict[str, Any]],
+    seg_budget: int,
+) -> str:
+    fid = str(folder["id"])
+    raw_name = str(folder.get("name") or "")
+    base = _safe_folder_segment(raw_name, fid[:8], max_chars=seg_budget)
+    parent_key = folder.get("parent_folder_id") or ""
+    colliding = [
+        s
+        for s in folders_by_id.values()
+        if (s.get("parent_folder_id") or "") == parent_key
+        and _safe_folder_segment(
+            str(s.get("name") or ""), str(s["id"])[:8], max_chars=seg_budget
+        ).casefold()
+        == base.casefold()
+    ]
+    if len(colliding) <= 1:
+        return base
+    colliding.sort(key=lambda s: (_utc_datetime(s.get("created_at")), str(s.get("id") or "")))
+    for idx, sib in enumerate(colliding):
+        if str(sib.get("id") or "") == fid:
+            if idx == 0:
+                return base
+            return _disambiguate_folder_segment(raw_name, fid, max_chars=seg_budget)
+    return base
+
+
 def _sync_single_folder_with_outcome(
     session: _MirrorSession,
     dossier_id: str,
     folder: dict[str, Any],
     parent_od_item: dict[str, Any],
+    *,
+    folders_by_id: Optional[dict[str, dict[str, Any]]] = None,
+    parent_dir_segments: Sequence[str] = (),
+    depth_idx: int = 1,
 ) -> tuple[dict[str, Any], str]:
     fid = str(folder["id"])
     parent_od_id = str(parent_od_item["id"])
-    clean_name = _safe_folder_segment(str(folder.get("name") or ""), fid[:8])
+    seg_budget = (
+        _folder_segment_budget(parent_dir_segments, depth_idx)
+        if parent_dir_segments
+        else _MAX_FOLDER_SEGMENT_CHARS
+    )
+    clean_name = (
+        _resolve_folder_target_name(folder, folders_by_id, seg_budget)
+        if folders_by_id is not None
+        else _safe_folder_segment(str(folder.get("name") or ""), fid[:8], max_chars=seg_budget)
+    )
     cached = session._dossier_folder_cache.get((dossier_id, fid))
     if (
         cached is not None
         and _item_parent_id(cached) == parent_od_id
         and _same_effective_name(
-            session, parent_od_id, clean_name, str(cached.get("name") or ""), fid
+            session,
+            parent_od_id,
+            clean_name,
+            str(cached.get("name") or ""),
+            fid,
+            is_folder=True,
+            max_segment_chars=seg_budget,
         )
     ):
         return cached, "unchanged"
@@ -1449,49 +1717,76 @@ def _sync_single_folder_with_outcome(
     mirror_key = _item_key("folder", fid)
     record = _get_mirror_record(mirror_key)
 
-    if record and record.get("onedrive_item_id") and not record.get("pending_delete"):
+    if record and record.get("onedrive_item_id"):
         od_id = str(record["onedrive_item_id"])
-        od_item = session._get_item_by_id(od_id)
-        if od_item is not None and isinstance(od_item.get("folder"), dict):
-            cur_parent = _item_parent_id(od_item)
-            cur_name = str(od_item.get("name") or "")
-            outcome = "unchanged"
-            if cur_parent != parent_od_id or not _same_effective_name(
-                session, parent_od_id, clean_name, cur_name, fid
-            ):
-                updated = _move_or_rename_item(
+        if not _item_owned_by_other_mirror(od_id, current_key=mirror_key, entity_type="folder"):
+            od_item = session._get_item_by_id(od_id)
+            if od_item is not None and isinstance(od_item.get("folder"), dict):
+                cur_parent = _item_parent_id(od_item)
+                cur_name = str(od_item.get("name") or "")
+                outcome = "unchanged"
+                if cur_parent != parent_od_id or not _same_effective_name(
                     session,
-                    item_id=od_id,
-                    target_parent_id=parent_od_id,
-                    target_name=clean_name,
-                    fallback_disambig_id=fid,
-                )
-                if updated is not None:
-                    od_item = updated
-                    session.invalidate_children(parent_od_id)
-                    session.invalidate_children(cur_parent)
-                    outcome = "updated"
-            if (
-                outcome != "unchanged"
-                or record.get("parent_id") != (_item_parent_id(od_item) or parent_od_id)
-                or record.get("name") != str(od_item.get("name") or clean_name)
-            ):
-                _save_mirror_record(
-                    mirror_key,
-                    entity_type="folder",
-                    entity_id=fid,
-                    dossier_id=dossier_id,
-                    onedrive_item_id=str(od_item["id"]),
-                    parent_id=_item_parent_id(od_item) or parent_od_id,
-                    name=str(od_item.get("name") or clean_name),
-                    pending_delete=False,
-                )
-            session._dossier_folder_cache[(dossier_id, fid)] = od_item
-            return od_item, outcome
+                    parent_od_id,
+                    clean_name,
+                    cur_name,
+                    fid,
+                    is_folder=True,
+                    max_segment_chars=seg_budget,
+                ):
+                    updated = _move_or_rename_item(
+                        session,
+                        item_id=od_id,
+                        target_parent_id=parent_od_id,
+                        target_name=clean_name,
+                        fallback_disambig_id=fid,
+                        is_folder=True,
+                        max_segment_chars=seg_budget,
+                    )
+                    if updated is not None:
+                        od_item = updated
+                        session.invalidate_children(parent_od_id)
+                        session.invalidate_children(cur_parent)
+                        outcome = "updated"
+                if (
+                    outcome != "unchanged"
+                    or bool(record.get("pending_delete"))
+                    or record.get("parent_id") != (_item_parent_id(od_item) or parent_od_id)
+                    or record.get("name") != str(od_item.get("name") or clean_name)
+                ):
+                    _save_mirror_record(
+                        mirror_key,
+                        entity_type="folder",
+                        entity_id=fid,
+                        dossier_id=dossier_id,
+                        onedrive_item_id=str(od_item["id"]),
+                        parent_id=_item_parent_id(od_item) or parent_od_id,
+                        name=str(od_item.get("name") or clean_name),
+                        pending_delete=False,
+                    )
+                session._dossier_folder_cache[(dossier_id, fid)] = od_item
+                return od_item, outcome
 
     created, created_flag = graph_courrier.courrier_creer_dossier_onedrive(
         parent_od_id, clean_name, drive_id=session.drive_id
     )
+    if not created_flag and _item_owned_by_other_mirror(
+        str(created["id"]), current_key=mirror_key, entity_type="folder"
+    ):
+        alt_name = _disambiguate_folder_segment(
+            str(folder.get("name") or ""), fid, max_chars=seg_budget
+        )
+        created, _ = graph_courrier.courrier_creer_dossier_onedrive(
+            parent_od_id, alt_name, drive_id=session.drive_id
+        )
+        if _item_owned_by_other_mirror(
+            str(created["id"]), current_key=mirror_key, entity_type="folder"
+        ):
+            raise graph_courrier.CourrierGraphError(
+                "Conflit de dossier SharePoint entre deux dossiers Athéna.",
+                status_code=409,
+                reason="conflict",
+            )
     session.invalidate_children(parent_od_id)
     _save_mirror_record(
         mirror_key,
@@ -1964,14 +2259,12 @@ def _sync_receipt_internal(
         )
         return "skipped_excluded"
 
-    reg_dir = ADMIN_DIR if register == "admin" else TRUST_DIR
     account_id = str(tx.get("account_id") or "")
-    account_dir = session.account_name(register, account_id)
     tx_day = _utc_date(tx.get("date"))
     month_dir = tx_day.strftime("%Y-%m") if tx_day else "sans-date"
 
-    target_folder, dir_segments = session.ensure_cabinet_subpath(
-        [COMPTABILITE_DIR, reg_dir, RECEIPTS_DIR, account_dir, month_dir]
+    target_folder, dir_segments = session.ensure_account_subpath(
+        register, RECEIPTS_DIR, account_id, month_dir
     )
     target_parent_id = str(target_folder["id"])
     seq = tx.get("sequence")
@@ -2092,16 +2385,14 @@ def _sync_reconciliation_internal(
         )
         return "skipped_excluded"
 
-    reg_dir = ADMIN_DIR if register == "admin" else TRUST_DIR
     account_id = str(rec.get("account_id") or "")
-    account_dir = session.account_name(register, account_id)
     period_day = _utc_date(rec.get("period_end"))
     year_dir = period_day.strftime("%Y") if period_day else "sans-annee"
     day_stamp = period_day.strftime("%Y-%m-%d") if period_day else "sans-date"
     ext = _extension_from(storage_path, str(rec.get("statement_file_type") or "")) or ".pdf"
 
-    target_folder, dir_segments = session.ensure_cabinet_subpath(
-        [COMPTABILITE_DIR, reg_dir, STATEMENTS_DIR, account_dir, year_dir]
+    target_folder, dir_segments = session.ensure_account_subpath(
+        register, STATEMENTS_DIR, account_id, year_dir
     )
     target_parent_id = str(target_folder["id"])
     target_name = _fit_relative_path(
@@ -2365,6 +2656,10 @@ def _process_pending_delete_row(
     m_snap_id: str,
     m: dict[str, Any],
 ) -> str:
+    live_m = _get_mirror_record(m_snap_id)
+    if live_m is None or not live_m.get("pending_delete"):
+        return "unchanged"
+    m = live_m
     etype = str(m.get("entity_type") or "")
     eid = str(m.get("entity_id") or "")
     reg = str(m.get("register") or "")
@@ -2377,6 +2672,9 @@ def _process_pending_delete_row(
     if etype == "reconciliation" and eid and reg in ("admin", "trust"):
         return _delete_reconciliation_internal(session, reg, eid)
     if etype == "folder" and eid:
+        if db.collection("folders").document(eid).get().exists:
+            _save_mirror_record(m_snap_id, pending_delete=False)
+            return "unchanged"
         if m.get("onedrive_item_id"):
             graph_courrier.courrier_supprimer_element_onedrive(
                 str(m["onedrive_item_id"]), drive_id=session.drive_id
@@ -2384,6 +2682,9 @@ def _process_pending_delete_row(
         _delete_mirror_record(m_snap_id)
         return "deleted"
     if etype == "dossier" and eid:
+        if db.collection("dossiers").document(eid).get().exists:
+            _save_mirror_record(m_snap_id, pending_delete=False)
+            return "unchanged"
         return _delete_dossier_internal(session, eid, [])
     if m.get("onedrive_item_id"):
         graph_courrier.courrier_supprimer_element_onedrive(
@@ -2412,6 +2713,15 @@ def _delete_orphan_if_missing(
             return _delete_template_internal(session, eid)
     elif etype == "folder" and eid:
         if not db.collection("folders").document(eid).get().exists:
+            if m.get("onedrive_item_id"):
+                graph_courrier.courrier_supprimer_element_onedrive(
+                    str(m["onedrive_item_id"]), drive_id=session.drive_id
+                )
+            _delete_mirror_record(m_snap_id)
+            return "deleted"
+    elif etype == "account_dir" and eid and reg in ("admin", "trust"):
+        col = "admin_accounts" if reg == "admin" else "trust_accounts"
+        if not db.collection(col).document(eid).get().exists:
             if m.get("onedrive_item_id"):
                 graph_courrier.courrier_supprimer_element_onedrive(
                     str(m["onedrive_item_id"]), drive_id=session.drive_id
@@ -2587,41 +2897,57 @@ def executer_rattrapage_cron(
         if wm is None:
             boot_start = _coerce_ts(bootstrap_started.get(col_name)) or sweep_started_at
             bootstrap_started[col_name] = boot_start
-            boot_after = str(bootstrap_cursors.get(col_name) or "")
-            snaps = sorted(
-                (s for s in db.collection(col_name).stream() if s.id > boot_after),
-                key=lambda s: s.id,
-            )
+            col_ref = db.collection(col_name)
+            cur_after = str(bootstrap_cursors.get(col_name) or "")
             last_ok_id: Optional[str] = None
             had_error = False
             stopped_early = False
+            exhausted = False
 
-            for snap in snaps:
+            while True:
                 if _hit_cap():
                     stats["truncated"] = True
                     stopped_early = True
                     break
-                data = snap.to_dict() or {}
-                try:
-                    out = handler(snap.id, {**data, "id": data.get("id") or snap.id})
-                    if out in ("partial", "deferred"):
+                page_q = col_ref.order_by(FieldPath.document_id()).limit(_BOOTSTRAP_PAGE_SIZE)
+                if cur_after:
+                    page_q = page_q.start_after([col_ref.document(cur_after)])
+                page_snaps = list(page_q.stream())
+                if not page_snaps:
+                    exhausted = True
+                    break
+                for snap in page_snaps:
+                    if _hit_cap():
                         stats["truncated"] = True
                         stopped_early = True
                         break
-                    _tally(out, bucket=bucket)
-                    if not had_error:
-                        last_ok_id = snap.id
-                except Exception as exc:
-                    had_error = True
-                    stats["errors"] += 1
-                    logger.warning(
-                        "cron miroir_onedrive %s %s failed: %s",
-                        col_name,
-                        sanitize_log_value(snap.id),
-                        type(exc).__name__,
-                    )
+                    data = snap.to_dict() or {}
+                    try:
+                        out = handler(snap.id, {**data, "id": data.get("id") or snap.id})
+                        if out in ("partial", "deferred"):
+                            stats["truncated"] = True
+                            stopped_early = True
+                            break
+                        _tally(out, bucket=bucket)
+                        if not had_error:
+                            last_ok_id = snap.id
+                    except Exception as exc:
+                        had_error = True
+                        stats["errors"] += 1
+                        logger.warning(
+                            "cron miroir_onedrive %s %s failed: %s",
+                            col_name,
+                            sanitize_log_value(snap.id),
+                            type(exc).__name__,
+                        )
+                if stopped_early or had_error:
+                    break
+                cur_after = page_snaps[-1].id
+                if len(page_snaps) < _BOOTSTRAP_PAGE_SIZE:
+                    exhausted = True
+                    break
 
-            if stopped_early or had_error:
+            if stopped_early or had_error or not exhausted:
                 if last_ok_id is not None:
                     bootstrap_cursors[col_name] = last_ok_id
             else:
@@ -2708,8 +3034,8 @@ def executer_rattrapage_cron(
     _run_collection("admin_reconciliations", _make_statement_handler("admin"), bucket="statements")
     _run_collection("trust_reconciliations", _make_statement_handler("trust"), bucket="statements")
 
-    # 1b. Tombstoned folders/dossiers AFTER moved survivor documents synced out
-    if container_deletes and not stats["truncated"] and not _hit_cap():
+    # 1b. Tombstoned folders/dossiers AFTER moved survivor documents synced out cleanly
+    if container_deletes and not stats["truncated"] and stats["errors"] == 0 and not _hit_cap():
         # Folders deepest/id first, dossiers last
         container_deletes.sort(
             key=lambda pair: 1 if pair[1].get("entity_type") == "dossier" else 0
@@ -2728,40 +3054,66 @@ def executer_rattrapage_cron(
                     type(exc).__name__,
                 )
 
-    # 4. Bounded rolling orphan sweep (25 rows/run)
+    # 4. Bounded rolling orphan sweep (25 rows/run, server-side document-ID cursor)
     if not stats["truncated"] and not _hit_cap():
-        all_mirror_rows = sorted(
-            (
-                (snap.id, snap.to_dict() or {})
-                for snap in db.collection(MIROIR_COLLECTION).stream()
-                if snap.id != CURSOR_DOC_ID and not (snap.to_dict() or {}).get("pending_delete")
-            ),
-            key=lambda item: item[0],
-        )
-        after = [pair for pair in all_mirror_rows if pair[0] > orphan_cursor]
-        batch = after[:ORPHAN_SWEEP_BATCH] if after else all_mirror_rows[:ORPHAN_SWEEP_BATCH]
-        if batch:
-            last_checked = batch[-1][0]
-            has_more_after = any(pair[0] > last_checked for pair in all_mirror_rows)
-            orphan_cursor = last_checked if has_more_after else ""
-        else:
-            orphan_cursor = ""
+        miroir_ref = db.collection(MIROIR_COLLECTION)
+        fetch_limit = ORPHAN_SWEEP_BATCH + 2
 
-        for m_id, m_data in batch:
-            if _hit_cap():
-                stats["truncated"] = True
+        def _fetch_orphan_page(after_id: str) -> list[Any]:
+            q = miroir_ref.order_by(FieldPath.document_id()).limit(fetch_limit)
+            if after_id:
+                q = q.start_after([miroir_ref.document(after_id)])
+            return list(q.stream())
+
+        raw_page = _fetch_orphan_page(orphan_cursor)
+        if not raw_page and orphan_cursor:
+            raw_page = _fetch_orphan_page("")
+
+        candidates: list[tuple[str, dict[str, Any]]] = []
+        last_scanned_id = ""
+        more_after = len(raw_page) == fetch_limit
+        for snap in raw_page:
+            data = snap.to_dict() or {}
+            if snap.id == CURSOR_DOC_ID or data.get("pending_delete"):
+                last_scanned_id = snap.id
+                continue
+            if len(candidates) >= ORPHAN_SWEEP_BATCH:
+                more_after = True
                 break
-            try:
-                out = _delete_orphan_if_missing(session, m_id, m_data)
-                if out != "unchanged":
-                    _tally(out)
-            except Exception as exc:
-                stats["errors"] += 1
-                logger.warning(
-                    "cron miroir_onedrive orphan cleanup %s failed: %s",
-                    sanitize_log_value(m_id),
-                    type(exc).__name__,
-                )
+            candidates.append((snap.id, data))
+            last_scanned_id = snap.id
+        else:
+            if len(raw_page) < fetch_limit:
+                more_after = False
+
+        if not candidates:
+            orphan_cursor = last_scanned_id if more_after and last_scanned_id else ""
+        else:
+            processed_last_id = ""
+            stopped_orphan = False
+            for m_id, m_data in candidates:
+                if _hit_cap():
+                    stats["truncated"] = True
+                    stopped_orphan = True
+                    break
+                processed_last_id = m_id
+                try:
+                    out = _delete_orphan_if_missing(session, m_id, m_data)
+                    if out != "unchanged":
+                        _tally(out)
+                except Exception as exc:
+                    stats["errors"] += 1
+                    logger.warning(
+                        "cron miroir_onedrive orphan cleanup %s failed: %s",
+                        sanitize_log_value(m_id),
+                        type(exc).__name__,
+                    )
+            if stopped_orphan:
+                orphan_cursor = processed_last_id or orphan_cursor
+            elif more_after:
+                orphan_cursor = processed_last_id
+            else:
+                orphan_cursor = ""
 
     _save_sync_cursor(watermarks, orphan_cursor, bootstrap_cursors, bootstrap_started)
 
