@@ -70,8 +70,8 @@ def _arr(items: dict, description: str = "") -> dict:
 # docstring); tests/test_mcp_disclosure.py checks every role-bearing
 # description names each of them.
 _SYSTEM_ROLES = (
-    "« mandat » | « factures » | « debourses » | « interne » | « projets » "
-    "| « autres » | « portail »"
+    "« mandat » | « factures » | « debourses » | « correspondance » "
+    "| « portail » | « interne » | « projets »"
 )
 
 
@@ -1433,7 +1433,7 @@ def _generated_folder() -> dict:
             "a generated document, « factures » for an invoice note, any of "
             f"{_SYSTEM_ROLES} when folder_id named one; \"\" otherwise."),
         "path": _str(
-            "« Interne / Projets », « Mandat / Factures » — where the folder "
+            "« Travaux / Projets », « Mandat / Factures » — where the folder "
             "sits in the tree, when it can be stated without a read; "
             "omitted otherwise."),
     }, optional=("path",))
@@ -4037,9 +4037,9 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "note_id": _str("Created Athena Note ID ('' for ecarter)."),
             "note_category": _str(),
             "transcript_document_id": _str(
-                "Ingested Interne .docx document ID ('' when absent)."),
+                "Ingested Travaux .docx document ID ('' when absent)."),
             "onedrive_statut": _str(
-                "« depose », « non_configure » or '' (ecarter)."),
+                "« retire » (miroir SharePoint asynchrone) ou '' (ecarter) ; historique « depose » / « non_configure »."),
             **_written_etag(),
         }, optional=("etag",)),
         "hearing_id": _str(),
@@ -4828,7 +4828,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         "envoi_absent": _bool("True when Mail.Send is absent from the token."),
         "boite_accessible": _bool("True when Inbox probe succeeded."),
         "onedrive_accessible": _bool(
-            "True when OneDrive root folder probe succeeded."
+            "True when the SharePoint mirror drive probe succeeded (false when unconfigured or offline)."
         ),
         "erreur": _nstr(
             "French status-only diagnostic when unconfigured or a probe failed; "
@@ -4939,7 +4939,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                 })),
                 "doublons": _arr(_str()),
             }),
-            "OneDrive dossier folders on premier=0; else null.",
+            "Deprecated: always null (SharePoint mirror is asynchronous).",
         ),
         "avertissements": _arr(_str()),
     }),
@@ -5042,17 +5042,17 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "dossier_onedrive_cree": _bool(),
             "fichiers": _arr(_obj({
                 "slot": _str(),
-                "nom": _str("Final cleaned/suffixed filename on OneDrive and Athena."),
-                "chemin": _str("OneDrive path relative to COURRIER_ONEDRIVE_ROOT."),
+                "nom": _str("Final cleaned/suffixed filename in Athena."),
+                "chemin": _str("Deprecated: '' (SharePoint mirror is asynchronous)."),
                 "sha256": _str(),
                 "quickxorhash": _str(),
                 "taille": _int(),
                 "statut_onedrive": {
                     "type": "string",
-                    "enum": ["cree", "deja_present", "renomme"],
+                    "enum": ["cree", "deja_present", "renomme", "retire"],
                 },
                 "renomme_index": {"type": ["integer", "null"]},
-                "onedrive_item_id": _nstr("Opaque OneDrive item id."),
+                "onedrive_item_id": _nstr("Deprecated: null (SharePoint mirror is asynchronous)."),
                 "statut_athena": {
                     "type": "string",
                     "enum": ["cree", "deja_present", "non_pris_en_charge"],

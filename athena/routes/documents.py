@@ -91,6 +91,9 @@ _PREVIEWABLE_TYPES = {
     "image/jpeg",
     "image/png",
     "image/tiff",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
 }
 
 
@@ -129,7 +132,7 @@ def _attach_folder_counts(folders: list[dict], dossier_id: str) -> None:
         all_folders = []
     # When the read failed, the current level is all there is. That errs on
     # the safe side: a leftover root « Projets » whose stamped successor
-    # sits under « Interne » then reads as the legacy holder, so « Renommer »
+    # sits under « Travaux » then reads as the legacy holder, so « Renommer »
     # is hidden — refusing a rename by mistake costs a click.
     context = all_folders or folders
     for f in folders:
@@ -142,10 +145,10 @@ def _attach_folder_counts(folders: list[dict], dossier_id: str) -> None:
         # when the index failed — the zero counts already refuse then.
         f["_subtree_fingerprint"] = counts.get("fingerprint", "")
         # The seven folders of the application (Mandat, Factures, Déboursés,
-        # Interne, Projets, Autres, Reçus du portail) do not rename — the
+        # Correspondance, Reçus du portail, Travaux, Projets) do not rename — the
         # menu hides the action; the model refuses it anyway. Judged over
         # EVERY folder of the dossier, as rename_folder judges it: since the
-        # default tree the stamped « Projets » sits under « Interne », and
+        # default tree the stamped « Projets » sits under « Travaux », and
         # judged over the root listing alone, a leftover unstamped root
         # « Projets » would read as the legacy holder (models.folder
         # .is_system_folder) while the model lets it be renamed.
@@ -542,9 +545,8 @@ def api_televersement():
     ext = "." + nom.rsplit(".", 1)[1].lower() if "." in nom else ""
     if ext not in ALLOWED_EXTENSIONS:
         return jsonify({"erreur": (
-            "Type de fichier non autorisé. Formats acceptés : PDF, "
-            "Word (DOC/DOCX), Excel (XLS/XLSX), JPG, PNG, TIFF, ZIP, "
-            "courriels (EML/MSG)."
+            f"Type de fichier non autorisé. Formats acceptés : "
+            f"{document_model._ACCEPTED_FORMATS_LABEL}."
         )}), 422
     if size <= 0 or size > MAX_FILE_SIZE:
         return jsonify({

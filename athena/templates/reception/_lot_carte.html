@@ -146,7 +146,7 @@
                   <label class="block text-xs text-gray-500 mb-1">Sous-dossier</label>
                   <select id="{{ folder_sel_id }}" name="folder_id"
                           class="rounded-lg border border-gray-300 px-2 py-1.5 text-sm">
-                    <option value="">Autres › Reçus du portail (par défaut)</option>
+                    <option value="">Correspondance › Reçus du portail (par défaut)</option>
                     {% for fid, flabel in lot.default_folder_options or [] %}
                     <option value="{{ fid }}">{{ flabel }}</option>
                     {% endfor %}

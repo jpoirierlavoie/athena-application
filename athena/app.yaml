@@ -154,7 +154,8 @@ env_variables:
   COURRIER_GRAPH_CLIENT_ID: "32925bdd-6028-4f4a-8a91-5f951bd205d7"
   COURRIER_UPN: "jason@poirierlavoie.ca"
   COURRIER_ONEDRIVE_ROOT: "Dossiers"
-  # Miroir unidirectionnel Athéna -> OneDrive (Lot F / 2b) — actif en production.
+  # Miroir unidirectionnel Athéna -> SharePoint (lect. seule).
+  MIROIR_SHAREPOINT_DRIVE_ID: "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDguo3e8jVwdpQJJ6_cOdczD6"
   MIROIR_ONEDRIVE_ACTIF: "true"
   FEATURE_INTAKE: "true"
   PIP_REQUIRE_HASHES: "1"

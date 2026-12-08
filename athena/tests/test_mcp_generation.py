@@ -253,11 +253,11 @@ def test_fill_gabarit_fills_on_the_server_and_files_a_new_projet(world):
     assert stored["dossier_id"] == "d1" and stored["folder_id"] == PROJETS
     assert result["folder"] == {"id": PROJETS, "name": "Projets",
                                 "system_role": "projets",
-                                "path": "Interne / Projets"}
+                                "path": "Travaux / Projets"}
     # Leaf first: the missing « Projets » is created UNDER its parent.
     assert world["db"].peek(f"folders/{PROJETS}")["parent_folder_id"] == INTERNE
     interne = world["db"].peek(f"folders/{INTERNE}")
-    assert interne["system_role"] == "interne" and interne["name"] == "Interne"
+    assert interne["system_role"] == "interne" and interne["name"] == "Travaux"
     assert interne["parent_folder_id"] is None
     assert stored["display_name"].startswith("2026-001 - ")
     assert stored["display_name"].endswith(" - Projet Mise en demeure")
@@ -636,7 +636,7 @@ def test_markdown_is_printed_on_the_active_note_template(world):
     stored = world["db"].peek(f"documents/{result['entity']['id']}")
     assert result["source"] == "markdown" and result["template"]["id"] == world["note"]
     assert stored["folder_id"] == PROJETS and result["folder"]["name"] == "Projets"
-    assert result["folder"]["path"] == "Interne / Projets"
+    assert result["folder"]["path"] == "Travaux / Projets"
     assert stored["display_name"].endswith(" - Projet Note de recherche")
     assert stored["category"] == "autre" and stored["category_source"] == "juriste"
     assert stored["document_date"] == datetime(2026, 2, 10, tzinfo=UTC)

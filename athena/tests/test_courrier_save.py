@@ -496,30 +496,23 @@ def test_save_courriels_eml_pdf_txt_csv_and_zero_pii_registry(env):
     assert [f["slot"] for f in msg_out["fichiers"]] == ["eml", "piece:1", "piece:2", "piece:3"]
     by_slot = {f["slot"]: f for f in msg_out["fichiers"]}
     assert by_slot["eml"]["nom"] == "2026-001 - 2026-11-20 09h30 - Jean Tremblay.eml"
-    assert (
-        by_slot["eml"]["chemin"]
-        == "2026-001 - Tremblay c. Lavoie\\Correspondance\\Courriels\\2026-001 - 2026-11-20 09h30 - Jean Tremblay.eml"
-    )
+    assert by_slot["eml"]["chemin"] == ""
     assert by_slot["piece:1"]["nom"] == "2026-001 - 2026-11-20 - Requete.pdf"
-    assert (
-        by_slot["piece:1"]["chemin"]
-        == "2026-001 - Tremblay c. Lavoie\\Pièces\\2026-001 - 2026-11-20 - Requete.pdf"
-    )
+    assert by_slot["piece:1"]["chemin"] == ""
     assert by_slot["piece:3"]["nom"] == "2026-001 - 2026-11-20 - tableau.csv"
-    assert (
-        by_slot["piece:3"]["chemin"]
-        == "2026-001 - Tremblay c. Lavoie\\2026-001 - 2026-11-20 - tableau.csv"
-    )
+    assert by_slot["piece:3"]["chemin"] == ""
 
-    # Staging objects cleaned up
+    # Staging objects cleaned up and zero direct OneDrive uploads performed
     assert not any(p.startswith("staging/") for p in bucket.objects)
-
-    # Exact bytes landed in OneDrive
-    od_bytes = {f["name"]: f["bytes"] for f in drive.files.values()}
-    assert od_bytes["2026-001 - 2026-11-20 09h30 - Jean Tremblay.eml"] == eml
-    assert od_bytes["2026-001 - 2026-11-20 - Requete.pdf"] == pdf
-    assert od_bytes["2026-001 - 2026-11-20 - notes.txt"] == txt
-    assert od_bytes["2026-001 - 2026-11-20 - tableau.csv"] == csv_cp
+    assert drive.files == {}
+    assert msg_out["dossier_onedrive_cree"] is False
+    assert by_slot["eml"]["chemin"] == ""
+    assert by_slot["eml"]["statut_onedrive"] == "retire"
+    assert by_slot["eml"]["onedrive_item_id"] is None
+    assert by_slot["piece:1"]["chemin"] == ""
+    assert by_slot["piece:1"]["statut_onedrive"] == "retire"
+    assert by_slot["piece:3"]["chemin"] == ""
+    assert by_slot["piece:3"]["statut_onedrive"] == "retire"
 
     # Exact bytes & presumed MCP categories & folders landed in Athena
     docs = db.peek_collection("documents")
@@ -565,9 +558,10 @@ def test_save_courriels_eml_pdf_txt_csv_and_zero_pii_registry(env):
         assert forbidden not in idem_blob
 
 
-def test_large_streaming_upload_session_and_no_bearer_to_sharepoint(env):
+def test_large_attachment_ingested_via_gcs_staging_without_onedrive(env):
     drive = env["drive"]
     bucket = env["bucket"]
+    db = env["db"]
     eml = b"From: a@ex.com\r\nSubject: Gros\r\n\r\nVoir piece.\r\n"
     big_pdf = b"%PDF-1.7\n" + (b"0123456789ABCDEF" * 280_000)  # ~4.48 MiB > 4 MiB
 
@@ -587,31 +581,29 @@ def test_large_streaming_upload_session_and_no_bearer_to_sharepoint(env):
                 "cle": cle,
                 "id": "msg-big",
                 "dossier": "2026-001",
-                "dossier_onedrive": "2026-001 - Tremblay c. Lavoie",
                 "pieces": [{"rang": 1, "id": "att-big", "sous_dossier": "Procédures"}],
             }
         ],
     })
 
     assert res["traites"] == 1
-    assert drive.chunk_auth_headers == []  # Pre-authenticated uploadUrl received no Graph Bearer
-    od_big = next(f for f in drive.files.values() if f["name"] == "2026-001 - 2026-11-20 - volumineux.pdf")
-    assert od_big["bytes"] == big_pdf
-    assert od_big["quickXorHash"] == quickxorhash_b64(big_pdf)
+    assert drive.files == {}
+    by_slot = {f["slot"]: f for f in res["messages"][0]["fichiers"]}
+    assert by_slot["piece:1"]["quickxorhash"] == quickxorhash_b64(big_pdf)
+    assert by_slot["piece:1"]["statut_onedrive"] == "retire"
+    assert by_slot["piece:1"]["statut_athena"] == "cree"
+    stored_doc = db.peek(f"documents/{by_slot['piece:1']['document_id']}")
+    assert bucket.objects[stored_doc["storage_path"]].data == big_pdf
     assert not any(p.startswith("staging/") for p in bucket.objects)
 
 
-def test_idempotency_replay_deja_present_and_conflict_suffix(env):
+def test_idempotency_replay_and_reserved_doc_dedup(env):
     drive = env["drive"]
     db = env["db"]
 
     eml = b"From: jean@ex.com\r\nSubject: Conflit\r\n\r\nTexte.\r\n"
     pdf_same = b"%PDF-1.7\nSAME\n"
     pdf_diff = b"%PDF-1.7\nDIFFERENT-NEW\n"
-    existing_diff = b"%PDF-1.7\nEXISTING-OTHER\n"
-
-    od_pieces = drive.add_folder(env["od_dossier_id"], "Pièces")
-    drive.add_file(od_pieces, "2026-001 - 2026-11-20 - contrat.pdf", existing_diff)
 
     cle = drive.add_email(
         "msg-conf",
@@ -622,14 +614,12 @@ def test_idempotency_replay_deja_present_and_conflict_suffix(env):
             ({"id": "att-diff", "name": "contrat.pdf", "contentType": "application/pdf", "size": len(pdf_diff), "isInline": False}, pdf_diff),
         ],
     )
-    drive.add_file(od_pieces, "2026-001 - 2026-11-20 - identique.pdf", pdf_same)
 
     plan = [
         {
             "cle": cle,
             "id": "msg-conf",
             "dossier": "2026-001",
-            "dossier_onedrive": "2026-001 - Tremblay c. Lavoie",
             "pieces": [
                 {"rang": 1, "id": "att-same", "sous_dossier": "Pièces"},
                 {"rang": 2, "id": "att-diff", "sous_dossier": "Pièces"},
@@ -640,83 +630,74 @@ def test_idempotency_replay_deja_present_and_conflict_suffix(env):
     first = handlers.save_courriels({"idempotency_key": "k-conf-1", "messages": plan})
     assert first["traites"] == 1
     by_slot = {f["slot"]: f for f in first["messages"][0]["fichiers"]}
-    assert by_slot["piece:1"]["statut_onedrive"] == "deja_present"
+    assert by_slot["piece:1"]["statut_onedrive"] == "retire"
     assert by_slot["piece:1"]["statut_athena"] == "cree"
-    assert by_slot["piece:2"]["statut_onedrive"] == "renomme"
-    assert by_slot["piece:2"]["renomme_index"] == 2
-    assert by_slot["piece:2"]["nom"] == "2026-001 - 2026-11-20 - contrat (2).pdf"
-    assert (
-        by_slot["piece:2"]["chemin"]
-        == "2026-001 - Tremblay c. Lavoie\\Pièces\\2026-001 - 2026-11-20 - contrat (2).pdf"
-    )
-
-    # Existing OneDrive file intact; new file written as "... contrat (2).pdf"
-    od_names = {f["name"]: f["bytes"] for f in drive.files.values()}
-    assert od_names["2026-001 - 2026-11-20 - contrat.pdf"] == existing_diff
-    assert od_names["2026-001 - 2026-11-20 - contrat (2).pdf"] == pdf_diff
+    assert by_slot["piece:2"]["statut_onedrive"] == "retire"
+    assert by_slot["piece:2"]["statut_athena"] == "cree"
+    assert by_slot["piece:2"]["nom"] == "2026-001 - 2026-11-20 - contrat.pdf"
+    assert by_slot["piece:2"]["chemin"] == ""
 
     # Exact key replay
     replay = handlers.save_courriels({"idempotency_key": "k-conf-1", "messages": plan})
     assert replay["idempotent_replay"] is True
     assert len(db.peek_collection("documents")) == 3
 
-    # Different key with identical content: Athena & OneDrive detect deja_present without duplicating
+    # Different key with identical content: reserved_courrier_document_id detects deja_present
     second = handlers.save_courriels({"idempotency_key": "k-conf-2", "messages": plan})
     assert second["idempotent_replay"] is False
     by_slot_2 = {f["slot"]: f for f in second["messages"][0]["fichiers"]}
-    assert by_slot_2["eml"]["statut_onedrive"] == "deja_present"
+    assert by_slot_2["eml"]["statut_onedrive"] == "retire"
     assert by_slot_2["eml"]["statut_athena"] == "deja_present"
-    assert by_slot_2["piece:1"]["statut_onedrive"] == "deja_present"
+    assert by_slot_2["piece:1"]["statut_onedrive"] == "retire"
     assert by_slot_2["piece:1"]["statut_athena"] == "deja_present"
-    # Note: piece:2 finds "... contrat (2).pdf" after 409 on "... contrat.pdf" -> deja_present at index 2!
-    assert by_slot_2["piece:2"]["statut_onedrive"] == "deja_present"
-    assert by_slot_2["piece:2"]["renomme_index"] == 2
+    assert by_slot_2["piece:2"]["statut_onedrive"] == "retire"
     assert by_slot_2["piece:2"]["statut_athena"] == "deja_present"
     assert len(db.peek_collection("documents")) == 3
 
 
-def test_exotic_attachment_non_pris_en_charge_and_legacy_emails_folder(env):
+def test_blocked_xlsm_non_pris_en_charge_and_heic_supported(env):
     drive = env["drive"]
     db = env["db"]
 
-    od_corr = drive.add_folder(env["od_dossier_id"], "Correspondance")
-    od_emails = drive.add_folder(od_corr, "Emails")  # Legacy folder only -> reused
-
-    eml = b"From: client@ex.com\r\nSubject: Photo HEIC\r\n\r\nVoir photo.\r\n"
-    heic = b"\x00\x00\x00\x18ftypheic" + b"\x01" * 32
+    eml = b"From: client@ex.com\r\nSubject: Pieces mixtes\r\n\r\nVoir pieces.\r\n"
+    heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1" + b"\x01" * 32
+    xlsm = b"\x50\x4b\x03\x04macro-xlsm"
     cle = drive.add_email(
-        "msg-heic",
-        imid="<msg-heic@cabinet.example>",
+        "msg-mix",
+        imid="<msg-mix@cabinet.example>",
         mime_bytes=eml,
         pieces=[
             ({"id": "att-heic", "name": "sinistre.HEIC", "contentType": "image/heic", "size": len(heic), "isInline": False}, heic),
+            ({"id": "att-xlsm", "name": "classeur.xlsm", "contentType": "application/vnd.ms-excel.sheet.macroEnabled.12", "size": len(xlsm), "isInline": False}, xlsm),
         ],
     )
 
     res = handlers.save_courriels({
-        "idempotency_key": "k-heic-1",
+        "idempotency_key": "k-mix-1",
         "messages": [
             {
                 "cle": cle,
-                "id": "msg-heic",
+                "id": "msg-mix",
                 "dossier": "2026-001",
-                "dossier_onedrive": "2026-001 - Tremblay c. Lavoie",
-                "pieces": [{"rang": 1, "id": "att-heic", "sous_dossier": "Pièces", "nom": "sinistre.HEIC"}],
+                "pieces": [
+                    {"rang": 1, "id": "att-heic", "sous_dossier": "Pièces", "nom": "sinistre.HEIC"},
+                    {"rang": 2, "id": "att-xlsm", "sous_dossier": "Pièces", "nom": "classeur.xlsm"},
+                ],
             }
         ],
     })
 
     assert res["traites"] == 1
     by_slot = {f["slot"]: f for f in res["messages"][0]["fichiers"]}
-    assert by_slot["piece:1"]["statut_onedrive"] == "cree"
-    assert by_slot["piece:1"]["statut_athena"] == "non_pris_en_charge"
-    assert by_slot["piece:1"]["document_id"] is None
+    assert by_slot["piece:1"]["statut_onedrive"] == "retire"
+    assert by_slot["piece:1"]["statut_athena"] == "cree"
+    assert by_slot["piece:1"]["document_id"] is not None
+    assert by_slot["piece:2"]["statut_onedrive"] == "retire"
+    assert by_slot["piece:2"]["statut_athena"] == "non_pris_en_charge"
+    assert by_slot["piece:2"]["document_id"] is None
 
-    # .eml landed in legacy Correspondance/Emails (not splitting into Courriels)
-    eml_od = next(f for f in drive.files.values() if f["name"].endswith(".eml"))
-    assert eml_od["parent_id"] == od_emails
     assert db.peek(f"courrier_messages/{cle}")["etat"] == "enregistre"
-    assert len(db.peek_collection("documents")) == 1  # only the .eml
+    assert len(db.peek_collection("documents")) == 2  # .eml + .heic
 
 
 def test_essai_rejected_at_mcp_schema_boundary():
@@ -780,66 +761,22 @@ def test_security_refusals_and_budget_deferral(env, monkeypatch):
     assert db.peek_collection("courrier_messages") == {}
     assert db.peek_collection("mcp_idempotency") == {}
 
-    # 3. Missing OneDrive folder with creer_dossier_onedrive=False -> refused
-    db.seed("dossiers/a0000000-0000-4000-8000-000000000002", {
-        "id": "a0000000-0000-4000-8000-000000000002",
-        "file_number": "2026-002",
-        "title": "Gagnon c. Roy",
-        "status": "actif",
-        "clients": [],
-        "opposing_parties": [],
-        "other_parties": [],
-    })
-    res_no_create = handlers.save_courriels({
-        "idempotency_key": "k-no-create",
+    # 3. Unknown Athena dossier fails closed cleanly
+    res_unknown_dos = handlers.save_courriels({
+        "idempotency_key": "k-unknown-dos",
         "messages": [
             {
                 "cle": real_cle,
                 "id": "msg-sec",
-                "dossier": "2026-002",
-                "dossier_onedrive": "2026-002 - Gagnon c. Roy",
-                "creer_dossier_onedrive": False,
+                "dossier": "2026-999",
             }
         ],
     })
-    assert res_no_create["echecs"] == 1
-    assert "creer_dossier_onedrive" in (res_no_create["messages"][0]["erreur"] or "")
-
-    # 4. Duplicate OneDrive dossier prefix -> refused
-    drive.add_folder(drive.root_id, "2026-001 - Doublon")
-    res_dup = handlers.save_courriels({
-        "idempotency_key": "k-dup-od",
-        "messages": [
-            {
-                "cle": real_cle,
-                "id": "msg-sec",
-                "dossier": "2026-001",
-                "dossier_onedrive": "2026-001 - Tremblay c. Lavoie",
-            }
-        ],
-    })
-    assert res_dup["echecs"] == 1
-    assert "Plusieurs dossiers OneDrive" in (res_dup["messages"][0]["erreur"] or "")
-
-    # 5. OneDrive QuickXorHash mismatch fails closed before record_enregistre
-    drive.folders[drive.root_id]["children"].pop("2026-001 - doublon", None)
-    drive.corrupt_next_upload_qxh = True
-    res_qxh = handlers.save_courriels({
-        "idempotency_key": "k-qxh-fail",
-        "messages": [
-            {
-                "cle": real_cle,
-                "id": "msg-sec",
-                "dossier": "2026-001",
-                "dossier_onedrive": "2026-001 - Tremblay c. Lavoie",
-            }
-        ],
-    })
-    assert res_qxh["echecs"] == 1
-    assert "QuickXorHash" in (res_qxh["messages"][0]["erreur"] or "")
+    assert res_unknown_dos["echecs"] == 1
+    assert "introuvable" in (res_unknown_dos["messages"][0]["erreur"] or "")
     assert db.peek(f"courrier_messages/{real_cle}") is None
 
-    # 6. Budget deferral on service-level batch leaves msg 2 as differe
+    # 4. Budget deferral on service-level batch leaves msg 2 as differe
     cle_2 = drive.add_email("msg-sec-2", imid="<msg-sec-2@cabinet.example>", mime_bytes=eml)
     ticks = iter([0.0, 30.0])
     out_budget = courrier_service.enregistrer_courriels(
@@ -848,13 +785,11 @@ def test_security_refusals_and_budget_deferral(env, monkeypatch):
                 "cle": real_cle,
                 "id": "msg-sec",
                 "dossier": "2026-001",
-                "dossier_onedrive": "2026-001 - Tremblay c. Lavoie",
             },
             {
                 "cle": cle_2,
                 "id": "msg-sec-2",
                 "dossier": "2026-001",
-                "dossier_onedrive": "2026-001 - Tremblay c. Lavoie",
             },
         ],
         user_id="u1",
@@ -916,55 +851,10 @@ def test_streaming_digest_reader_satisfies_real_gcs_resumable_upload(total):
     assert reader.quickxorhash.b64digest() == quickxorhash_b64(data)
 
 
-def test_number_only_onedrive_dossier_names_supported(env):
+def test_dossier_onedrive_optional_and_ignored(env):
     drive = env["drive"]
     db = env["db"]
 
-    # MCP schema accepts 8-char number-only dossier_onedrive and rejects 7-char strings
-    assert (
-        tools.validate_args(
-            tools.TOOLS["save_courriels"]["input_schema"],
-            {
-                "idempotency_key": "k-num-schema-ok",
-                "messages": [
-                    {
-                        "cle": "0" * 16,
-                        "id": "m1",
-                        "dossier": "2026-010",
-                        "dossier_onedrive": "2026-010",
-                    }
-                ],
-            },
-        )
-        == []
-    )
-    errs_short = tools.validate_args(
-        tools.TOOLS["save_courriels"]["input_schema"],
-        {
-            "idempotency_key": "k-num-schema-bad",
-            "messages": [
-                {
-                    "cle": "0" * 16,
-                    "id": "m1",
-                    "dossier": "2026-010",
-                    "dossier_onedrive": "2026-00",
-                }
-            ],
-        },
-    )
-    assert errs_short
-
-    # _clean_dossier_onedrive_name accepts number-only & prefixed, rejects invalid
-    assert courrier_service._clean_dossier_onedrive_name("2026-010", "2026-010") == "2026-010"
-    assert (
-        courrier_service._clean_dossier_onedrive_name("2026-010 - Client", "2026-010")
-        == "2026-010 - Client"
-    )
-    for bad in ("2026-002", "2026-0100", "2026-010abc", "2026-010/sub", "2026-010 .."):
-        assert courrier_service._clean_dossier_onedrive_name(bad, "2026-010") is None
-    assert courrier_service._clean_dossier_onedrive_name("2026-010", "") is None
-
-    # Save into existing number-only OneDrive folder ("2026-010")
     db.seed(
         "dossiers/a0000000-0000-4000-8000-000000000010",
         {
@@ -977,11 +867,11 @@ def test_number_only_onedrive_dossier_names_supported(env):
             "other_parties": [],
         },
     )
-    od_10 = drive.add_folder(drive.root_id, "2026-010", fid="od-d10")
     eml_10 = b"From: client@ex.com\r\nSubject: Dix\r\n\r\nBonjour.\r\n"
     cle_10 = drive.add_email(
         "msg-num-10", imid="<num-10@cabinet.example>", mime_bytes=eml_10
     )
+    # Omitting dossier_onedrive succeeds cleanly at MCP schema boundary & handler
     res_10 = handlers.save_courriels({
         "idempotency_key": "k-num-save-10",
         "messages": [
@@ -989,68 +879,12 @@ def test_number_only_onedrive_dossier_names_supported(env):
                 "cle": cle_10,
                 "id": "msg-num-10",
                 "dossier": "2026-010",
-                "dossier_onedrive": "2026-010",
-                "creer_dossier_onedrive": False,
             }
         ],
     })
     assert res_10["traites"] == 1 and res_10["echecs"] == 0
     assert res_10["messages"][0]["dossier_onedrive_cree"] is False
-    assert res_10["messages"][0]["fichiers"][0]["chemin"].startswith("2026-010\\")
-
-    # Create a new number-only OneDrive folder ("2026-011", creer_dossier_onedrive=True)
-    db.seed(
-        "dossiers/a0000000-0000-4000-8000-000000000011",
-        {
-            "id": "a0000000-0000-4000-8000-000000000011",
-            "file_number": "2026-011",
-            "title": "Dossier Onze",
-            "status": "actif",
-            "clients": [],
-            "opposing_parties": [],
-            "other_parties": [],
-        },
-    )
-    eml_11 = b"From: client@ex.com\r\nSubject: Onze\r\n\r\nBonjour.\r\n"
-    cle_11 = drive.add_email(
-        "msg-num-11", imid="<num-11@cabinet.example>", mime_bytes=eml_11
-    )
-    res_11 = handlers.save_courriels({
-        "idempotency_key": "k-num-save-11",
-        "messages": [
-            {
-                "cle": cle_11,
-                "id": "msg-num-11",
-                "dossier": "2026-011",
-                "dossier_onedrive": "2026-011",
-                "creer_dossier_onedrive": True,
-            }
-        ],
-    })
-    assert res_11["traites"] == 1 and res_11["echecs"] == 0
-    assert res_11["messages"][0]["dossier_onedrive_cree"] is True
-    assert res_11["messages"][0]["fichiers"][0]["chemin"].startswith("2026-011\\")
-    assert "2026-011" in drive.folders[drive.root_id]["children"]
-
-    # deposer_docx_interne_onedrive reuses existing number-only folder & creates number-only when absent
-    reused = courrier_service.deposer_docx_interne_onedrive(
-        user_id="u1",
-        dossier_numero="2026-010",
-        dossier_titre="Dossier Dix",
-        nom_fichier="Notes 2026-11-24.docx",
-        contenu_docx=b"PK\x03\x04fake-docx-10",
-    )
-    assert reused["statut"] == "cree"
-    od_10_interne = drive.folders[od_10]["children"]["interne"]
-    assert drive.folders[od_10_interne]["parent_id"] == od_10
-
-    created = courrier_service.deposer_docx_interne_onedrive(
-        user_id="u1",
-        dossier_numero="2026-012",
-        dossier_titre="Nouveau Dossier Avec Titre",
-        nom_fichier="Notes 2026-11-24.docx",
-        contenu_docx=b"PK\x03\x04fake-docx-12",
-    )
-    assert created["statut"] == "cree"
-    od_12 = drive.folders[drive.root_id]["children"]["2026-012"]
-    assert drive.folders[od_12]["name"] == "2026-012"
+    assert res_10["messages"][0]["fichiers"][0]["chemin"] == ""
+    assert res_10["messages"][0]["fichiers"][0]["statut_onedrive"] == "retire"
+    assert res_10["messages"][0]["fichiers"][0]["statut_athena"] == "cree"
+    assert drive.files == {}

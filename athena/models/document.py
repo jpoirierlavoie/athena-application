@@ -55,29 +55,12 @@ def projet_document_name(reference: str, template_name: str, day: date) -> str:
     ]
     return " - ".join(p for p in parts if p)
 
-# Allowed MIME types for upload (13 — widened with ZIP/emails in 2026-08,
-# Excel in 2026-08, and plain text / CSV in 2026-11 for Courrier intake)
-ALLOWED_MIME_TYPES = {
-    "application/pdf",
-    "application/msword",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    "image/jpeg",
-    "image/png",
-    "image/tiff",
-    "application/zip",
-    "message/rfc822",
-    "application/vnd.ms-outlook",
-    "application/vnd.ms-excel",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "text/plain",
-    "text/csv",
-}
+# Allowed MIME types and extensions (39 extensions / 37 MIME types; widened in
+# 2026-12; macro-enabled Office, SVG/HTML, and executables remain blocked).
+ALLOWED_MIME_TYPES = set(EXTENSION_MIME_TYPES.values())
 
-# Allowed extensions (fallback when MIME detection fails)
-ALLOWED_EXTENSIONS = {
-    ".pdf", ".doc", ".docx", ".jpg", ".jpeg", ".png", ".tiff", ".tif",
-    ".zip", ".eml", ".msg", ".xls", ".xlsx", ".txt", ".csv",
-}
+# Allowed extensions (single source of truth in utils/noms_fichiers.py)
+ALLOWED_EXTENSIONS = set(EXTENSION_MIME_TYPES)
 
 # Max document size: 200 MB (user decision 2026-08-12 — was 25 MB; the
 # ceiling became a pure POLICY once the byte paths stopped transiting the
@@ -178,35 +161,59 @@ def _migrate_category(doc: dict) -> dict:
         doc["category"] = _CATEGORY_MIGRATION[old]
     return doc
 
-# File type icons (category for template rendering)
+# File type icons (category for template rendering — closed set in _file_icon.html)
 FILE_TYPE_ICONS = {
     "application/pdf": "pdf",
     "application/msword": "word",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "word",
+    "application/vnd.oasis.opendocument.text": "word",
+    "application/rtf": "word",
     "image/jpeg": "image",
     "image/png": "image",
     "image/tiff": "image",
+    "image/heic": "image",
+    "image/heif": "image",
+    "image/webp": "image",
+    "image/gif": "image",
+    "image/bmp": "image",
     "application/zip": "archive",
+    "application/x-7z-compressed": "archive",
+    "application/vnd.rar": "archive",
     "message/rfc822": "mail",
     "application/vnd.ms-outlook": "mail",
     "application/vnd.ms-excel": "sheet",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "sheet",
-    "text/plain": "file",
+    "application/vnd.oasis.opendocument.spreadsheet": "sheet",
     "text/csv": "sheet",
+    "application/vnd.ms-powerpoint": "file",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "file",
+    "application/vnd.oasis.opendocument.presentation": "file",
+    "text/plain": "file",
+    "text/markdown": "file",
+    "audio/mpeg": "file",
+    "audio/mp4": "file",
+    "audio/wav": "file",
+    "audio/ogg": "file",
+    "audio/flac": "file",
+    "video/mp4": "file",
+    "video/quicktime": "file",
+    "video/webm": "file",
+    "video/x-matroska": "file",
+    "video/x-msvideo": "file",
 }
 
-# Types the app never renders inline: their blobs are stored with
-# Content-Disposition: attachment so even a signed URL WITHOUT a
-# response-disposition override serves a download, never a page.
-_ATTACHMENT_ONLY_TYPES = {
-    "application/zip",
-    "message/rfc822",
-    "application/vnd.ms-outlook",
-    "application/vnd.ms-excel",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "text/plain",
-    "text/csv",
+# Types rendered inline safely as images/PDF only; everything else serves as
+# Content-Disposition: attachment so signed URLs download rather than execute.
+_INLINE_SAFE_TYPES = {
+    "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/tiff",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
 }
+_ATTACHMENT_ONLY_TYPES = ALLOWED_MIME_TYPES - _INLINE_SAFE_TYPES
 
 
 def _default_doc() -> dict:
@@ -798,6 +805,14 @@ def _validate_metadata(data: dict) -> list[str]:
     return errors
 
 
+_ACCEPTED_FORMATS_LABEL = (
+    "PDF, documents Office/OpenDocument/RTF (DOC/DOCX/XLS/XLSX/PPT/PPTX/"
+    "ODT/ODS/ODP/RTF), images (JPG/PNG/TIFF/HEIC/HEIF/WEBP/GIF/BMP), "
+    "courriels (EML/MSG), texte (TXT/CSV/MD), archives (ZIP/7Z/RAR), "
+    "audio et vidéo"
+)
+
+
 def _validate_file(filename: str, file_size: int) -> list[str]:
     """Validate file name, extension and size. Returns list of error messages."""
     errors: list[str] = []
@@ -813,9 +828,7 @@ def _validate_file(filename: str, file_size: int) -> list[str]:
 
     if ext not in ALLOWED_EXTENSIONS:
         errors.append(
-            "Type de fichier non autorisé. Formats acceptés : PDF, "
-            "Word (DOC/DOCX), Excel (XLS/XLSX), JPG, PNG, TIFF, ZIP, "
-            "courriels (EML/MSG), texte (TXT/CSV)."
+            f"Type de fichier non autorisé. Formats acceptés : {_ACCEPTED_FORMATS_LABEL}."
         )
 
     if file_size > MAX_FILE_SIZE:
@@ -899,12 +912,77 @@ def _sniff_content_type(file_stream: BinaryIO, ext: str) -> Optional[str]:
     return _sniff_header(header, ext)
 
 
+_HEIF_BRANDS = frozenset({
+    b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
+    b"mif1", b"msf1",
+})
+_HEIC_PRIMARY_BRANDS = frozenset({
+    b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
+})
+_M4A_BRANDS = frozenset({b"M4A ", b"M4B ", b"mp42", b"isom", b"iso2", b"dash"})
+_QT_ATOMS = frozenset({b"moov", b"mdat", b"wide", b"free", b"skip"})
+
+
+def _sniff_iso_bmff(header: bytes, ext: str) -> Optional[str]:
+    """Sniff ISO Base Media File Format (``ftyp`` box) subtypes."""
+    box_size = int.from_bytes(header[:4], "big")
+    if not (12 <= box_size <= 4096 and box_size % 4 == 0):
+        return None
+    brand = header[8:12]
+    box_end = min(len(header), box_size if box_size >= 16 else len(header))
+    compat = {
+        header[i : i + 4]
+        for i in range(16, box_end - 3, 4)
+    }
+    all_brands = {brand} | compat
+    if all_brands & _HEIF_BRANDS:
+        if ext == ".heic":
+            return "image/heic"
+        if ext == ".heif":
+            return "image/heif"
+        if brand in _HEIC_PRIMARY_BRANDS or brand in _HEIF_BRANDS:
+            return "image/heic" if brand in _HEIC_PRIMARY_BRANDS else "image/heif"
+    if brand == b"qt  ":
+        return "video/quicktime"
+    if ext == ".m4a" and (brand in _M4A_BRANDS or b"M4A " in compat):
+        return "audio/mp4"
+    if brand in (b"M4A ", b"M4B "):
+        return "audio/mp4"
+    if all(32 <= b <= 126 for b in brand):
+        if ext == ".mov":
+            return "video/quicktime"
+        return "video/mp4"
+    return None
+
+
+_BMP_DIB_HEADER_SIZES = frozenset({12, 16, 40, 52, 56, 64, 108, 124})
+
+
+def _is_valid_bmp_header(header: bytes) -> bool:
+    if len(header) < 18 or not header.startswith(b"BM"):
+        return False
+    if header[6:10] != b"\x00\x00\x00\x00":
+        return False
+    file_size = int.from_bytes(header[2:6], "little")
+    pixel_offset = int.from_bytes(header[10:14], "little")
+    dib_size = int.from_bytes(header[14:18], "little")
+    if dib_size not in _BMP_DIB_HEADER_SIZES:
+        return False
+    min_offset = 14 + dib_size
+    if pixel_offset < min_offset:
+        return False
+    if file_size and file_size < min_offset:
+        return False
+    return True
+
+
 def _sniff_header(header: bytes, ext: str) -> Optional[str]:
     """Decide the MIME type from already-read leading bytes.
 
     Same contract as _sniff_content_type — this bytes-level seam exists so
     the GCS-side ingestion path (ingest_blob_as_document) can sniff a
     512-byte ranged read without ever holding the object's stream.
+    All binary signatures run BEFORE text heuristics (.eml/.txt/.csv/.md).
     """
     if not isinstance(header, bytes):
         return None
@@ -916,33 +994,96 @@ def _sniff_header(header: bytes, ext: str) -> Optional[str]:
         return "image/png"
     if header.startswith(b"\x49\x49\x2a\x00") or header.startswith(b"\x4d\x4d\x00\x2a"):
         return "image/tiff"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if _is_valid_bmp_header(header):
+        return "image/bmp"
+    if len(header) >= 12 and header[:4] == b"RIFF":
+        riff_kind = header[8:12]
+        if riff_kind == b"WEBP":
+            return "image/webp"
+        if riff_kind == b"WAVE":
+            return "audio/wav"
+        if riff_kind == b"AVI ":
+            return "video/x-msvideo"
+        return None
+    if header.startswith(b"OggS"):
+        return "audio/ogg"
+    if header.startswith(b"fLaC"):
+        return "audio/flac"
+    if header.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "application/x-7z-compressed"
+    if header.startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")):
+        return "application/vnd.rar"
+    if header.startswith(b"\x1a\x45\xdf\xa3"):
+        if ext == ".webm":
+            return "video/webm"
+        if ext == ".mkv":
+            return "video/x-matroska"
+        return None
+    if header.startswith(b"{\\rtf"):
+        return "application/rtf"
+    if len(header) >= 12 and header[4:8] == b"ftyp":
+        iso_mime = _sniff_iso_bmff(header, ext)
+        if iso_mime is not None:
+            return iso_mime
+    if (
+        len(header) >= 8
+        and header[4:8] in _QT_ATOMS
+        and (int.from_bytes(header[:4], "big") >= 8 or int.from_bytes(header[:4], "big") == 1)
+    ):
+        return "video/quicktime" if ext == ".mov" else None
     if header.startswith(b"\xd0\xcf\x11\xe0"):
-        # OLE2 compound document — legacy Word, Outlook .msg and legacy
-        # Excel share the signature; only these extensions are trusted.
+        # OLE2 compound document — legacy Word, Outlook .msg, Excel, PowerPoint
         if ext == ".doc":
             return "application/msword"
         if ext == ".msg":
             return "application/vnd.ms-outlook"
         if ext == ".xls":
             return "application/vnd.ms-excel"
+        if ext == ".ppt":
+            return "application/vnd.ms-powerpoint"
         return None
     if header.startswith(b"\x50\x4b\x03\x04"):
-        # ZIP container — a .docx/.xlsx IS a zip; only the zip-based
-        # kinds are trusted. (An empty archive starts PK\x05\x06 and is
-        # deliberately refused: no evidentiary value.)
+        # ZIP container — Office OOXML (.docx/.xlsx/.pptx), OpenDocument
+        # (.odt/.ods/.odp), or .zip archive; macro-enabled (.docm/.xlsm/.pptm)
+        # intentionally stay refused.
         if ext == ".docx":
             return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         if ext == ".xlsx":
             return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        if ext == ".pptx":
+            return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        if ext == ".odt":
+            return "application/vnd.oasis.opendocument.text"
+        if ext == ".ods":
+            return "application/vnd.oasis.opendocument.spreadsheet"
+        if ext == ".odp":
+            return "application/vnd.oasis.opendocument.presentation"
         if ext == ".zip":
             return "application/zip"
         return None
+    if header.startswith(b"ID3"):
+        return "audio/mpeg"
+    if (
+        ext == ".mp3"
+        and len(header) >= 4
+        and header[0] == 0xFF
+        and (header[1] & 0xE0) == 0xE0
+        and (header[1] & 0x18) != 0x08
+        and (header[1] & 0x06) != 0x00
+        and (header[2] & 0xF0) != 0xF0
+        and (header[2] & 0x0C) != 0x0C
+    ):
+        return "audio/mpeg"
     if ext == ".eml" and _looks_like_eml(header):
         return "message/rfc822"
     if ext == ".txt" and _looks_like_text(header):
         return "text/plain"
     if ext == ".csv" and _looks_like_text(header):
         return "text/csv"
+    if ext == ".md" and _looks_like_text(header):
+        return "text/markdown"
     return None
 
 
@@ -1236,8 +1377,7 @@ def ingest_blob_as_document(
     if not content_type or content_type not in ALLOWED_MIME_TYPES:
         return None, [
             "Le contenu du fichier ne correspond à aucun format autorisé. "
-            "Formats acceptés : PDF, Word (DOC/DOCX), Excel (XLS/XLSX), "
-            "JPG, PNG, TIFF, ZIP, courriels (EML/MSG), texte (TXT/CSV)."
+            f"Formats acceptés : {_ACCEPTED_FORMATS_LABEL}."
         ]
     if EXTENSION_MIME_TYPES.get(ext) != content_type:
         return None, ["Le contenu du fichier ne correspond pas à son extension."]
@@ -1384,20 +1524,19 @@ def ingest_blob_as_document(
                               created_generation)
 
     provenance.note_commit(COLLECTION, document_id)
-    _dispatch_onedrive("sync_document", document_id=document_id)
     return merged, []
 
 
-def _dispatch_onedrive(action: str, **payload) -> None:
-    """Best-effort post-commit async mirror dispatch (never raises)."""
+def _mark_onedrive_deleted(kind: str, *parts: str) -> None:
+    """Best-effort post-commit mirror tombstone (never raises)."""
     try:
         from services import miroir_onedrive
 
-        miroir_onedrive.enqueue_event(action, **payload)
+        miroir_onedrive.mark_deleted(kind, *parts)
     except Exception as exc:
         logger.warning(
-            "document onedrive dispatch failed (%s): %s",
-            action,
+            "document onedrive tombstone failed (%s): %s",
+            kind,
             type(exc).__name__,
         )
 
@@ -1411,7 +1550,6 @@ def _noted(result: tuple[Optional[dict], list[str]]) -> tuple[Optional[dict], li
     doc, _errors = result
     if doc is not None and doc.get("id"):
         provenance.note_commit(COLLECTION, doc["id"])
-        _dispatch_onedrive("sync_document", document_id=doc["id"])
     return result
 
 
@@ -1609,8 +1747,7 @@ def upload_document(
     if not content_type or content_type not in ALLOWED_MIME_TYPES:
         return None, [
             "Le contenu du fichier ne correspond à aucun format autorisé. "
-            "Formats acceptés : PDF, Word (DOC/DOCX), Excel (XLS/XLSX), "
-            "JPG, PNG, TIFF, ZIP, courriels (EML/MSG), texte (TXT/CSV)."
+            f"Formats acceptés : {_ACCEPTED_FORMATS_LABEL}."
         ]
     if EXTENSION_MIME_TYPES.get(ext) != content_type:
         return None, ["Le contenu du fichier ne correspond pas à son extension."]
@@ -1668,7 +1805,6 @@ def upload_document(
         return _uncertain(ref, dossier_id)
 
     provenance.note_commit(COLLECTION, document_id)
-    _dispatch_onedrive("sync_document", document_id=document_id)
     return merged, []
 
 
@@ -2186,7 +2322,6 @@ def update_metadata(
         return None, ["Erreur lors de la sauvegarde. Veuillez réessayer."], False
     if changed:
         provenance.note_commit(COLLECTION, document_id)
-        _dispatch_onedrive("sync_document", document_id=document_id)
     return doc, [], changed
 
 
@@ -2418,7 +2553,7 @@ def delete_document(
             return False, DELETE_NOT_FOUND
     if deleted_out is not None:
         deleted_out.update(staged.get("doc") or existing)
-    _dispatch_onedrive("delete_document", document_id=document_id)
+    _mark_onedrive_deleted("doc", document_id)
     return True, ""
 
 
@@ -2850,7 +2985,6 @@ def move_document(
         return None, ["Erreur lors du déplacement. Veuillez réessayer."], False
     if changed:
         provenance.note_commit(COLLECTION, document_id)
-        _dispatch_onedrive("sync_document", document_id=document_id)
     return doc, [], changed
 
 
@@ -2959,7 +3093,6 @@ def move_documents_bulk(
     for row in rows:
         if row["outcome"] == MOVE_MOVED:
             provenance.note_commit(COLLECTION, row["id"])
-            _dispatch_onedrive("sync_document", document_id=row["id"])
     return rows, []
 
 

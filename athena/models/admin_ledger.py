@@ -2352,7 +2352,7 @@ def delete_transaction(tx_id: str) -> tuple[Optional[dict], list[str]]:
         account_id=entry.get("account_id"),
     )
     if entry.get("receipt_storage_path"):
-        _dispatch_onedrive("delete_receipt", register="admin", tx_id=tx_id)
+        _mark_onedrive_deleted("receipt", "admin", tx_id)
     return entry, []
 
 
@@ -2427,7 +2427,7 @@ def delete_card_payment(tx_id: str) -> tuple[Optional[list[dict]], list[str]]:
             account_id=leg.get("account_id"),
         )
         if leg.get("receipt_storage_path"):
-            _dispatch_onedrive("delete_receipt", register="admin", tx_id=leg["id"])
+            _mark_onedrive_deleted("receipt", "admin", leg["id"])
     return result["legs"], []
 
 
@@ -3230,22 +3230,21 @@ def attach_receipt(
         "admin_receipt_attached", transaction_id=tx_id,
         account_id=existing.get("account_id"), size=int(size or 0),
     )
-    _dispatch_onedrive("sync_receipt", register="admin", tx_id=tx_id)
     merged = {**existing, **updates}
     merged["_previous_receipt_path"] = existing.get("receipt_storage_path")
     return merged, []
 
 
-def _dispatch_onedrive(action: str, **payload) -> None:
-    """Best-effort post-commit async mirror dispatch (never raises)."""
+def _mark_onedrive_deleted(kind: str, *parts: str) -> None:
+    """Best-effort post-commit mirror tombstone (never raises)."""
     try:
         from services import miroir_onedrive
 
-        miroir_onedrive.enqueue_event(action, **payload)
+        miroir_onedrive.mark_deleted(kind, *parts)
     except Exception as exc:
         logger.warning(
-            "admin_ledger onedrive dispatch failed (%s): %s",
-            action,
+            "admin_ledger onedrive tombstone failed (%s): %s",
+            kind,
             type(exc).__name__,
         )
 
@@ -3543,7 +3542,6 @@ def attach_uploaded_receipt(
         account_id=result["entry"].get("account_id"), size=size,
         replaced=replaced,
     )
-    _dispatch_onedrive("sync_receipt", register="admin", tx_id=tx_id)
     return ReceiptOutcome(result["entry"], [], RECEIPT_ATTACHED, replaced)
 
 
@@ -4184,7 +4182,6 @@ def complete_reconciliation(
         "admin_reconciliation_completed", reconciliation_id=rec_id,
         account_id=account_id, cleared_count=result["cleared_count"],
     )
-    _dispatch_onedrive("sync_reconciliation", register="admin", reconciliation_id=rec_id)
     return result["reconciliation"], []
 
 

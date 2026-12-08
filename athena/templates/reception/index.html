@@ -70,7 +70,7 @@
           <label for="batch-folder-select" class="block text-xs text-gray-700 mb-1">Sous-dossier</label>
           <select id="batch-folder-select" name="folder_id"
                   class="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
-            <option value="">Autres › Reçus du portail (par défaut)</option>
+            <option value="">Correspondance › Reçus du portail (par défaut)</option>
           </select>
         </div>
         <div>
@@ -431,8 +431,8 @@
       var def = document.createElement('option');
       def.value = '';
       def.textContent = unavailable
-        ? 'Autres › Reçus du portail (sous-dossiers indisponibles)'
-        : 'Autres › Reçus du portail (par défaut)';
+        ? 'Correspondance › Reçus du portail (sous-dossiers indisponibles)'
+        : 'Correspondance › Reçus du portail (par défaut)';
       selectEl.appendChild(def);
       if (Array.isArray(options)) {
         options.forEach(function (item) {

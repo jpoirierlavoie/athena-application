@@ -66,7 +66,7 @@ from models.dossier import (
 from models.folder import (
     PORTAL_FOLDER_NAME,
     SYSTEM_FOLDER_NAMES,
-    SYSTEM_ROLE_AUTRES,
+    SYSTEM_ROLE_CORRESPONDANCE,
     SYSTEM_ROLE_PORTAIL,
     build_folder_tree,
     ensure_default_tree,
@@ -337,13 +337,13 @@ def _dossier_folder_breadcrumb(dossier_id: str, folder: dict) -> str:
     name = (folder.get("name") or "").strip() or PORTAL_FOLDER_NAME
     if not folder.get("parent_folder_id"):
         return name
-    if folder.get("system_role") == SYSTEM_ROLE_PORTAIL:
-        return _chemin_recus(folder)
     try:
         folders = list_dossier_folders(dossier_id)
     except Exception:
         return name
-    by_id = {f.get("id"): f for f in folders if f.get("id")}
+    by_id = {f.get("id"): f for f in folders if isinstance(f, dict) and f.get("id")}
+    if folder.get("parent_folder_id") not in by_id:
+        return name
     parts = [name]
     cur_parent = folder.get("parent_folder_id")
     seen = {folder.get("id")}
@@ -444,7 +444,6 @@ def _contexte_rdv() -> dict:
     """Build the « Rendez-vous » tab context: pending cards, divergences, pending invites & transcripts."""
     heures = cron_schedule.cadence_fr("disponibilites")
     teams_actif = bool(Config.TEAMS_REUNIONS_ACTIF and Config.teams_configured())
-    od_configure = bool(Config.courrier_configured())
     try:
         rdvs = rendez_vous.lister_en_attente()
         divergences = rendez_vous.lister_divergences()
@@ -487,7 +486,6 @@ def _contexte_rdv() -> dict:
         "erreur_transcriptions": erreur_transcriptions,
         "dossiers_actifs": dossiers_actifs,
         "teams_reunions_actif": teams_actif,
-        "onedrive_configure": od_configure,
         "heures_synchro": heures,
     }
 
@@ -1435,7 +1433,7 @@ def _resoudre_dossier_cible_folder(
              f"Le dossier « {PORTAL_FOLDER_NAME} » est indisponible.")
             + " Le fichier reste en quarantaine."
         )
-    return folder, _chemin_recus(folder), None
+    return folder, _dossier_folder_breadcrumb(dossier_reel, folder), None
 
 
 @reception_bp.post("/lots/<inv_id>/<batch>/fichiers/<int:seq>/verser")
@@ -1450,10 +1448,9 @@ def verser(inv_id: str, batch: str, seq: int):
     if not _versable(entree):
         return _rediriger(
             erreur=(
-                "Ce fichier ne peut pas être versé tel quel : seuls les PDF, "
-                "Word (doc/docx), Excel (xls/xlsx), JPEG, PNG, TIFF, ZIP et "
-                "courriels (.eml/.msg) de 200 Mo ou moins sont admis au "
-                "dossier. Téléchargez-le et traitez-le hors application."
+                "Ce fichier ne peut pas être versé tel quel : son format n'est pas "
+                "admis au dossier ou sa taille dépasse 200 Mo. Téléchargez-le et "
+                "traitez-le hors application."
             ),
             onglet=onglet,
         )
@@ -1593,19 +1590,6 @@ def verser(inv_id: str, batch: str, seq: int):
                 f"(dossier « {chemin_cible} »).",
         onglet=onglet,
     )
-
-
-def _chemin_recus(folder: dict) -> str:
-    """Where the versement landed, as the browser shows it: « Autres ›
-    Reçus du portail » since the default tree (2026-09-30). The folder is
-    found by its ROLE and used where it is — a dossier not yet given the
-    tree (backfill, « Créer l'arborescence par défaut ») still keeps its
-    old ROOT « Reçus du portail », and the banner must not send the lawyer
-    looking under an « Autres » that does not hold it. A system folder does
-    not move, so a folder with a parent sits under « Autres »."""
-    if folder.get("parent_folder_id"):
-        return f"{SYSTEM_FOLDER_NAMES[SYSTEM_ROLE_AUTRES]} › {PORTAL_FOLDER_NAME}"
-    return PORTAL_FOLDER_NAME
 
 
 @reception_bp.post("/lots/<inv_id>/<batch>/fichiers/<int:seq>/refuser")

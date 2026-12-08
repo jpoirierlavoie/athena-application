@@ -111,8 +111,8 @@ def test_la_simulation_est_le_defaut_et_n_ecrit_rien(store, capsys):
     assert "SIMULATION" in out and "rien n'a été écrit" in out
     # Ce que --apply ferait : 18 dossiers à créer, l'ancien « Projets »
     # adopté (estampillé) et déplacé sous « Interne ».
-    assert "2026-001 : à créer 18 · à adopter 1 · à déplacer 1 · bloqués 0" in out
-    assert "2026-002 : à créer 19 · à adopter 0 · à déplacer 0 · bloqués 0" in out
+    assert "2026-001 : à créer 17 · à adopter 1 · à déplacer 1 · bloqués 0" in out
+    assert "2026-002 : à créer 18 · à adopter 0 · à déplacer 0 · bloqués 0" in out
     # --dry-run explicite : la même chose.
     capsys.readouterr()
     assert script.main(["--dry-run"]) == 0
@@ -143,8 +143,8 @@ def test_l_ecriture_donne_l_arbre_et_deplace_l_ancien_projets(store, capsys):
 
     assert script.main(["--apply"]) == 0
 
-    assert "Interne / Projets" in _paths(store) and len(_folders(store)) == 19
-    assert len(_folders(store, "d2")) == 19
+    assert "Travaux / Projets" in _paths(store) and len(_folders(store)) == 18
+    assert len(_folders(store, "d2")) == 18
     # L'ancien « Projets » de la racine est LE dossier système, déplacé sous
     # « Interne » — pas un second « Projets ».
     leg = store.peek("folders/leg")
@@ -157,7 +157,7 @@ def test_l_ecriture_donne_l_arbre_et_deplace_l_ancien_projets(store, capsys):
         assert store.peek(f"documents/{doc_id}") == data
     assert not [p for _kind, p in _ops(store) if p.startswith("documents/")]
     out = capsys.readouterr().out
-    assert "2026-001 : créés 18 · adoptés 1 · déplacés 1 · bloqués 0" in out
+    assert "2026-001 : créés 17 · adoptés 1 · déplacés 1 · bloqués 0" in out
     assert "SIMULATION" not in out
 
 
@@ -183,7 +183,7 @@ def test_dossier_ne_traite_que_ce_dossier(store, capsys):
 
     assert script.main(["--apply", "--dossier", "d2"]) == 0
 
-    assert len(_folders(store, "d2")) == 19
+    assert len(_folders(store, "d2")) == 18
     assert set(_folders(store)) == {"leg"}            # d1 intact
     out = capsys.readouterr().out
     assert "2026-002" in out and "2026-001" not in out
@@ -198,7 +198,7 @@ def test_un_dossier_introuvable_est_une_erreur(store, capsys):
 def test_statuts_restreint_les_dossiers_traites(store, capsys):
     assert script.main(["--apply", "--statuts", "fermé"]) == 0
 
-    assert _folders(store) == {} and len(_folders(store, "d2")) == 19
+    assert _folders(store) == {} and len(_folders(store, "d2")) == 18
     out = capsys.readouterr().out
     assert "2026-002" in out and "2026-001" not in out
 
@@ -206,7 +206,7 @@ def test_statuts_restreint_les_dossiers_traites(store, capsys):
 def test_par_defaut_tous_les_statuts_meme_absent(store, capsys):
     store.seed("dossiers/d3", {"id": "d3", "file_number": "2019-004"})
     assert script.main(["--apply"]) == 0
-    assert len(_folders(store, "d3")) == 19
+    assert len(_folders(store, "d3")) == 18
 
 
 def test_un_statut_inconnu_refuse_sans_rien_lire_ni_ecrire(store, capsys):
@@ -248,7 +248,7 @@ def test_un_dossier_bloque_est_dit_et_le_reste_est_ecrit(store, capsys):
     destination). Il reste où il est, le reste de l'arbre est écrit, la
     raison est dite, et le code de sortie est 1."""
     _seed_folder(store, SID("d1", "projets"), "Projets", system_role="projets")
-    _seed_folder(store, "int", "Interne")
+    _seed_folder(store, "int", "Travaux")
     _seed_folder(store, "sien", "Projets", "int")
 
     assert script.main(["--apply"]) == 1
@@ -256,13 +256,13 @@ def test_un_dossier_bloque_est_dit_et_le_reste_est_ecrit(store, capsys):
     out = capsys.readouterr().out
     assert ("[!] bloqué : « Projets » — ne peut être déplacé : un dossier du "
             "même nom existe déjà à la destination — laissé où il est") in out
-    # Le « Projets » du juriste est DANS « Interne », désormais un dossier
+    # Le « Projets » du juriste est DANS « Travaux », désormais un dossier
     # de l'application : son sous-classement, jamais listé « à vérifier » —
     # la ligne « bloqué » dit déjà ce qui gêne. Le déplacement bloqué n'est
-    # pas annoncé comme fait ; l'adoption d'« Interne » l'est.
+    # pas annoncé comme fait ; l'adoption d'« Travaux » l'est.
     assert "à vérifier : « Projets »" not in out
     assert "« Projets » est rangé" not in out
-    assert ("« Interne » existant est désormais le dossier de "
+    assert ("« Travaux » existant est désormais le dossier de "
             "l'application") in out
     assert store.peek(f"folders/{SID('d1', 'projets')}")["parent_folder_id"] is None
     assert store.peek("folders/int")["system_role"] == "interne"
@@ -298,7 +298,7 @@ def test_un_dossier_illisible_est_en_echec_et_les_autres_sont_traites(
     assert script.main(["--apply"]) == 1
 
     assert _folders(store) == {}                     # rien écrit sur d1
-    assert len(_folders(store, "d2")) == 19
+    assert len(_folders(store, "d2")) == 18
     out = capsys.readouterr().out
     assert f"[ECHEC] 2026-001 : {folder.READ_ERROR}" in out
     assert "Dossiers traités : 1 · en échec : 1" in out
@@ -327,18 +327,18 @@ def _ligne(out: str, ref: str) -> str:
 
 
 def test_un_dossier_ordinaire_repris_par_son_nom_se_lit_a_jour(store, capsys):
-    """Le juriste avait sa propre « Correspondance » à la racine : l'arbre
+    """Le juriste avait sa propre « Procédures » à la racine : l'arbre
     la REPREND par son nom (rien n'y est écrit, jamais). Une seconde
     exécution n'écrit rien et lit « (à jour) » — la reprise est comptée à
     part, « repris : 1 », sans rendre la ligne en attente."""
-    _seed_folder(store, "sienne", "Correspondance")
+    _seed_folder(store, "sienne", "Procédures")
     avant = store.peek("folders/sienne")
 
     assert script.main(["--apply"]) == 0
     premier = capsys.readouterr().out
     assert _ligne(premier, "2026-001").endswith(
-        "créés 18 · adoptés 0 · déplacés 0 · bloqués 0 — repris : 1")
-    assert "Correspondance / Courriels" in _paths(store)
+        "créés 17 · adoptés 0 · déplacés 0 · bloqués 0 — repris : 1")
+    assert "Procédures / Pièces" in _paths(store)
     assert store.peek("folders/sienne") == avant       # jamais estampillée
     store.reset_logs()
 
@@ -419,10 +419,10 @@ def test_la_simulation_dit_chaque_adoption_et_chaque_deplacement(store, capsys):
     verrou = "(ne se renommera plus, ne se déplacera plus)"
     assert f"« Mandat » existant sera le dossier de l'application {verrou}" in lignes
     assert f"« Projets » existant sera le dossier de l'application {verrou}" in lignes
-    assert "« Projets » sera rangé sous « Interne »" in lignes
+    assert "« Projets » sera rangé sous « Travaux »" in lignes
     assert (f"« Reçus du portail » existant sera le dossier de "
             f"l'application {verrou}") in lignes
-    assert "« Reçus du portail » sera rangé sous « Autres »" in lignes
+    assert "« Reçus du portail » sera rangé sous « Correspondance »" in lignes
     # Les noms de l'ARBORESCENCE, jamais le nom stocké.
     assert "« mandat »" not in out
     assert store.commits == []
@@ -440,14 +440,14 @@ def test_l_ecriture_dit_chaque_adoption_et_chaque_deplacement_une_fois(
     verrou = "(ne se renomme plus, ne se déplace plus)"
     assert (f"« Mandat » existant est désormais le dossier de "
             f"l'application {verrou}") in lignes
-    assert "« Projets » est rangé sous « Interne »" in lignes
-    assert "« Reçus du portail » est rangé sous « Autres »" in lignes
+    assert "« Projets » est rangé sous « Travaux »" in lignes
+    assert "« Reçus du portail » est rangé sous « Correspondance »" in lignes
     assert not [l for l in lignes if " sera " in l]
     assert _ligne(out, "2026-001").endswith(
-        "créés 16 · adoptés 3 · déplacés 2 · bloqués 0")
+        "créés 15 · adoptés 3 · déplacés 2 · bloqués 0")
     # Ce qui est dit est ce qui est stocké.
     assert store.peek("folders/sien")["system_role"] == "mandat"
-    assert store.peek("folders/recus")["parent_folder_id"] == NID("d1", "autres")
+    assert store.peek("folders/recus")["parent_folder_id"] == NID("d1", "correspondance")
     # Une seconde écriture : plus rien à dire.
     capsys.readouterr()
     assert script.main(["--apply"]) == 0
@@ -466,7 +466,7 @@ def test_un_dossier_dans_un_sous_arbre_systeme_n_est_jamais_liste(store, capsys)
     _seed_folder(store, SID("d1", "portail"), "Reçus du portail",
                  system_role="portail")
     _seed_folder(store, "courriels", "Courriels", SID("d1", "portail"))
-    _seed_folder(store, "int", "Interne")
+    _seed_folder(store, "int", "Travaux")
     _seed_folder(store, "pieces", "Pièces", "int")
 
     assert script.main([]) == 0
@@ -479,18 +479,18 @@ def test_un_dossier_dans_un_sous_arbre_systeme_n_est_jamais_liste(store, capsys)
 def test_un_homonyme_donne_le_nom_de_son_parent_quand_c_est_un_nom_de_l_arbre(
     store, capsys,
 ):
-    """Un « Jugements » rangé dans la « Correspondance » du juriste : le
+    """Un « Courriels » rangé dans les « Procédures » du juriste : le
     parent est nommé (c'est un nom de l'arborescence). Un « Pièces » rangé
     dans un dossier au nom d'un client : le parent n'est JAMAIS nommé."""
-    _seed_folder(store, "corr", "Correspondance")
-    _seed_folder(store, "jug", "Jugements", "corr")
+    _seed_folder(store, "proc", "Procédures")
+    _seed_folder(store, "cour", "Courriels", "proc")
     _seed_folder(store, "client", CLIENT)
     _seed_folder(store, "pieces", "Pièces", "client")
 
     assert script.main(["--apply"]) == 0
 
     out = capsys.readouterr().out
-    assert ("à vérifier : « Jugements » (dans « Correspondance ») porte le "
+    assert ("à vérifier : « Courriels » (dans « Procédures ») porte le "
             "nom d'un dossier de l'arborescence sans en être un") in out
     assert ("à vérifier : « Pièces » (dans un sous-dossier) porte le nom "
             "d'un dossier de l'arborescence sans en être un") in out

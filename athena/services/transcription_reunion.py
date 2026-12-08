@@ -10,10 +10,10 @@ Orchestration uniquement (principe « One door per rule ») :
      et des métadonnées/notes Markdown dans ``meeting_transcripts/{hid}``.
 2. Versement idempotent en un clic (« Verser ») ou rejet (« Écarter ») depuis la
    Réception ou le connecteur MCP :
-   - Création d'une Note Athéna (+ bump CTag DavX5) ;
-   - Génération et classement de la transcription ``.docx`` dans ``Interne`` ;
-   - Dépôt facultatif des deux ``.docx`` dans OneDrive ``Interne`` lorsque
-     ``Config.courrier_configured()`` est vrai, avec suivi d'avancement par étape.
+   - Création d'une Note Athéna (+ bump CTag DavX5) — les synthèses restent
+     strictement dans Notes ;
+   - Génération et classement de la transcription ``.docx`` dans ``Travaux``
+     (répliquée vers SharePoint de façon asynchrone par ``services.miroir_onedrive``).
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from typing import Any, Optional
 from config import Config
 from dav.sync import bump_ctag, collection_for
 from models import concurrency
-from models import doc_template
 from models import document as document_model
 from models import dossier as dossier_model
 from models import folder as folder_model
@@ -35,8 +34,7 @@ from models import transcription_reunion as tr_model
 from security import sanitize
 from services import courrier as courrier_service
 from tz import to_mtl
-from utils import deadlines, docx_fill, graph_courrier, graph_teams, note_docx, storage_identity, transcription_docx, webvtt
-from utils.cabinet import cabinet_dict
+from utils import deadlines, graph_teams, storage_identity, transcription_docx, webvtt
 from utils.format_fr import format_date_fr
 from utils.graph import GraphError, GraphNotConfigured
 from utils.logging_setup import log_bookings_event, log_unexpected
@@ -133,44 +131,6 @@ def _default_note_title(hearing: dict[str, Any]) -> str:
         mtl_day = to_mtl(start).date()
         return f"{title} — {mtl_day.isoformat()}"[:200]
     return title[:200]
-
-
-def _note_docx_bytes(
-    *,
-    note_doc: dict[str, Any],
-    dossier: dict[str, Any],
-    date_label: str,
-) -> bytes:
-    tpl = doc_template.get_note_template()
-    tpl_bytes = doc_template.template_file_bytes(tpl) if tpl else None
-    if tpl and tpl_bytes:
-        try:
-            ctx = note_docx.build_note_context(
-                note_doc,
-                dossier=dossier,
-                firm=cabinet_dict(),
-                today=deadlines.today_mtl(),
-            )
-            values = note_docx.assemble_note_print_values(tpl, ctx)
-            return docx_fill.fill_docx(tpl_bytes, values, rich_values=ctx.rich_values)
-        except Exception:
-            log_unexpected(
-                "transcription: note gabarit fill failed, falling back to standalone docx",
-                template_id=str(tpl.get("id") or ""),
-            )
-    dossier_label = str(dossier.get("file_number") or "")
-    if dossier.get("title"):
-        dossier_label = (
-            f"{dossier_label} — {dossier['title']}" if dossier_label else str(dossier["title"])
-        )
-    cat = str(note_doc.get("category") or "")
-    return transcription_docx.build_standalone_note_docx(
-        title=str(note_doc.get("title") or "Notes de réunion"),
-        dossier_label=dossier_label,
-        date_label=date_label,
-        category_label=_CATEGORY_LABELS.get(cat, cat),
-        markdown_text=str(note_doc.get("content") or ""),
-    )
 
 
 def verifier_une_reunion(
@@ -511,7 +471,7 @@ def verser_transcription(
         if folder_errors or interne_folder is None:
             return (
                 None,
-                folder_errors or ["Impossible de résoudre le dossier système « Interne »."],
+                folder_errors or ["Impossible de résoudre le dossier système « Travaux »."],
                 warnings,
             )
 
@@ -660,80 +620,12 @@ def verser_transcription(
             current_etag = concurrency.etag_of(working_tr)
             progress = dict(working_tr.get("versement") or {})
 
-    # Étape C : Dépôt OneDrive facultatif dans {racine}/{dossier}/Interne
-    od_note_id = str(progress.get("onedrive_note_item_id") or "")
-    od_tx_id = str(progress.get("onedrive_transcript_item_id") or "")
+    # Synthèses conservées strictement dans Notes (aucun dépôt direct OneDrive/SharePoint).
+    od_note_id = ""
+    od_tx_id = ""
+    onedrive_statut = "retire"
 
-    def _od_status_suffix(exc: Exception) -> str:
-        if isinstance(exc, graph_courrier.CourrierGraphError) and exc.status_code is not None:
-            return f" (HTTP {exc.status_code})"
-        return ""
-
-    if Config.courrier_configured():
-        if not od_note_id:
-            note_bytes = _note_docx_bytes(
-                note_doc=note_doc, dossier=dossier, date_label=date_label
-            )
-            note_filename = _safe_docx_filename("Notes", date_iso, cleaned_title)
-            try:
-                od_res = courrier_service.deposer_docx_interne_onedrive(
-                    user_id=uid,
-                    dossier_numero=dossier_num,
-                    dossier_titre=dossier_titre,
-                    nom_fichier=note_filename,
-                    contenu_docx=note_bytes,
-                )
-            except (graph_courrier.CourrierGraphError, graph_courrier.CourrierNotConfigured) as exc:
-                log_unexpected("transcription: OneDrive note upload failed", hearing_id=hearing_id)
-                return (
-                    working_tr,
-                    [
-                        f"Versement Athéna enregistré, mais le dépôt des notes dans OneDrive a échoué{_od_status_suffix(exc)} — réessayez pour compléter OneDrive sans doublon."
-                    ],
-                    warnings,
-                )
-            od_note_id = str(od_res.get("item_id") or "")
-            saved_tr, save_errs = tr_model.save_versement_progress(
-                hearing_id,
-                expected_etag=current_etag,
-                versement_updates={"onedrive_note_item_id": od_note_id},
-                now=ts,
-            )
-            if save_errs or saved_tr is None:
-                return working_tr, save_errs or ["Suivi OneDrive impossible."], warnings
-            working_tr = saved_tr
-            current_etag = concurrency.etag_of(working_tr)
-
-        if tr.get("has_transcript") and not od_tx_id:
-            assert transcript_docx_bytes is not None
-            try:
-                od_tx_res = courrier_service.deposer_docx_interne_onedrive(
-                    user_id=uid,
-                    dossier_numero=dossier_num,
-                    dossier_titre=dossier_titre,
-                    nom_fichier=transcript_filename,
-                    contenu_docx=transcript_docx_bytes,
-                )
-            except (graph_courrier.CourrierGraphError, graph_courrier.CourrierNotConfigured) as exc:
-                log_unexpected(
-                    "transcription: OneDrive transcript upload failed",
-                    hearing_id=hearing_id,
-                )
-                return (
-                    working_tr,
-                    [
-                        f"Versement Athéna et notes OneDrive enregistrés, mais le dépôt de la transcription dans OneDrive a échoué{_od_status_suffix(exc)} — réessayez pour compléter OneDrive sans doublon."
-                    ],
-                    warnings,
-                )
-            od_tx_id = str(od_tx_res.get("item_id") or "")
-
-        onedrive_statut = "depose"
-    else:
-        onedrive_statut = "non_configure"
-        warnings.append("Module Courrier (OneDrive) non configuré : versé dans Athéna seulement.")
-
-    # Étape D : Clôture atomique & purge du WebVTT temporaire
+    # Étape C : Clôture atomique & purge du WebVTT temporaire
     final_tr, final_errs = tr_model.save_versement_progress(
         hearing_id,
         expected_etag=current_etag,

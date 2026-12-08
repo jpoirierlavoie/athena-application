@@ -137,7 +137,7 @@ def test_every_field_maps_to_a_real_config_attribute():
 
 
 def test_the_nine_four_line_is_exhaustive_and_disjoint():
-    """Les dix-sept valeurs de la couche A (9 modifiables + 8 fixées au
+    """Les dix-huit valeurs de la couche A (9 modifiables + 9 fixées au
     déploiement), plus les quatre coupe-circuits, et aucun chevauchement —
     un champ dans les deux listes serait rendu deux fois, une fois
     modifiable et une fois non."""
@@ -145,7 +145,7 @@ def test_the_nine_four_line_is_exhaustive_and_disjoint():
     deploy = set(D.DEPLOY_ONLY_FIELDS)
     kill = set(D.KILL_SWITCHES)
     assert len(editable) == 9
-    assert len(deploy) == 8
+    assert len(deploy) == 9
     assert not editable & deploy
     assert not editable & kill
     assert not deploy & kill

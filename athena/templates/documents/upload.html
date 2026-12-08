@@ -92,11 +92,11 @@
           <input type="file"
                  name="files"
                  multiple
-                 accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.tiff,.tif,.zip,.eml,.msg"
+                 accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.rtf,.txt,.csv,.md,.eml,.msg,.jpg,.jpeg,.png,.tiff,.tif,.heic,.heif,.webp,.gif,.bmp,.mp3,.m4a,.wav,.ogg,.flac,.mp4,.mov,.webm,.mkv,.avi,.zip,.7z,.rar"
                  class="sr-only"
                  @change="handleFiles($event)">
         </label>
-        <p class="text-xs text-gray-400 mt-2">PDF, Word (DOC/DOCX), Excel (XLS/XLSX), JPG, PNG, TIFF, ZIP, courriels (EML/MSG) — 200 Mo max par fichier</p>
+        <p class="text-xs text-gray-400 mt-2">PDF, Office/OpenDocument/RTF, images (JPG, PNG, TIFF, HEIC, WEBP, GIF, BMP), courriels, texte/MD, archives (ZIP, 7Z, RAR), audio et vidéo — 200 Mo max par fichier</p>
       </div>
 
       {# Selected files list #}

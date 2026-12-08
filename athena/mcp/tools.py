@@ -3867,11 +3867,12 @@ TOOLS: dict[str, dict] = {
         "description": (
             "ÉCRITURE — traite une transcription/notes Teams préparée "
             "(`get_meeting_transcripts`). `verser` crée la Note Athéna, dépose "
-            "la transcription `.docx` dans « Interne » (+ OneDrive si "
-            "configuré) et purge le WebVTT temporaire. `ecarter` purge le "
-            "WebVTT sans rien verser au dossier. Catégorie/classement posé par "
-            "le connecteur (présumé). `expected_etag` et `idempotency_key` REQUIS ; "
-            "toujours confirmer avec l'avocat avant d'appeler."
+            "la transcription `.docx` dans « Travaux » (répliquée vers "
+            "SharePoint par le miroir asynchrone) et purge le WebVTT temporaire. "
+            "`ecarter` purge le WebVTT sans rien verser au dossier. Catégorie/"
+            "classement posé par le connecteur (présumé). `expected_etag` et "
+            "`idempotency_key` REQUIS ; toujours confirmer avec l'avocat avant "
+            "d'appeler."
         ),
         "input_schema": {
             "type": "object",
@@ -5346,8 +5347,8 @@ TOOLS: dict[str, dict] = {
             "`rename` (`folder_id` + `name`), `move` (`folder_id` + "
             "`parent_folder_id`, max 5 niveaux). Répertoires système "
             "(`system_role`, non renommables ni déplaçables ici) : « "
-            "Factures » et « Déboursés » sous « Mandat », « Projets » sous « "
-            "Interne », « Reçus du portail » sous « Autres », et ces trois "
+            "Factures » et « Déboursés » sous « Mandat », « Reçus du portail » "
+            "sous « Correspondance », « Projets » sous « Travaux », et ces trois "
             "parents. « Projets » et « Reçus du portail » restent réservés à "
             "la racine. Aucune suppression."
         )
@@ -5403,7 +5404,7 @@ TOOLS: dict[str, dict] = {
             (
             "ÉCRITURE — remplit un gabarit (`kind=\"gabarit\"`) pour UN "
             "dossier et sauve le `.docx` dans son répertoire « Projets » "
-            "(sous « Interne »). Consulter d'abord "
+            "(sous « Travaux »). Consulter d'abord "
             "`list_templates(template_id, dossier_id)` et fournir seulement "
             "les `blocs` et `champs_manuels` exacts demandés (champs auto "
             "remplis par Athéna). Allégations en paragraphes non numérotés "
@@ -6142,8 +6143,9 @@ TOOLS: dict[str, dict] = {
             "Courrier : indicateur global `pret` et liste française `motifs`, "
             "compte cible, portées accordées sur le jeton, validité et "
             "expiration (heure de Montréal), absence de Mail.Send, accès "
-            "effectif à la boîte de réception et au dossier racine OneDrive, "
-            "état de l'interrupteur COURRIER_ACTIF et région d'exécution."
+            "effectif à la boîte de réception (et à la bibliothèque SharePoint "
+            "miroir si MIROIR_ONEDRIVE_ACTIF=true), état de COURRIER_ACTIF et "
+            "région d'exécution."
         ),
         "input_schema": {
             "type": "object",
@@ -6165,9 +6167,9 @@ TOOLS: dict[str, dict] = {
             "téléchargement. Retourne `cle`, `id`, `recu`, expéditeur, "
             "destinataires, objet, texte (<= 1 500 car.), `pieces`, `fil`, "
             "`etat`, `legacy_ref`, `dossier_outlook` (`AAAA-NNN` ou null), "
-            "`est_envoi` et `filtre_total` (`outlook` et `onedrive` si "
-            "`premier=0`). Budget ~25 s (`suite`). Utiliser `list_dossiers` / "
-            "`get_dossier` pour rattacher."
+            "`est_envoi` et `filtre_total` (`outlook` si `premier=0`). Budget "
+            "~25 s (`suite`). Utiliser `list_dossiers` / `get_dossier` pour "
+            "rattacher."
         ),
         "input_schema": {
             "type": "object",
@@ -6571,18 +6573,17 @@ TOOLS: dict[str, dict] = {
         ),
     },
     "save_courriels": {
-        "title": "Enregistrer des courriels dans OneDrive et Athéna",
+        "title": "Enregistrer des courriels dans Athéna",
         "description": (
             "ÉCRITURE — Enregistre des courriels Outlook et pièces dans "
-            "OneDrive (`Dossiers`) et Athéna (`category_source=\"mcp\"`, "
-            "catégorie présumée), sans jamais écraser ni déplacer dans "
-            "Outlook. Vérifie le dossier (`AAAA-NNN`), `cle` <-> "
-            "`internetMessageId` et le dossier OneDrive. Noms imposés : "
-            "`.eml` <= 80 car. ; pièces <= 100 car. préfixées d'office (voir "
-            "`pieces[].nom`), extension conservée. Retourne `nom` final et "
-            "`chemin` relatif. Conflit OneDrive : identique -> `deja_present`, "
-            "différent -> ` (2)`. Types exclus (ex. `.heic`) : sauvés dans "
-            "OneDrive, `statut_athena=\"non_pris_en_charge\"`. Exige `idempotency_key`."
+            "Athéna (`category_source=\"mcp\"`, catégorie présumée ; le miroir "
+            "asynchrone réplique ensuite vers SharePoint), sans jamais écraser ni "
+            "déplacer dans Outlook. Vérifie le dossier (`AAAA-NNN`) et `cle` <-> "
+            "`internetMessageId`. Noms imposés : `.eml` <= 80 car. ; pièces "
+            "<= 100 car. préfixées d'office (voir `pieces[].nom`), extension "
+            "conservée. Retourne `nom` final et `document_id`. Types exclus "
+            "(ex. `.xlsm`) : marqués `statut_athena=\"non_pris_en_charge\"`. "
+            "Exige `idempotency_key`."
         ),
         "input_schema": {
             "type": "object",
@@ -6690,7 +6691,7 @@ TOOLS: dict[str, dict] = {
                                 },
                             },
                         },
-                        "required": ["cle", "id", "dossier", "dossier_onedrive"],
+                        "required": ["cle", "id", "dossier"],
                         "additionalProperties": False,
                     },
                 },

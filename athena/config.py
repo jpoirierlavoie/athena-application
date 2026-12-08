@@ -310,6 +310,9 @@ class Config:
     COURRIER_ONEDRIVE_ROOT: str = (
         os.environ.get("COURRIER_ONEDRIVE_ROOT", "Dossiers").strip().strip("/")
     )
+    MIROIR_SHAREPOINT_DRIVE_ID: str = (
+        os.environ.get("MIROIR_SHAREPOINT_DRIVE_ID", "").strip()
+    )
     MIROIR_ONEDRIVE_ACTIF: bool = (
         os.environ.get("MIROIR_ONEDRIVE_ACTIF", "false").lower() == "true"
     )
@@ -319,14 +322,18 @@ class Config:
 
     @classmethod
     def courrier_configured(cls) -> bool:
-        """True when every credential and target needed by the Courrier module is set."""
+        """True when every credential needed by the Outlook Courrier module is set."""
         return bool(
             cls.GRAPH_TENANT_ID
             and cls.COURRIER_GRAPH_CLIENT_ID
             and cls.COURRIER_GRAPH_CLIENT_SECRET
             and cls.COURRIER_UPN
-            and cls.COURRIER_ONEDRIVE_ROOT
         )
+
+    @classmethod
+    def miroir_onedrive_configured(cls) -> bool:
+        """True when credentials and the target SharePoint drive id are configured."""
+        return bool(cls.courrier_configured() and cls.MIROIR_SHAREPOINT_DRIVE_ID)
 
     # Intake trigger (phase L3). False in L2: the confirmation screen shows the
     # « envoyer le formulaire d'ouverture » checkbox DISABLED with a tooltip,

@@ -59,6 +59,8 @@ def _reset_courrier_state(monkeypatch):
     monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_SECRET", "courrier-secret")
     monkeypatch.setattr(Config, "COURRIER_UPN", "juriste@cabinet.example")
     monkeypatch.setattr(Config, "COURRIER_ONEDRIVE_ROOT", "Dossiers")
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DRIVE_ID", "")
+    monkeypatch.setattr(Config, "MIROIR_ONEDRIVE_ACTIF", False)
     monkeypatch.setattr(Config, "COURRIER_ACTIF", False)
     yield
     graph_courrier._reset_token_cache_for_tests()
@@ -313,7 +315,7 @@ def test_verifier_connexion_unconfigured(monkeypatch):
 def test_verifier_connexion_healthy_montreal_expiry_and_switch(monkeypatch):
     exp_utc = datetime(2026, 11, 20, 19, 30, 0, tzinfo=timezone.utc)
     tok = _make_jwt(
-        {"roles": ["Files.ReadWrite.All", "Mail.ReadWrite"], "exp": int(exp_utc.timestamp())}
+        {"roles": ["Mail.ReadWrite", "Sites.Selected"], "exp": int(exp_utc.timestamp())}
     )
     monkeypatch.setattr(Config, "COURRIER_ACTIF", True)
     monkeypatch.setattr(
@@ -322,15 +324,32 @@ def test_verifier_connexion_healthy_montreal_expiry_and_switch(monkeypatch):
         lambda url, **kw: _FakeResponse(200, {"access_token": tok, "expires_in": 3600}),
     )
 
+    drive_calls = []
+
     def fake_get(url, **kw):
         if "/mailFolders/Inbox" in url:
             return _FakeResponse(200, {"id": "inbox-id", "totalItemCount": 3})
-        if "/drive/root:/" in url:
+        if "/drives/sp-drive-1/root" in url:
+            drive_calls.append(url)
             return _FakeResponse(200, {"id": "root-id", "folder": {"childCount": 2}})
         raise AssertionError(f"unexpected URL {url}")
 
     monkeypatch.setattr(graph_courrier._session, "get", fake_get)
 
+    # (a) Courrier-only healthy when MIROIR_ONEDRIVE_ACTIF=False and drive ID unset (zero drive GETs)
+    res_mail = handlers.get_courrier_connexion({})
+    assert res_mail["interrupteur_actif"] is True
+    assert res_mail["configure"] is True
+    assert res_mail["boite_accessible"] is True
+    assert res_mail["onedrive_accessible"] is False
+    assert res_mail["erreur"] is None
+    assert res_mail["pret"] is True
+    assert res_mail["motifs"] == []
+    assert drive_calls == []
+
+    # (b) SharePoint mirror enabled + reachable -> onedrive_accessible=True & pret=True
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DRIVE_ID", "sp-drive-1")
+    monkeypatch.setattr(Config, "MIROIR_ONEDRIVE_ACTIF", True)
     res = handlers.get_courrier_connexion({})
     assert res["interrupteur_actif"] is True
     assert res["configure"] is True
@@ -338,13 +357,14 @@ def test_verifier_connexion_healthy_montreal_expiry_and_switch(monkeypatch):
     assert res["jeton_valide"] is True
     assert res["expiration"] == "2026-11-20T14:30:00-05:00"
     assert res["reconsentement_requis"] is False
-    assert res["portees"] == ["Files.ReadWrite.All", "Mail.ReadWrite"]
+    assert res["portees"] == ["Mail.ReadWrite", "Sites.Selected"]
     assert res["envoi_absent"] is True
     assert res["boite_accessible"] is True
     assert res["onedrive_accessible"] is True
     assert res["erreur"] is None
     assert res["pret"] is True
     assert res["motifs"] == []
+    assert len(drive_calls) == 1
 
     # Flip COURRIER_ACTIF off: probes succeed, yet pret is False with clear motif.
     monkeypatch.setattr(Config, "COURRIER_ACTIF", False)
@@ -394,8 +414,10 @@ def test_verifier_connexion_refuses_mail_send_and_skips_probes(monkeypatch):
 
 
 def test_verifier_connexion_inbox_403_and_onedrive_ok(monkeypatch):
-    tok = _make_jwt({"roles": ["Files.ReadWrite.All", "Mail.ReadWrite"]})
+    tok = _make_jwt({"roles": ["Sites.Selected", "Mail.ReadWrite"]})
     monkeypatch.setattr(Config, "COURRIER_ACTIF", True)
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DRIVE_ID", "sp-drive-1")
+    monkeypatch.setattr(Config, "MIROIR_ONEDRIVE_ACTIF", True)
     monkeypatch.setattr(
         graph_courrier._session,
         "post",
@@ -421,8 +443,10 @@ def test_verifier_connexion_inbox_403_and_onedrive_ok(monkeypatch):
 
 
 def test_verifier_connexion_onedrive_404_and_non_folder(monkeypatch):
-    tok = _make_jwt({"roles": ["Files.ReadWrite.All", "Mail.ReadWrite"]})
+    tok = _make_jwt({"roles": ["Sites.Selected", "Mail.ReadWrite"]})
     monkeypatch.setattr(Config, "COURRIER_ACTIF", True)
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DRIVE_ID", "sp-drive-1")
+    monkeypatch.setattr(Config, "MIROIR_ONEDRIVE_ACTIF", True)
     monkeypatch.setattr(
         graph_courrier._session,
         "post",
@@ -440,9 +464,9 @@ def test_verifier_connexion_onedrive_404_and_non_folder(monkeypatch):
     assert res["boite_accessible"] is True
     assert res["onedrive_accessible"] is False
     assert res["reconsentement_requis"] is False
-    assert "OneDrive" in res["erreur"]
+    assert "SharePoint" in res["erreur"]
     assert res["pret"] is False
-    assert res["motifs"] == ["Dossier racine OneDrive inaccessible."]
+    assert res["motifs"] == ["Bibliothèque SharePoint miroir inaccessible."]
 
     def fake_get_file(url, **kw):
         if "/mailFolders/Inbox" in url:
@@ -455,4 +479,13 @@ def test_verifier_connexion_onedrive_404_and_non_folder(monkeypatch):
     assert res2["onedrive_accessible"] is False
     assert "pas un dossier" in res2["erreur"]
     assert res2["pret"] is False
-    assert res2["motifs"] == ["Dossier racine OneDrive inaccessible."]
+    assert res2["motifs"] == ["Bibliothèque SharePoint miroir inaccessible."]
+
+    # Missing MIROIR_SHAREPOINT_DRIVE_ID while mirror switch is ON fails cleanly without /drives call
+    monkeypatch.setattr(Config, "MIROIR_SHAREPOINT_DRIVE_ID", "")
+    res3 = handlers.get_courrier_connexion({})
+    assert res3["boite_accessible"] is True
+    assert res3["onedrive_accessible"] is False
+    assert "MIROIR_SHAREPOINT_DRIVE_ID" in res3["erreur"]
+    assert res3["pret"] is False
+    assert res3["motifs"] == ["Bibliothèque SharePoint miroir inaccessible."]

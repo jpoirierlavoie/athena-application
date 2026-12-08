@@ -110,13 +110,17 @@ INTAKE_CHAMP_MAX_PAR_NOM = {
 INTAKE_BROUILLON_MAX = 2500
 INTAKE_CONSENTEMENT_VERSION = "1"
 
-# Inert-handling whitelist (spec §7.5): notably NO svg/html/htm/js. ZIP est
-# admis depuis la décision utilisateur 2026-08-11 (remplace le refus v1 —
-# décision D-4) ; l'archive reste INERTE, rien côté serveur ne la décompresse.
+# Inert-handling whitelist (spec §7.5, aligned 1:1 with document.ALLOWED_EXTENSIONS):
+# notably NO svg/html/htm/js and NO macro-enabled Office (.docm/.xlsm/.pptm).
+# Archives remain INERT: nothing server-side ever unpacks them.
 PORTAIL_EXTENSIONS = {
-    "pdf", "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff",
-    "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "eml", "msg",
-    "zip", "mp3", "m4a", "wav", "mp4", "mov",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "odt", "ods", "odp", "rtf", "txt", "csv", "md",
+    "eml", "msg",
+    "jpg", "jpeg", "png", "tif", "tiff", "heic", "heif", "webp", "gif", "bmp",
+    "mp3", "m4a", "wav", "ogg", "flac",
+    "mp4", "mov", "webm", "mkv", "avi",
+    "zip", "7z", "rar",
 }
 
 # ── Lazy secret resolution (mirror of config.py's policy) ────────────────

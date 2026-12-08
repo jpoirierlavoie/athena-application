@@ -33,12 +33,13 @@ Lot 2A, step T2 (2026-09-27) — hardened before the connector reaches it:
   errors, and duplicated on a read error; it is gone (see
   :func:`ensure_system_folder`).
 
-The default tree (2026-09-30) — the lawyer's decision: every dossier
-receives eighteen folders (:data:`DEFAULT_TREE`), seven of them the
+The default tree (2026-09-30, rationalized 2026-12-07) — every dossier receives
+eighteen folders (:data:`DEFAULT_TREE`) under four roots (``Mandat``,
+``Procédures``, ``Correspondance``, ``Travaux``), seven of them the
 application's own — « Mandat » with « Factures » and « Déboursés »,
-« Interne » with « Projets », « Autres » with « Reçus du portail ». « Projets »
-and « Reçus du portail » therefore no longer live at the root; they keep
-their roles and their ids. ONE writer (:func:`_ensure`) and ONE pure planner
+« Correspondance » with « Reçus du portail », « Travaux » (formerly
+« Interne », keeping key/role ``interne`` so deterministic ids never fork)
+with « Projets ». ONE writer (:func:`_ensure`) and ONE pure planner
 (:func:`_plan`) serve the tree (:func:`ensure_default_tree`, at a dossier's
 creation, the Fichiers tab's button and the backfill) and a single system
 folder (:func:`ensure_system_folder`, at use time). The legacy rules — the
@@ -118,10 +119,10 @@ class DefaultFolder:
 SYSTEM_ROLE_MANDAT = "mandat"
 SYSTEM_ROLE_FACTURES = "factures"
 SYSTEM_ROLE_DEBOURSES = "debourses"
+SYSTEM_ROLE_CORRESPONDANCE = "correspondance"
+SYSTEM_ROLE_PORTAIL = "portail"
 SYSTEM_ROLE_INTERNE = "interne"
 SYSTEM_ROLE_PROJETS = "projets"
-SYSTEM_ROLE_AUTRES = "autres"
-SYSTEM_ROLE_PORTAIL = "portail"
 
 # All generated documents (gabarits + notes d'honoraires) land in this
 # per-dossier folder (Phase H.2).
@@ -132,7 +133,8 @@ GENERATED_FOLDER_NAME = "Projets"
 PORTAL_FOLDER_NAME = "Reçus du portail"
 
 # Parent first. The display names of « Projets » and « Reçus du portail »
-# stay the ones the application has always used.
+# stay the ones the application has always used; « Travaux » keeps node key
+# and system_role ``interne`` so existing deterministic folder IDs stay fixed.
 DEFAULT_TREE: tuple[DefaultFolder, ...] = (
     DefaultFolder("mandat", "Mandat", None, SYSTEM_ROLE_MANDAT),
     DefaultFolder("verifications", "Vérifications", "mandat"),
@@ -142,17 +144,16 @@ DEFAULT_TREE: tuple[DefaultFolder, ...] = (
     DefaultFolder("procedures", "Procédures"),
     DefaultFolder("notification", "Notification", "procedures"),
     DefaultFolder("pieces", "Pièces", "procedures"),
-    DefaultFolder("engagements", "Engagements", "procedures"),
     DefaultFolder("transcriptions", "Transcriptions", "procedures"),
     DefaultFolder("proces_verbaux", "Procès-verbaux", "procedures"),
     DefaultFolder("jugements", "Jugements", "procedures"),
-    DefaultFolder("correspondance", "Correspondance"),
+    DefaultFolder("correspondance", "Correspondance", None, SYSTEM_ROLE_CORRESPONDANCE),
     DefaultFolder("courriels", "Courriels", "correspondance"),
-    DefaultFolder("interne", "Interne", None, SYSTEM_ROLE_INTERNE),
+    DefaultFolder("engagements", "Engagements", "correspondance"),
+    DefaultFolder("documents_client", "Documents du client", "correspondance"),
+    DefaultFolder("portail", PORTAL_FOLDER_NAME, "correspondance", SYSTEM_ROLE_PORTAIL),
+    DefaultFolder("interne", "Travaux", None, SYSTEM_ROLE_INTERNE),
     DefaultFolder("projets", GENERATED_FOLDER_NAME, "interne", SYSTEM_ROLE_PROJETS),
-    DefaultFolder("autres", "Autres", None, SYSTEM_ROLE_AUTRES),
-    DefaultFolder("portail", PORTAL_FOLDER_NAME, "autres", SYSTEM_ROLE_PORTAIL),
-    DefaultFolder("documents_client", "Documents du client", "autres"),
 )
 _NODES: dict[str, DefaultFolder] = {n.key: n for n in DEFAULT_TREE}
 
@@ -426,7 +427,7 @@ def is_system_folder(
     """True when *folder* is one of its dossier's system folders.
 
     A folder carrying a ``system_role`` always is — wherever it sits (since
-    the default tree, « Projets » lives under « Interne »). An unstamped
+    the default tree, « Projets » lives under « Travaux »). An unstamped
     folder is one only when it is the legacy holder of a LEGACY role: a ROOT
     folder bearing that role's name, the oldest such, while no folder
     carries the role — which *folders* lets this decide. Pass ALL of the
@@ -804,20 +805,19 @@ def create_folder(
     if parent_id:
         _touch_folder(dossier_id, parent_id)
 
-    _dispatch_onedrive("sync_folder", dossier_id=dossier_id, folder_id=folder_id)
     return folder, []
 
 
-def _dispatch_onedrive(action: str, **payload) -> None:
-    """Best-effort post-commit async mirror dispatch (never raises)."""
+def _mark_onedrive_deleted(kind: str, *parts: str) -> None:
+    """Best-effort post-commit mirror tombstone (never raises)."""
     try:
         from services import miroir_onedrive
 
-        miroir_onedrive.enqueue_event(action, **payload)
+        miroir_onedrive.mark_deleted(kind, *parts)
     except Exception as exc:
         logger.warning(
-            "folder onedrive dispatch failed (%s): %s",
-            action,
+            "folder onedrive tombstone failed (%s): %s",
+            kind,
             type(exc).__name__,
         )
 
@@ -1077,7 +1077,7 @@ def ensure_default_tree(
 ) -> tuple[Optional[TreeReport], list[str]]:
     """Give *dossier_id* the default tree — created, completed, or (with
     ``relocate``, the button and the backfill) with its old root « Projets »
-    and « Reçus du portail » moved under « Interne » and « Autres ».
+    and « Reçus du portail » moved under « Travaux » and « Correspondance ».
 
     Returns ``(report, [])`` or ``(None, french_errors)``. Idempotent: a
     second run writes nothing. A node that cannot be placed is reported in
@@ -1100,7 +1100,7 @@ def ensure_system_folder(
     Leaf first (:func:`_plan`): the role's folder wherever it is — stamped,
     or the legacy root « Projets » / « Reçus du portail », adopted IN PLACE
     (only the button and the backfill move it); missing, it is created under
-    its parent, which is found or created first (« Interne » for
+    its parent, which is found or created first (« Travaux » for
     « Projets », « Mandat » for « Factures »…). Two generations racing on a
     new dossier land in ONE folder: the ids are deterministic, and the
     writing transaction re-reads what it locks.
@@ -1209,8 +1209,6 @@ def _ensure(
             # else is a refusal whose wording promises nothing either way.
             landed = _landed_plan(dossier_id, target, relocate)
             if landed is not None:
-                if landed.writes:
-                    _dispatch_onedrive("sync_dossier_tree", dossier_id=dossier_id)
                 return landed, []
             return _refused(dossier_id, target, [CREATE_ERROR])
     if committed is None:
@@ -1225,7 +1223,6 @@ def _ensure(
     for w in committed.writes:
         provenance.note_commit(COLLECTION, w.folder_id, idempotent=True)
     _log_tree_events(dossier_id, committed, target)
-    _dispatch_onedrive("sync_dossier_tree", dossier_id=dossier_id)
     return committed, []
 
 
@@ -1398,7 +1395,6 @@ def rename_folder(
         provenance.note_commit(COLLECTION, folder_id)
         if folder.get("parent_folder_id"):
             _touch_folder(dossier_id, folder["parent_folder_id"])
-        _dispatch_onedrive("sync_folder", dossier_id=dossier_id, folder_id=folder_id)
     return folder, [], changed
 
 
@@ -1477,7 +1473,6 @@ def move_folder(
     for parent in (old_parent, target):
         if parent:
             _touch_folder(dossier_id, parent)
-    _dispatch_onedrive("sync_folder", dossier_id=dossier_id, folder_id=folder_id)
     return folder, [], True
 
 
@@ -1774,23 +1769,15 @@ def delete_folder(
     if parent_id:
         _touch_folder(dossier_id, parent_id)
 
-    moved_ids = (
-        [d["id"] for d in documents if d.get("id")]
-        if contents == CONTENTS_MOVE
-        else []
-    )
     deleted_ids = (
         [d["id"] for d in supprimes if d.get("id")]
         if contents == CONTENTS_DELETE
         else []
     )
-    _dispatch_onedrive(
-        "delete_folder",
-        dossier_id=dossier_id,
-        folder_ids=folder_ids,
-        moved_document_ids=moved_ids,
-        deleted_document_ids=deleted_ids,
-    )
+    for d_id in deleted_ids:
+        _mark_onedrive_deleted("doc", str(d_id))
+    for fid in folder_ids:
+        _mark_onedrive_deleted("folder", str(fid))
 
     return True, "", {
         "folders": [folders_by_id.get(fid, {"id": fid}) for fid in folder_ids],

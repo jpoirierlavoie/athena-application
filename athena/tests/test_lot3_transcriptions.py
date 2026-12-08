@@ -341,7 +341,7 @@ def test_copilot_2h_wait_vs_manual_override_and_24h_giveup(fake_world, monkeypat
     assert fake.peek("hearings/h2")["transcript_status"] == "aucune"
 
 
-def test_verser_without_onedrive_and_with_onedrive_partial_retry_idempotency(
+def test_verser_athena_only_note_and_travaux_docx_idempotent(
     fake_world, monkeypatch
 ):
     fake, bucket = fake_world
@@ -375,7 +375,6 @@ def test_verser_without_onedrive_and_with_onedrive_partial_retry_idempotency(
 
     monkeypatch.setattr(document_model, "ingest_blob_as_document", fake_ingest)
 
-    # Cas A : OneDrive non configuré (prod actuelle) -> réussit dans Athéna + avertissement
     doc_a, errs_a, warns_a = tx_service.verser_transcription(
         "h1",
         dossier_id="d1",
@@ -386,115 +385,28 @@ def test_verser_without_onedrive_and_with_onedrive_partial_retry_idempotency(
         user_id="avocat@cabinet.example",
     )
     assert errs_a == []
+    assert warns_a == []
     assert doc_a["status"] == "versee"
-    assert doc_a["versement"]["onedrive_statut"] == "non_configure"
-    assert any("OneDrive" in w for w in warns_a)
+    assert doc_a["versement"]["onedrive_statut"] == "retire"
+    assert doc_a["versement"]["onedrive_note_item_id"] == ""
+    assert doc_a["versement"]["onedrive_transcript_item_id"] == ""
     assert len(ingested) == 1
     assert staged_path not in bucket.objects
     assert fake.peek("dav_sync/dossier:d1")["ctag"] != "ctag-0"
 
-    # Cas B : OneDrive configuré + échec sur la transcription OneDrive au 1er essai -> reprise sans doublon
-    _seed_hearing(fake, "h2")
-    staged_h2 = tr_model.stage_vtt_bytes(vtt, user_id="u1", hearing_id="h2")
-    tr_h2, _ = tr_model.upsert_staged_transcription(
-        "h2",
-        online_meeting_id="om-2",
+    # Re-calling with same status/decision is idempotent (no duplicate Note/doc)
+    replay_doc, replay_errs, _ = tx_service.verser_transcription(
+        "h1",
         dossier_id="d1",
-        has_transcript=True,
-        transcript_cue_count=1,
-        transcript_speakers=["Me Dupont"],
-        staged_vtt_path=staged_h2,
-        has_insights=True,
-        copilot_markdown="## Synthèse\n\n- Point 1",
-    )
-    monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_ID", "cg-id")
-    monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_SECRET", "cg-sec")
-    monkeypatch.setattr(Config, "COURRIER_UPN", "avocat@cabinet.example")
-    monkeypatch.setattr(Config, "COURRIER_ONEDRIVE_ROOT", "Dossiers")
-
-    od_calls = []
-
-    def flaky_onedrive(**kw):
-        od_calls.append(kw["nom_fichier"])
-        if len(od_calls) == 2:
-            raise graph_courrier.CourrierGraphError("OneDrive timeout")
-        return {"statut": "cree", "item_id": f"od-item-{len(od_calls)}", "nom": kw["nom_fichier"]}
-
-    monkeypatch.setattr(courrier_service, "deposer_docx_interne_onedrive", flaky_onedrive)
-
-    notes_before = len(fake.peek_collection("notes"))
-    partial_tr, errs_b1, _ = tx_service.verser_transcription(
-        "h2",
-        dossier_id="d1",
-        note_title="Rencontre Teams",
-        note_category="rencontre",
-        markdown_content="## Synthèse\n\n- Point 1",
-        expected_etag=tr_h2["etag"],
-        user_id="avocat@cabinet.example",
-    )
-    assert errs_b1 and "OneDrive" in errs_b1[0] and "HTTP" not in errs_b1[0]
-    assert partial_tr["status"] == "a_revoir"
-    assert len(fake.peek_collection("notes")) == notes_before + 1
-    assert partial_tr["versement"]["onedrive_note_item_id"] == "od-item-1"
-    assert len(od_calls) == 2
-
-    # 2e essai avec le NOUVEL etag : NE recrée ni la note Athéna, ni le doc Athéna, ni la note OneDrive
-    final_tr, errs_b2, _ = tx_service.verser_transcription(
-        "h2",
-        dossier_id="d1",
-        note_title="Rencontre Teams",
-        note_category="rencontre",
-        markdown_content="## Synthèse\n\n- Point 1",
-        expected_etag=partial_tr["etag"],
-        user_id="avocat@cabinet.example",
-    )
-    assert errs_b2 == []
-    assert final_tr["status"] == "versee"
-    assert len(fake.peek_collection("notes")) == notes_before + 1
-    assert len(ingested) == 2  # +1 pour h2 uniquement au 1er essai
-    assert len(od_calls) == 3  # uniquement le .docx transcription réessayé!
-    assert final_tr["versement"]["onedrive_transcript_item_id"] == "od-item-3"
-
-
-def test_verser_onedrive_error_surfaces_http_status_code_without_pii(
-    fake_world, monkeypatch
-):
-    fake, _bucket = fake_world
-    _seed_hearing(fake, "h-404")
-    tr_doc, _ = tr_model.upsert_staged_transcription(
-        "h-404",
-        online_meeting_id="om-404",
-        dossier_id="d1",
-        has_transcript=False,
-        has_insights=True,
-        copilot_markdown="## Synthèse\n\n- Point confidentiel",
-    )
-    monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_ID", "cg-id")
-    monkeypatch.setattr(Config, "COURRIER_GRAPH_CLIENT_SECRET", "cg-sec")
-    monkeypatch.setattr(Config, "COURRIER_UPN", "avocat@cabinet.example")
-    monkeypatch.setattr(Config, "COURRIER_ONEDRIVE_ROOT", "Dossiers")
-
-    def fail_404(**_kw):
-        raise graph_courrier.CourrierGraphError(
-            "Échec d'un GET Graph Courrier (HTTP 404).",
-            status_code=404,
-        )
-
-    monkeypatch.setattr(courrier_service, "deposer_docx_interne_onedrive", fail_404)
-
-    partial_tr, errs, _ = tx_service.verser_transcription(
-        "h-404",
-        dossier_id="d1",
-        note_title="Consultation — Dr. Test",
+        note_title="Consultation — Alice Tremblay",
         note_category="consultation",
-        markdown_content="## Synthèse\n\n- Point confidentiel",
-        expected_etag=tr_doc["etag"],
+        markdown_content="## Synthèse\n\n- Accord de principe",
+        expected_etag=doc_a["etag"],
         user_id="avocat@cabinet.example",
     )
-    assert partial_tr is not None and partial_tr["status"] == "a_revoir"
-    assert errs == [
-        "Versement Athéna enregistré, mais le dépôt des notes dans OneDrive a échoué (HTTP 404) — réessayez pour compléter OneDrive sans doublon."
-    ]
+    assert replay_errs == []
+    assert replay_doc["id"] == doc_a["id"]
+    assert len(ingested) == 1
 
 
 def test_ecarter_purges_staged_vtt_and_refuses_if_already_versee(fake_world):

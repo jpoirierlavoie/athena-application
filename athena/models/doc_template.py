@@ -992,20 +992,19 @@ def create_template(
         return None, [SAVE_ERROR]
 
     provenance.note_commit(COLLECTION, template_id)
-    _dispatch_onedrive("sync_template", template_id=template_id)
     return merged, []
 
 
-def _dispatch_onedrive(action: str, **payload) -> None:
-    """Best-effort post-commit async mirror dispatch (never raises)."""
+def _mark_onedrive_deleted(kind: str, *parts: str) -> None:
+    """Best-effort post-commit mirror tombstone (never raises)."""
     try:
         from services import miroir_onedrive
 
-        miroir_onedrive.enqueue_event(action, **payload)
+        miroir_onedrive.mark_deleted(kind, *parts)
     except Exception as exc:
         logger.warning(
-            "doc_template onedrive dispatch failed (%s): %s",
-            action,
+            "doc_template onedrive tombstone failed (%s): %s",
+            kind,
             type(exc).__name__,
         )
 
@@ -1525,7 +1524,6 @@ def _commit_update(
         return None, [SAVE_ERROR], False
     if changed:
         provenance.note_commit(COLLECTION, template_id)
-        _dispatch_onedrive("sync_template", template_id=template_id)
     return doc, [], changed
 
 
@@ -1891,7 +1889,8 @@ def delete_template(template_id: str) -> tuple[bool, str]:
         except Exception:
             log_unexpected("template file delete failed",
                            template_id=template_id)
-    _dispatch_onedrive("delete_template", template_id=template_id)
+    _mark_onedrive_deleted("template", template_id, "fr")
+    _mark_onedrive_deleted("template", template_id, "en")
     return True, ""
 
 

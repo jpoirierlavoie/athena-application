@@ -1742,21 +1742,19 @@ def _update_dossier(
     # AFTER the commit, best-effort: a journal failure never fails the save
     # (the audit_events doctrine — the write already happened).
     journaled = _journal_party_detaches(dossier_id, existing, merged)
-    if merged.get("file_number") != existing.get("file_number"):
-        _dispatch_onedrive("sync_dossier_tree", dossier_id=dossier_id)
     return merged, [], journaled
 
 
-def _dispatch_onedrive(action: str, **payload) -> None:
-    """Best-effort post-commit async mirror dispatch (never raises)."""
+def _mark_onedrive_deleted(kind: str, *parts: str) -> None:
+    """Best-effort post-commit mirror tombstone (never raises)."""
     try:
         from services import miroir_onedrive
 
-        miroir_onedrive.enqueue_event(action, **payload)
+        miroir_onedrive.mark_deleted(kind, *parts)
     except Exception as exc:
         logger.warning(
-            "dossier onedrive dispatch failed (%s): %s",
-            action,
+            "dossier onedrive tombstone failed (%s): %s",
+            kind,
             type(exc).__name__,
         )
 
@@ -2663,11 +2661,9 @@ def delete_dossier(dossier_id: str) -> tuple[bool, str, dict]:
 
     report["dossier"] = staged.get("dossier") or {}
     report["folders"] = list(staged.get("folders") or [])
-    _dispatch_onedrive(
-        "delete_dossier",
-        dossier_id=dossier_id,
-        folder_ids=report["folders"],
-    )
+    for fid in report["folders"]:
+        _mark_onedrive_deleted("folder", str(fid))
+    _mark_onedrive_deleted("dossier", dossier_id)
     return True, "", report
 
 

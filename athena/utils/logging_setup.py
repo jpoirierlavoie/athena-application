@@ -626,8 +626,8 @@ DossierEvent = Literal[
     # L'arborescence par défaut (2026-09-30) : les dix-huit dossiers de
     # classement d'un dossier — créés ou complétés (comptes par nœud), restés
     # incomplets (un refus, ou des nœuds qu'on n'a pas pu placer), et un
-    # ancien « Projets » / « Reçus du portail » rangé sous « Interne » /
-    # « Autres ». Identifiants, rôles et comptes seulement — jamais un nom.
+    # ancien « Projets » / « Reçus du portail » rangé sous « Travaux » /
+    # « Correspondance ». Identifiants, rôles et comptes seulement — jamais un nom.
     "default_folder_tree_created",
     "default_folder_tree_incomplete",
     "system_folder_relocated",

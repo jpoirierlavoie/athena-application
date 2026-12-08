@@ -585,7 +585,7 @@ def test_un_projets_reste_a_la_racine_n_est_plus_systeme_une_fois_projets_sous_i
     interne = folder_model.system_folder_id("d1", "interne")
     projets = folder_model.system_folder_id("d1", "projets")
     store.seed(f"folders/{interne}", {
-        "id": interne, "dossier_id": "d1", "name": "Interne",
+        "id": interne, "dossier_id": "d1", "name": "Travaux",
         "parent_folder_id": None, "system_role": "interne", "etag": "e-i"})
     store.seed(f"folders/{projets}", {
         "id": projets, "dossier_id": "d1", "name": "Projets",
