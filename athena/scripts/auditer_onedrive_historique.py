@@ -42,6 +42,7 @@ def _load_env() -> None:
         if path:
             load_dotenv(path)
     except ImportError:
+        # python-dotenv is optional; environment variables may be supplied directly.
         pass
     if os.environ.get("FIREBASE_PROJECT_ID"):
         os.environ.setdefault("GOOGLE_CLOUD_PROJECT", os.environ["FIREBASE_PROJECT_ID"])

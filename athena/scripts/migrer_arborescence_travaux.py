@@ -74,7 +74,8 @@ _LEGACY_AUTRES_NAMESPACE = folder_model._SYSTEM_FOLDER_NAMESPACE
 def _safe_console() -> None:
     try:
         sys.stdout.reconfigure(errors="replace")
-    except Exception:
+    except (AttributeError, ValueError):
+        # A stream that cannot be reconfigured keeps its encoding — nothing to repair.
         pass
 
 
