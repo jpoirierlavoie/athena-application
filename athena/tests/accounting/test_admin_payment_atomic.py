@@ -1,6 +1,5 @@
 """Paiement de facture atomique dans le commit d'administration, contrôle d'etag à l'édition et confirmation de contre-passation."""
 
-import ast
 import html
 import os
 import pathlib

@@ -702,6 +702,7 @@ def securite_journal() -> tuple[Response, int]:
         try:
             fields["factor_count_client"] = max(0, min(10, int(brut)))
         except ValueError:
+            # Un nombre illisible est écarté, jamais deviné : l'événement reste bon à consigner.
             pass
 
     code = (request.form.get("error_code") or "").strip()

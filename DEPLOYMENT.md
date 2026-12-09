@@ -215,8 +215,8 @@ design (spec L1 §8.1 — it cannot call Graph at all).
 | `COURRIER_ACTIF` | ○ | `false` | Kill switch for Courrier write tools (`app.yaml` ships `"false"` until Phase 6 acceptance tests pass) |
 | `COURRIER_GRAPH_CLIENT_ID` | ○ | `""` | Dedicated Entra app registration for Courrier (Application mode, zero `Mail.Send`) |
 | `COURRIER_GRAPH_CLIENT_SECRET` → secret `courrier-graph-client-secret` | ○ | `""` | Client secret for Courrier's Entra app registration (Secret Manager in prod, `required=False`) |
-| `COURRIER_UPN` | ○ | `""` | Target mailbox UPN for Courrier (`Mail.Read`, scoped via Exchange RBAC) and legacy OneDrive audit |
-| `COURRIER_ONEDRIVE_ROOT` | ○ | `Dossiers` | Top-level personal OneDrive folder inspected read-only by `scripts.auditer_onedrive_historique` (direct OneDrive writes retired) |
+| `COURRIER_UPN` | ○ | `""` | Target mailbox UPN for Courrier (`Mail.Read`, scoped via Exchange RBAC) |
+| `COURRIER_ONEDRIVE_ROOT` | ○ | `Dossiers` | Legacy personal OneDrive folder name, shown by the Courrier connection check only (direct OneDrive writes retired) |
 | `MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID` | ○ | `""` | Target Microsoft Graph `driveId` (`Sites.Selected`) for the read-only SharePoint `Dossiers` library (`Actifs/` & `Archives/`) |
 | `MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID` | ○ | `""` | Target Microsoft Graph `driveId` (`Sites.Selected`) for the read-only SharePoint `Bibliothèque` library (`Gabarits/` & `Modèles/`) |
 | `MIROIR_SHAREPOINT_CABINET_DRIVE_ID` | ○ | `""` | Target Microsoft Graph `driveId` (`Sites.Selected`) for the read-only SharePoint `Cabinet` library (`Comptabilité/`) |
@@ -1409,11 +1409,8 @@ provisioning steps before enabling `MIROIR_ONEDRIVE_ACTIF: "true"`:
    `write` permission exclusively to the SharePoint site via Microsoft Graph
    (`POST /sites/{site-id}/permissions`), and retrieve each library's `driveId`
    (`GET /sites/{site-id}/drives`).
-3. **One-time audit & folder tree migration (before dropping legacy OneDrive read):**
-   Run `python -m scripts.auditer_onedrive_historique --json audit.json` while
-   `COURRIER_UPN` still holds temporary read access, then remove `Files.ReadWrite.All`
-   from `COURRIER_GRAPH_CLIENT_ID`. Rationalize existing dossiers' folder trees
-   with `python -m scripts.migrer_arborescence_travaux --dry-run` then `--apply`.
+3. **Drop legacy OneDrive access:** remove `Files.ReadWrite.All` from
+   `COURRIER_GRAPH_CLIENT_ID`; the Courrier token carries `Sites.Selected` only.
 4. **Configure & activate:** Set `MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID`,
    `MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID`, and
    `MIROIR_SHAREPOINT_CABINET_DRIVE_ID`, plus `MIROIR_ONEDRIVE_ACTIF: "true"` in

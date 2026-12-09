@@ -446,6 +446,7 @@ def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except (AttributeError, ValueError):
+        # Wrapped or non-standard stdout keeps its current encoding.
         pass
 
     sortie = os.path.abspath(args.sortie)

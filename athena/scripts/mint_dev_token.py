@@ -14,6 +14,7 @@ def _load_env() -> None:
 
         load_dotenv(find_dotenv(usecwd=True))
     except ImportError:
+        # python-dotenv is optional; rely on ambient environment variables.
         pass
 
 

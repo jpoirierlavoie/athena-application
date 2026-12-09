@@ -182,6 +182,7 @@ def inline_colors_of(tree: _css.Rule) -> dict:
                 try:
                     out[names[0][len(prefix):]] = _css.parse_color(value)
                 except ValueError:
+                    # Skip non-color utility keywords such as transparent or inherit.
                     pass
     return out
 
