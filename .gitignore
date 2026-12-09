@@ -1,86 +1,38 @@
-# Firebase build and deployment files
+# Firebase CLI & logs
 /firebase-debug.log
 /firebase-debug.*.log
 .firebaserc
-
-# Firebase Hosting
-# (firebase.json is committed — it maps the Firestore/Storage rules files
-# for `firebase deploy --only firestore:rules,storage`)
-*.cache
-hosting/.cache
-
-# Firebase Functions
-/functions/node_modules/
-/functions/.env
-/functions/package-lock.json
-
-# Firebase Emulators
-/firebase-*.zip
-/.firebase/
-/emulator-ui/
-
-# Logs
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# Environment files (local configs) — unanchored so athena/.env etc. are
-# covered too; only the committed template is allowed.
+# Environment & credentials (unanchored to cover repo root and athena/)
 .env
 .env.*
 !.env.example
-
-# Service account keys
+*.token
 **/service-account*.json
 **/*-adminsdk-*.json
 
-# Claude related files
+# Tooling & Node
 .claude
 .claude/
 .claude/settings.local.json
-
-# Python cache files
-/__pycache__
-/__pycache__/*
-/__pycache__/*.pyc
-*.pyc
+node_modules/
 
 # Python
 __pycache__/
-*.pyc
-*.pyo
+*.py[co]
 venv/
 .venv/
+.pytest_cache/
 
-*.token
-
-# ── Documents de clients ─────────────────────────────────────────────────
-# Dossiers de travail déposés à la racine pour une reprise de données : des
-# factures et des journaux de caisse RÉELS, donc du secret professionnel.
-# Ce dépôt est poussé sur GitHub — rien de tout cela ne doit y entrer, et un
-# « git add -A » distrait suffirait. Ignoré à la source plutôt que rattrapé.
+# Privileged client import files (never commit)
 /Comptes recevables/
 /Comptes payables/
 *.xlsx
 
-# Sortie de scripts/exporter_competence_analyse.py — les fichiers de
-# référence de la compétence « Analyse documentaire », RÉGÉNÉRABLES depuis
-# utils/analyse_taxonomies.py. Les committer figerait une copie qui
-# dériverait de sa source : c'est précisément ce que la génération évite.
-#
-# ⚠ NON ANCRÉ, à dessein. La forme `/competence_analyse/` n'a jamais
-# porté : la barre initiale l'attache à la RACINE du dépôt, alors que le
-# script se lance depuis `athena/` (`python -m scripts.exporter_...`) et
-# écrit donc dans `athena/competence_analyse/`. Quatre fichiers se sont
-# fait committer sous cette règle qui disait le contraire.
+# Generated artifacts (reproducible via athena/scripts/)
 competence_analyse/
-
-# Sortie de athena/scripts/exporter_plugin_athena.py — l'archive du greffon
-# claude.ai « athena » (dist/athena-<version>.plugin),
-# RECONSTRUCTIBLE depuis plugin/athena/ et le registre des outils.
-# Même raison que competence_analyse/ : une copie committée dériverait de sa
-# source. Non ancré pour la même raison aussi : le défaut du script écrit à
-# la racine, mais un --sortie relatif lancé depuis athena/ écrirait
-# athena/dist/.
 dist/

@@ -1,19 +1,12 @@
-"""Placeholder fill engine for .docx templates (Phase H — gabarits).
+"""Placeholder fill engine for ``.docx`` templates (pure stdlib).
 
-Pure stdlib (``zipfile``, ``re``, ``io``) — no Firestore, no Flask, no new
-dependencies. The engine operates by direct string substitution on the XML
-entries inside the zip archive, copying every other entry through
-byte-identical. A ``python-docx``/``docxtpl`` load/save round-trip is
-deliberately NOT used: it rewrites enough of the OOXML package that Word
-refuses to open the result for letterhead templates with multiple
-headers/footers, ``titlePg`` sections, and embedded fonts (empirical —
-see SPEC_PHASE_H_GABARITS.md §1.1).
+Rewrites only target XML entries (``document.xml``, ``header*.xml``,
+``footer*.xml``) directly inside the zip and copies every other entry
+byte-identical (``python-docx``/``docxtpl`` round-trips rewrite package parts
+and break multi-header/footer letterheads and embedded fonts).
 
-Word quirk: typed text is often split across multiple ``<w:r>`` runs
-(autocorrect, formatting changes mid-typing), which fragments a
-placeholder in the raw XML. Fragmented placeholders cannot be filled; they
-are DETECTED at upload time (:func:`validate_template`) and reported so
-the user can retype the placeholder in Word in one stroke.
+Split-run placeholders (Word splitting typed text across ``<w:r>`` runs) are
+detected at upload time (:func:`validate_template`).
 """
 
 import io
@@ -58,17 +51,11 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]
 # textarea input frequently carries stray spaces on empty lines).
 _BLANK_LINE_RE = re.compile(r"\n\s*\n")
 
-# ── Phase H.2 structural tokens (repeating table rows + conditional regions)
-# Region open marker for a repeating row: {{#region}}. Conditional section:
-# {{?cond}} … {{/cond}}. Distinct from a {{name}} placeholder by the leading
-# #/?// sigil. Optional inner whitespace tolerated, like PLACEHOLDER_RE.
-# Concrete matching uses the per-name pattern builders (_region_pattern /
-# _cond_open_pattern / _cond_close_pattern), re.escape-bound to a specific
-# region/condition name — not standalone regex constants.
-# Any token — a {{name}} OR a {{#…}}/{{?…}}/{{/…}} marker — used ONLY by the
-# split-run suspect scan so a fragmented marker is reported too (§3.4). The
-# placeholder INVENTORY stays on PLACEHOLDER_RE (markers are structural, not
-# fillable fields).
+# ── Structural tokens (repeating table rows + conditional regions) ─────────
+# Repeating rows use {{#region}}; conditionals use {{?cond}} ... {{/cond}}.
+# Structural matching uses per-name patterns (_region_pattern / _cond_*);
+# _ANY_TOKEN_RE also matches markers so split-run suspect scans catch them,
+# while PLACEHOLDER_RE keeps the placeholder inventory strictly fillable.
 _ANY_TOKEN_RE = re.compile(r"\{\{\s*([#?/]?[A-Za-zÀ-ÿ0-9_.]+)\s*\}\}")
 
 # An INNERMOST <w:tr> table row (mirrors _PARAGRAPH_RE). Rows nest when a
@@ -116,37 +103,17 @@ _TABLE_SEPARATOR = (
 # adjacent text runs is a valid OOXML operation), and a run that is NOT
 # merged is re-emitted byte-for-byte.
 #
-# LINEARITY INVARIANT (CWE-1333) — none of the three patterns below contains
-# a `.`, and none carries re.DOTALL. That is what keeps normalization linear,
-# and it is not a style preference: a `.*?` body under DOTALL rescans to
-# end-of-string once per unmatched opening tag, which is quadratic. Measured
-# before this was fixed: a 1.2 KB .docx whose document.xml held 465 KB of
-# unclosed `<w:proofErr …>` cost 45 SECONDS inside validate_template
-# (repetitive XML deflates ~350:1, so MAX_COMPRESSED_BYTES never bounded the
-# CPU — MAX_SINGLE_XML_BYTES is the real ceiling), and the unclosed-`<w:rPr>`
-# variant multiplied with the old fixpoint loop into O(n³). Two tests pin the
-# invariant by asserting `"." not in pattern` and `not flags & re.DOTALL`.
+# LINEARITY INVARIANT (CWE-1333): none of the patterns below may contain `.`
+# or `re.DOTALL` (unmatched `<w:proofErr>` or `<w:rPr>` would trigger quadratic/
+# cubic backtracking on repetitive XML within MAX_SINGLE_XML_BYTES). Pinned by tests.
 
-# `w:proofErr` is an EMPTY element per OOXML (CT_ProofErr carries only a
-# `w:type` attribute, no children) and Word always writes it self-closing, so
-# alternative 1 is the only shape real output has. Alternative 2 is defensive,
-# for a producer that serializes the empty element as an open/close pair. Its
-# body is `[^<]*` — deliberately NOT `.*?` — for BOTH linearity (above) and
-# correctness: `.*?` under DOTALL DELETED everything between an opening marker
-# and the next `</w:proofErr>`, including intervening <w:r> runs and the
-# placeholder text they carried, which then vanished from the document AND
-# from the placeholder inventory. `[^<]*` can never cross markup.
+# `<w:proofErr>` is empty in OOXML (`CT_ProofErr`); `[^<]*` handles defensive
+# open/close pairs without crossing markup.
 _PROOF_ERR_RE = re.compile(
     r"<w:proofErr\b[^>]*/>|<w:proofErr\b[^>]*>[^<]*</w:proofErr>"
 )
-# The optional run-properties block, tempered so the body cannot cross another
-# <w:rPr>/</w:rPr>. Deliberate narrowing: an rPr that NESTS another one (only
-# <w:rPrChange>, i.e. a tracked FORMATTING change) no longer matches, so such a
-# run simply ends the chain — it keeps its own formatting and, if it fragments
-# a placeholder, is reported as a suspect. That is the conservative direction.
-# (The previous comment claimed "rPr never nests another rPr", which is false;
-# `.*?` handled the nesting only by accident, via the very backtracking that
-# made it quadratic.)
+# Optional run properties, tempered against nested `<w:rPr>` (e.g. `<w:rPrChange>`
+# tracked formatting changes stay unmerged and are flagged if they split a token).
 _RUN_RPR = r"(?:<w:rPr>(?:(?!</?w:rPr[\s/>])[\s\S])*</w:rPr>)?"
 # One text run: `<w:r [attrs]>[rPr]<w:t [attrs]>text</w:t></w:r>`. The text
 # body is `[^<]*` — a <w:t> node never contains a raw '<' (it is escaped as
@@ -191,21 +158,10 @@ def _bridges_placeholder(t1: str, t2: str) -> bool:
 
 
 def _fold_run_chain(match: re.Match) -> str:
-    """Fold one maximal chain of adjacent text runs, left to right.
+    """Fold one maximal chain of adjacent text runs in a single O(n) pass.
 
-    A neighbour is absorbed into the accumulator when their rPr are identical
-    (Word's own save-time optimization) or when joining them bridges a
-    placeholder; otherwise the accumulator is flushed and the neighbour
-    becomes the new accumulator. Folding — rather than the pairwise
-    substitution this replaces — fixes a real defect: ``re.sub`` consumed BOTH
-    runs of a REFUSED pair, so the second was never offered to its right
-    neighbour, and a placeholder split across differently-formatted runs
-    healed or not depending on the PARITY of its alignment. That is the
-    « fragmenté persists even after retyping » symptom. It is also one pass
-    instead of a fixpoint loop: O(n), with no iteration cap to tune.
-
-    A run that is never merged into is re-emitted VERBATIM (its original
-    bytes), so normalization is a no-op on documents with nothing to heal.
+    Merges neighbouring runs sharing ``rPr`` or bridging a split placeholder
+    (keeping the accumulator's ``rPr``); unmerged runs stay byte-identical.
     """
     runs = [
         (m.group("rpr"), m.group("t"), m.group(0))
@@ -235,13 +191,7 @@ def _fold_run_chain(match: re.Match) -> str:
 
 
 def _normalize_runs(xml: str) -> str:
-    """Strip proofing markers and coalesce same-format adjacent text runs.
-
-    One linear pass: every chain is folded in a single visit (see
-    _fold_run_chain), so there is no fixpoint loop and no pass budget. The
-    previous implementation looped `re.sub` until stable, which needed one
-    pass per fragment in the bridge regime — quadratic, and unbounded.
-    """
+    """Strip proofing markers and coalesce adjacent text runs in one linear pass."""
     if "<w:proofErr" in xml:
         xml = _PROOF_ERR_RE.sub("", xml)
     first_wt = xml.find("<w:t")
@@ -249,7 +199,7 @@ def _normalize_runs(xml: str) -> str:
         return xml
     return _RUN_CHAIN_RE.sub(_fold_run_chain, xml)
 
-# ── Safety caps (§7.3 — zip-bomb defense) ──────────────────────────────
+# ── Safety caps (zip-bomb defense) ───────────────────────────────────────
 MAX_COMPRESSED_BYTES = 10 * 1024 * 1024
 MAX_SINGLE_XML_BYTES = 25 * 1024 * 1024
 MAX_TOTAL_DECOMPRESSED_BYTES = 100 * 1024 * 1024
@@ -409,7 +359,7 @@ def _name_pattern(name: str) -> re.Pattern:
     return re.compile(r"\{\{\s*" + re.escape(name) + r"\s*\}\}")
 
 
-# ── Phase H.2 — conditional regions + repeating table rows ───────────────
+# ── Conditional regions + repeating table rows ───────────────────────────
 
 def _cond_open_pattern(cond: str) -> re.Pattern:
     return re.compile(r"\{\{\?\s*" + re.escape(cond) + r"\s*\}\}")
@@ -427,7 +377,7 @@ def _remove_marker_paragraph(xml: str, marker_pat: re.Pattern) -> str:
     """Strip a conditional marker and, if its paragraph is then empty, drop the
     whole ``<w:p>``.
 
-    The markers sit on their own line bracketing a table (§5.2), so a KEPT
+    Markers sit on their own line bracketing a table, so a kept
     section must leave **no blank line** where the marker was — removing just
     the marker text would strand an empty paragraph. A paragraph that still
     holds other text keeps it (marker removed); one carrying ``<w:sectPr>``
@@ -448,7 +398,7 @@ def _remove_marker_paragraph(xml: str, marker_pat: re.Pattern) -> str:
 
 
 def _apply_conditions(xml: str, conditions: dict[str, bool]) -> str:
-    """Resolve ``{{?cond}}`` … ``{{/cond}}`` regions (§5).
+    """Resolve ``{{?cond}}`` … ``{{/cond}}`` regions.
 
     Per condition: when ``True`` strip just the two markers (gated content
     stays); when ``False`` delete the whole span from the opening marker's
@@ -475,23 +425,10 @@ def _apply_conditions(xml: str, conditions: dict[str, bool]) -> str:
             xml = _remove_marker_paragraph(xml, open_pat)
             xml = _remove_marker_paragraph(xml, close_pat)
             continue
-        # False → remove the whole marker-paragraph → marker-paragraph span.
-        # Every body is tempered against the PARAGRAPH boundary (`</?w:p[\s/>]`,
-        # so an OPENING <w:p> stops it too) and the middle one against a second
-        # opening marker. Two reasons, both verified:
-        #   • linearity (CWE-1333): the old leading `(?:(?!</w:p>).)*?` was
-        #     tempered only against the CLOSING tag, so it could run across
-        #     arbitrarily many `<w:p` opens, and each extension re-triggered the
-        #     unbounded middle `.*?`. Measured on `"<w:p>{{?c}}"*1600` (17.6 KB):
-        #     43.3 s before, 0.45 ms after — it grew ~8x per doubling.
-        #   • correctness: because the leading body could cross a paragraph
-        #     open, a self-closing `<w:p w:rsidR="…"/>` (Word's ordinary blank
-        #     paragraph) sitting BEFORE the region was swallowed into the span
-        #     and deleted with it. That is exactly what _PARAGRAPH_RE's comment
-        #     and test_self_closing_empty_paragraph_not_swallowed guard against;
-        #     span_re had never received the guard.
-        # `[\s\S]` rather than `.` so no re.DOTALL is needed (same invariant as
-        # the run-normalization patterns).
+        # Tempered against `</?w:p[\s/>]` (and duplicate open_pat) for two reasons:
+        #   • CWE-1333 linearity on repeated unclosed `<w:p>{{?c}}` sequences;
+        #   • prevents swallowing preceding self-closing `<w:p .../>` paragraphs.
+        # `[\s\S]` avoids `re.DOTALL`.
         span_re = re.compile(
             r"<w:p(?:\s[^>]*)?>(?:(?!</?w:p[\s/>])[\s\S])*?"
             + open_pat.pattern
@@ -503,16 +440,14 @@ def _apply_conditions(xml: str, conditions: dict[str, bool]) -> str:
         if n:
             xml = new_xml
         else:
-            # Markers not in the expected own-paragraph placement (§5.2).
-            # Deleting a partial table would produce invalid XML, so just
-            # remove the marker paragraphs (no literal token survives).
+            # Markers not in own-paragraph placement: strip markers only to avoid partial-table XML.
             xml = _remove_marker_paragraph(xml, open_pat)
             xml = _remove_marker_paragraph(xml, close_pat)
     return xml
 
 
 def _apply_rows(xml: str, rows_by_region: dict[str, list[dict]]) -> str:
-    """Clone a marked ``<w:tr>`` once per row dict, substituting row fields (§4).
+    """Clone a marked ``<w:tr>`` once per row dict, substituting row fields.
 
     The ``{{#region}}`` marker (in the row's first cell) selects the row; it
     is removed in every clone. Row-scoped fields (``{{h.date}}``, ``{{d.cout}}``)
@@ -595,10 +530,8 @@ def _apply_rich(
     Returns ``(xml, demoted)`` — ``demoted`` holds the names whose host could
     not be safely block-replaced (placeholder sharing its paragraph, host
     carrying ``<w:sectPr>``, host inside a text-box paragraph, converter
-    failure of any kind). Demoted names are re-filled by the caller through
-    the ordinary block/scalar path: raw markdown sigils become visible, but
-    the letter is generated and the archive stays valid — the degradation is
-    the long-tested Phase-H behavior, never a corrupt document.
+    failure of any kind). Demoted names are re-filled via the plain block/
+    scalar path (raw markdown remains visible, never producing corrupt OOXML).
     """
     from utils.markdown_docx import markdown_to_ooxml  # lazy — stdlib purity
 
@@ -701,10 +634,8 @@ def validate_template(docx_bytes: bytes) -> TemplateValidation:
         result.errors = errors
         return result
 
-    # The B − A set difference is computed PER TARGET (spec §7.4): a name
-    # typed cleanly in the body but fragmented in a header must still be
-    # flagged — a global difference would let the clean occurrence mask
-    # the fragmented one.
+    # Compute B - A per target so a clean body occurrence never hides a split
+    # occurrence in a header/footer.
     suspects: list[str] = []
     with zf:
         for target in _target_names(zf):
@@ -720,11 +651,8 @@ def validate_template(docx_bytes: bytes) -> TemplateValidation:
             for name in _names_in_text(stripped):
                 if name not in result.placeholders:
                     result.placeholders.append(name)
-            # Split-run suspects over ALL tokens — names AND {{#…}}/{{?…}}/
-            # {{/…}} markers (§3.4) — and per-OCCURRENCE (not per-name): flag
-            # when some occurrences remain fragmented in the raw XML even
-            # though others are clean, so one clean copy can't mask a broken
-            # sibling (which would silently fail to fill).
+            # Split-run suspects cover all tokens (names + structural markers) per
+            # occurrence so one clean sibling never masks a fragmented one.
             raw_counts = _all_token_counts(xml)
             strip_counts = _all_token_counts(stripped)
             for token in _all_tokens_in_text(stripped):
@@ -746,23 +674,13 @@ def _fill_target_xml(
     rich_values: dict[str, str] | None = None,
     demoted_out: list[str] | None = None,
 ) -> str:
-    """Fill one target XML.
+    """Fill one target XML in order:
 
-    Order (§4.3): normalize runs → conditional regions → repeating rows →
-    RICH block replacement → block paragraphs → scalars. Conditionals first
-    so a removed table never reaches row expansion; rich after structure (a
-    table removed by a False condition must never host rich content) and
-    before blocks/scalars so a demoted rich name re-enters the plain path of
-    the SAME call; scalars last so globals in surviving structure resolve.
-    ``rows_by_region``/``conditions``/``rich_values`` are passed only for
-    ``word/document.xml``; headers/footers get the Phase H block + scalar
-    passes only (a rich name in a header is left verbatim — filling a note
-    body into a header would destroy the layout, and flattening it silently
-    would hide a template-authoring error).
-
-    ``demoted_out``, when given, receives the rich names this call demoted
-    to the plain path (the ``report=`` channel of :func:`fill_docx`). It is
-    an output only: nothing about the XML depends on it.
+    normalize runs -> conditions -> repeating rows -> rich block replacement
+    -> block paragraphs -> scalars. ``rows_by_region``/``conditions``/
+    ``rich_values`` apply only to ``word/document.xml`` (headers/footers get
+    block + scalar passes only). ``demoted_out`` collects rich names that fell
+    back to plain substitution without altering the XML output.
     """
     # Heal Word's run-splitting first, so EVERY occurrence of a repeated
     # placeholder (and every structural marker) matches — not just the clean
@@ -795,11 +713,7 @@ def _fill_target_xml(
         else:
             scalar_pairs.append((name, value))
 
-    # a. Block expansion: clone the host paragraph once per blank-line-
-    #    separated chunk, so numbered-list formatting yields sequential
-    #    numbered paragraphs. Scan ALL paragraphs (regression guard: a
-    #    previous implementation passed count=1 and silently skipped any
-    #    placeholder not in the first paragraph).
+    # a. Block expansion: clone host paragraph per chunk (scan all paragraphs, never count=1).
     for name, value in block_pairs:
         chunks = [c.strip() for c in _BLANK_LINE_RE.split(value)]
         chunks = [c for c in chunks if c] or [""]
@@ -844,33 +758,17 @@ def fill_docx(
     rich_values: dict[str, str] | None = None,
     report: dict | None = None,
 ) -> bytes:
-    """Fill placeholders in a .docx template; return the new archive.
+    """Fill placeholders in a ``.docx`` template and return the resulting archive.
 
-    Only ``word/document.xml`` and ``word/header*.xml``/``word/footer*.xml``
-    are rewritten; every other entry is copied through byte-identical (the
-    whole point of this engine — Word must reopen the output without
-    repair). Raises :class:`DocxFillError` on a structurally invalid or
-    oversized archive.
+    Rewrites only ``word/document.xml`` and ``word/header*.xml``/``word/footer*.xml``,
+    copying every other entry byte-identical. Raises :class:`DocxFillError` on
+    invalid/oversized archives or a key defined in both ``values`` and
+    ``rich_values``.
 
-    ``rows_by_region`` (repeating table rows, §4) and ``conditions``
-    (conditional sections, §5) are the Phase H.2 extensions;
-    ``rich_values`` (note printing — RAW MARKDOWN per placeholder name,
-    converted to formatted Word content in place of the host paragraph) is
-    the kind-« note » extension. All three apply to ``word/document.xml``
-    only. When all are ``None`` the behavior is identical to Phase H
-    (existing callers are untouched). A name present in both ``values`` and
-    ``rich_values`` raises — no silent precedence.
-
-    ``report`` (SPEC H.4 B9, lot 2A T4) is an optional dict, filled IN
-    PLACE: ``report["demoted"]`` is the sorted list of the ``rich_values``
-    names whose host could not take formatted content (a placeholder
-    sharing its paragraph, a host carrying the section break, a converter
-    failure…) and which were therefore filled through the plain path — the
-    Markdown sigils then show in the document. Without it a caller cannot
-    tell that the formatting it asked for was NOT applied. ``[]`` when
-    nothing was demoted, or when no ``rich_values`` were given. The channel
-    never changes the output: the archive is the same bytes with or
-    without it (``tests/test_fill_engine_golden.py``).
+    ``rows_by_region``, ``conditions``, and ``rich_values`` apply to
+    ``word/document.xml`` only. When ``report`` is provided, ``report["demoted"]``
+    records sorted rich placeholder names that fell back to plain substitution
+    without altering the output bytes.
     """
     if rich_values:
         overlap = set(values) & set(rich_values)

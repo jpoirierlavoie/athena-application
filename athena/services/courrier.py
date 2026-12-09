@@ -1,10 +1,8 @@
-"""Courrier orchestration service (Phase 2 inventory, Phase 3 save & Phase 4 move).
+"""Courrier orchestration service for Outlook inventory, saving, and moving.
 
-Coordinates Microsoft Graph Outlook reads/classification (``utils.graph_courrier``),
-attachment preview triage (``utils.courrier_apercu``), temporary GCS staging +
-Firestore registry state (``models.courrier``), folders (``models.folder``),
-and document ingestion (``models.document``). OneDrive/SharePoint replication
-is handled exclusively asynchronously by ``services.miroir_onedrive``.
+Coordinates Graph reads/classification (``utils.graph_courrier``), attachment
+previews (``utils.courrier_apercu``), temporary GCS staging + registry state
+(``models.courrier``), folders, and document ingestion.
 """
 
 from __future__ import annotations
@@ -213,7 +211,6 @@ def _parcourir_sous_dossiers_enfants(
     folder_map: dict[str, str],
     descendant_by_id: dict[str, dict[str, str]],
 ) -> None:
-    """Walk nested Outlook subfolders under a dossier node up to _MAX_NESTED_SUBFOLDER_DEPTH."""
     queue: deque[tuple[str, int]] = deque([(root_dossier_id, 1)])
     seen: set[str] = {root_dossier_id}
     while queue:
@@ -808,15 +805,11 @@ def inventorier_courriels(
     }
 
 
-# ── Phase 3 : save_courriels (OneDrive + Athéna + registre) ─────────────
-
-
 class _SaveMessageError(RuntimeError):
     """Per-message validation or transfer failure with fixed French reason."""
 
 
 def _sanitize_component_text(raw: str) -> str:
-    """Replace illegal filesystem/control characters and collapse whitespace."""
     out: list[str] = []
     for ch in str(raw or ""):
         if ch in _ILLEGAL_FILENAME_CHARS or unicodedata.category(ch) in ("Cc", "Zl", "Zp"):
@@ -827,7 +820,7 @@ def _sanitize_component_text(raw: str) -> str:
 
 
 def nettoyer_expediteur_sans_civilite(nom: str, adresse: str = "") -> str:
-    """Clean sender display name and strip leading titles/honorifics (Decision #6)."""
+    """Clean sender display name and strip leading titles/honorifics."""
     text = _sanitize_component_text(nom).strip("\"'` ")
     lower = text.casefold()
     if lower.startswith("courriel de "):
@@ -1205,7 +1198,6 @@ def _enregistrer_un_courriel(
             "nom": clean_att_name,
         })
 
-    # Ensure Athena target folders upfront
     needed_tree_keys: list[str] = ["courriels"]
     for rp in resolved_pieces:
         ext = "." + rp["nom"].rsplit(".", 1)[1].lower()
@@ -1395,9 +1387,6 @@ def enregistrer_courriels(
         "differes": differes,
         "messages": results,
     }
-
-
-# ── Phase 4 : move_courriels (catégories + déplacement Outlook) ─────────
 
 
 class _MoveMessageError(RuntimeError):

@@ -46,8 +46,7 @@
         action="{{ url_for('protocols.protocol_update', protocol_id=protocol.id) if edit_mode is defined and edit_mode and protocol and protocol.id else url_for('protocols.protocol_create') }}"
         class="space-y-6">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    {# L'etag de la version affichée — en modification seulement (un
-       protocole qui a un id) ; absent d'une création. #}
+    {# En modification seulement (absent en création). #}
     {{ etag_field(protocol) }}
     {% if dossier %}
     <input type="hidden" name="dossier_id" value="{{ dossier.id }}">

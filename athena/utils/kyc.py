@@ -1,61 +1,24 @@
-"""Vérifications de conformité — identité et conflits d'intérêts (D7, lot 4a).
+"""Vérifications de conformité — identité et conflits d'intérêts (pure, no Firestore/Flask/models).
 
-Pure vocabulary and pure provenance rules — no Firestore, no Flask, no model
-import — so the model (``models/partie.py``), the coverage report
-(``mcp/coverage.py``, which must import no model), the partie routes and,
-from lot 4b, the connector's enums all read ONE definition.
+Shared authority for KYC statuses and provenance rules across ``models/partie.py``,
+routes, MCP schemas, and coverage reporting.
 
-Vocabulary (2026-11, D1-D3). The identity check reads « Identifié »
-(``identifié``: the client is identified — the particulars of art. 14 of
-the lawyers' accounting regulation are on file — without a document check),
-« Vérifié » (``vérifié``: the identity was checked against reliable,
-independent documents, art. 20-23) or « À faire ». The conflict check reads
-« À faire », « Vérifié » or « Conflit détecté ». « À faire » labels the KEPT
-key ``non_vérifié`` of both checks: ``à_faire`` is already a task status
-(``models/task.py``), and a stored key changes only through a one-shot
-migration. « exempté » is RETIRED, succeeded by « identifié »
-(``RETIRED_STATUSES``): every judgment reads the successor
-(:func:`stored_status`), the model's single-record readers rewrite it
-(``models.partie._migrate_kyc``, purged by the next full-document save), a
-payload carrying it is normalized (``models.partie._normalize``), nothing
-offers it, and ``scripts/migrate_compliance_statuses.py`` rewrote the
-stored ones. The map stays: a restored backup or a page rendered before the
-release still reads right.
+Vocabulary:
+* Identity: ``identifié`` (client particulars on file, art. 13–14),
+  ``vérifié`` (verified with reliable independent documents, art. 20–23), or
+  ``non_vérifié`` (« À faire »).
+* Conflict: ``non_vérifié``, ``vérifié``, or ``conflit_détecté``.
+* Retired ``exempté`` maps to ``identifié`` via ``RETIRED_STATUSES`` and
+  :func:`stored_status` so legacy records remain readable without being offered.
 
-Why provenance exists. A decided status is a professional attestation: the
-fiche renders it « le … par Me … », and the coverage report's two
-deontological checks treat it as done. Until lot 4a nothing recorded WHO
-decided — so the day the connector can inscribe a status (D7), a Claude
-write would have read, on screen and in the report, exactly like the
-lawyer's own attestation. Four keys per check now carry the answer:
-
-* ``{field}_date`` — when the CURRENT decided status was inscribed (a true
-  timestamp; never caller-supplied — the model pops it from every payload);
-* ``{field}_source`` — ``"juriste"`` or ``"mcp"``. Absent or ``""`` means
-  the lawyer (every record written before lot 4a, the ``category_source``
-  pattern of the documents);
-* ``{field}_confirmed_at`` / ``{field}_confirmed_by`` — set ONLY by the
-  « Confirmer » action of the fiche (``models.partie.confirm_kyc_status``).
-
-The rules, all enforced by :func:`apply_status_transition`:
-
-* only a status TRANSITION changes provenance. A web form re-submitting an
-  unchanged value touches nothing — so re-saving the fiche never confirms a
-  presumed inscription, and never demotes a confirmed one;
-* a transition must NAME its source; the model refuses one that does not
-  (fail closed — an omitted source must never stamp a Claude write as the
-  lawyer's, and there is deliberately no default anywhere);
-* a transition by the lawyer is the lawyer's decision (``juriste``), with
-  no confirmation needed;
-* a transition by the connector (``mcp``) is PRESUMED until confirmed, and
-  is refused outright on a status the lawyer decided or confirmed;
-* « non_vérifié » (« À faire ») clears the date, the source and the
-  confirmation — the PA-D07 invariant « date present ⇔ status decided »
-  self-heals on it.
-
-:func:`is_presumed` / :func:`is_decided` are the two readings every consumer
-shares: a presumed status is NOT decided, so the coverage report keeps the
-check open until the lawyer confirms it.
+Provenance & fail-closed rules enforced by :func:`apply_status_transition`:
+* Only a status transition updates provenance (re-submitting an unchanged form
+  neither confirms a presumed MCP entry nor demotes a confirmed/lawyer one).
+* Transitions require an explicit ``source`` (``"juriste"`` or ``"mcp"``;
+  missing/empty legacy provenance reads as ``"juriste"``).
+* Lawyer transitions are decided; MCP transitions are presumed until confirmed
+  and are refused if the lawyer already decided or confirmed the check.
+* Transitioning to ``non_vérifié`` clears date, source, and confirmation.
 """
 
 from __future__ import annotations
@@ -76,8 +39,7 @@ CHECK_FIELDS: dict[str, str] = {
 
 NON_VERIFIE = "non_vérifié"
 
-# Display order (D1): the form's options and the connector's description
-# iterate these tuples.
+# Display order for forms and schemas.
 IDENTITY_STATUSES: tuple[str, ...] = ("identifié", "vérifié", "non_vérifié")
 CONFLICT_STATUSES: tuple[str, ...] = ("non_vérifié", "vérifié", "conflit_détecté")
 STATUSES: dict[str, tuple[str, ...]] = {
@@ -85,13 +47,8 @@ STATUSES: dict[str, tuple[str, ...]] = {
     FIELD_CONFLICT: CONFLICT_STATUSES,
 }
 
-# `identity_verified` has TWO decided states (D2): « identifié » — the
-# regulation's identification (art. 13-14), owed in every file, while the
-# verification of art. 20 is owed only when the lawyer handles funds for
-# the client, and fees, disbursements, advances and settlements are exempt
-# (art. 21) — and « vérifié ». Either closes the coverage report's check.
-# « conflit_détecté » is decided too: the check WAS run; its outcome is a
-# conflict.
+# Both ``identifié`` (art. 13–14) and ``vérifié`` (art. 20–21, required when
+# handling non-fee/advance client funds) count as decided for coverage.
 DECIDED: dict[str, tuple[str, ...]] = {
     FIELD_IDENTITY: ("identifié", "vérifié"),
     FIELD_CONFLICT: ("vérifié", "conflit_détecté"),
@@ -280,8 +237,7 @@ def apply_status_transition(
         if source == SOURCE_MCP and is_decided(existing, field):
             return LAWYER_ATTESTATION
     if new == NON_VERIFIE:
-        # Clears even when unchanged: a pre-PA-D07 record (« non_vérifié »
-        # beside a stale date) heals on its next KYC save.
+        # Clears even when unchanged so legacy records with stale dates self-heal on save.
         _clear_provenance(merged, field)
         return None
     if not changed:

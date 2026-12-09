@@ -1,13 +1,9 @@
-{# Gabarit list rows — used by both full page (include) and HTMX swap.
-   A modèle's row (kind « modele », the Modèles list) drops the gabarit-only
-   parts — category, field count, warnings, « Générer » — and offers the
-   download instead: a modèle is adapted in Word, never filled. #}
+{# Gabarit list rows (full page + HTMX); modèles offer download instead of field counts/generate. #}
 {% if templates %}
 <div class="bg-white rounded-xl border border-gray-200 divide-y divide-gray-100">
   {% for t in templates %}
   {% set modele = t.kind == modele_kind %}
-  {#- A modèle's row carries its padding on the link: the whole row
-      height is tappable (44 px and more), even with a name alone. #}
+  {#- Padding lives on the link so the full modèle row stays >=44 px tappable. #}
   <div class="flex items-center gap-3 px-4 {{ '' if modele else 'py-3' }}">
     <a href="{{ url_for('doc_templates.template_detail', template_id=t.id) }}"
        class="flex-1 min-w-0 {{ 'py-4' if modele else '' }}">
@@ -22,8 +18,7 @@
         <span class="inline-flex px-2 py-0.5 text-xs font-medium rounded-full bg-gray-100 text-gray-600">
           {{ kind_labels.get(t.kind, t.kind) }}
         </span>
-        {#- « Actif » : le gabarit que le juriste a DÉSIGNÉ pour ce type (D11) —
-            jamais le plus récent. #}
+        {#- « Actif » : gabarit désigné manuellement pour ce type. #}
         {% if t.active_for == t.kind %}
         <span class="inline-flex px-2 py-0.5 text-xs font-medium rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">Actif</span>
         {% endif %}

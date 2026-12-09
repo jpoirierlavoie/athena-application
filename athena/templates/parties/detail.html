@@ -5,17 +5,14 @@
 {% from "parties/_role_badge.html" import role_badge_class %}
 <div class="max-w-4xl mx-auto px-4 py-6">
 
-  {# Bandeau d'arrivée depuis Réception (versement d'une ouverture du
-     portail). Assaini côté route, autoescapé ici. #}
+  {# Bandeau de succès (portail) assaini côté route. #}
   {% if message %}
   <div class="mb-6 px-4 py-3 text-sm text-green-800 bg-green-50 border border-green-200 rounded-lg wrap-anywhere">
     {{ message }}
   </div>
   {% endif %}
 
-  {# Bandeau d'erreur : une suppression REFUSÉE revient ici avec sa raison
-     (assainie côté route, autoescapée ici) — elle partait vers la liste
-     comme une réussite. #}
+  {# Bandeau d'erreur (suppression refusée) assaini côté route. #}
   {% if erreur %}
   <div class="mb-6 px-4 py-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg wrap-anywhere" role="alert">
     {{ erreur }}
@@ -30,11 +27,7 @@
       {{ ms('arrow_back', 20) }}<span class="sr-only">Contacts</span>
     </a>
     <div class="flex flex-wrap items-center gap-2">
-      {# Déclencheur (b) de la phase L3 : inviter ce contact à compléter ses
-         renseignements. Rendu SEULEMENT s'il a une adresse — une invitation
-         sans destinataire n'existe pas. Un GET vers le formulaire d'émission
-         (pas un POST direct) : le juriste garde la main sur la désignation et
-         la durée avant l'envoi. #}
+      {# Invitation à planifier un rendez-vous (GET vers formulaire ; requiert une adresse courriel). #}
       {% set courriel_invitation = partie.email or partie.email_work %}
       {% if courriel_invitation %}
       <a href="{{ url_for('reception.inviter_form', type='rdv', partie_id=partie.id) }}"
@@ -75,7 +68,7 @@
     </div>
   </div>
 
-  {# ── Generation popup mount point (Phase H) ──────────────────── #}
+  {# ── Generation popup mount point ──────────────────────────────── #}
   <div id="gabarit-modal"></div>
 
   {# ── Name + role header ─────────────────────────────────────── #}
@@ -94,8 +87,7 @@
         <h1 class="text-xl font-semibold text-gray-900 mb-1">{{ partie._nom_entete }}</h1>
         {% set lang_labels = {'fr': 'Francophone', 'en': 'Anglophone', 'es': 'Hispanophone'} %}
         {% set gender_labels = {'M': 'Homme', 'F': 'Femme', 'O': 'Autre', 'N': 'Ne s\'applique pas', 'U': 'Non précisé'} %}
-        {# Role badge + profile chips (language, gender, pronouns) share one
-           wrapping row so they stay on a single line when they fit. #}
+        {# Role badge + profile chips share one wrapping row. #}
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="inline-flex px-2.5 py-0.5 text-xs font-medium rounded-full {{ role_badge_class(partie.contact_role) }}">
             {{ role_labels.get(partie.contact_role, 'Autre') }}
@@ -131,8 +123,7 @@
       </div>
     </div>
 
-    {# Quick action buttons — the coordinates the route chose
-       (template_fields: personal first for a natural person). #}
+    {# Quick actions using route-selected coordinates. #}
     {% set quick_phone = partie._quick_phone %}
     {% set quick_email = partie._quick_email %}
     <div class="flex gap-3 mt-4 pt-4 border-t border-gray-100">
@@ -157,10 +148,7 @@
     {# ── Personal contact info ─────────────────────────────────── #}
     {% set has_personal_address = partie.address_street or partie.address_city %}
     {% set has_personal_contact = partie.email or partie.phone_cell or partie.phone_home %}
-    {# Une personne morale n'a pas de coordonnées personnelles — le formulaire
-       masque d'ailleurs le bloc — donc la carte disparaît pour elle. Elle
-       reparaît si des données y existent (une entreprise créée par le portail,
-       qui écrit dans address_*) : ne jamais rendre une donnée inatteignable. #}
+    {# Masqué pour les personnes morales sauf si des données personnelles existent. #}
     {% if partie.type != 'organization' or has_personal_contact or has_personal_address %}
     <div class="bg-white rounded-xl border border-gray-200 p-5">
       <h2 class="text-sm font-semibold text-gray-900 mb-3">Coordonnées personnelles</h2>
@@ -274,8 +262,7 @@
     </div>
     {% endif %}
 
-    {# ── The supplier record (2026-11-11) — a supplier or a professional;
-       the route composes the rows (labels, numbers with their spaces). #}
+    {# ── Fiche fournisseur (lignes composées côté route) ──────── #}
     {% if fiche_fournisseur %}
     <div class="bg-white rounded-xl border border-gray-200 p-5">
       <h2 class="text-sm font-semibold text-gray-900 mb-3">Informations de fournisseur</h2>
@@ -283,8 +270,7 @@
         {% for label, value in fiche_fournisseur %}
         <div class="grid grid-cols-3 gap-3">
           <dt class="text-gray-500">{{ label }}</dt>
-          {# « — » when empty, the house convention: « Non inscrit » would
-             read as « not a TPS/TVQ registrant ». #}
+          {# « — » si vide (évite l'ambiguïté avec non-inscrit TPS/TVQ). #}
           <dd class="col-span-2 min-w-0 {{ 'text-gray-900' if value else 'text-gray-400' }}">{{ value or '—' }}</dd>
         </div>
         {% endfor %}
@@ -334,19 +320,7 @@
   {% endif %}
 
   {# ── Compliance — a client, or a client of any dossier ─────────── #}
-  {# Shown for a contact whose role is « client » AND for any contact that
-     is a client of a dossier whatever its role (the coverage report checks
-     every dossier client) — `conformite_kyc`, computed ONCE by the route.
-     Everything is composed by the route (`routes/parties._kyc_view`): the
-     badge (AMBER « … (présumé) » for an inscription Claude made and the
-     lawyer has not confirmed — never the green of a verified identity),
-     the label, and the attribution line — the signer's name is NEVER
-     attached to a presumed inscription (D7).
-     The card ALSO shows for a contact that holds a proof of identity
-     whatever its role (`preuves.visible`, `routes/parties._id_proofs_view`):
-     a role change must never strand confidential files out of reach — the
-     checks' grid then stays hidden, only the proofs show. A render that
-     composes no `preuves` (no route behind it) shows no proofs block. #}
+  {# Conformité (conformite_kyc + preuves.visible calculés côté route ; jamais d'attestation présumée attribuée au signataire). #}
   {% if conformite_kyc or (preuves and preuves.visible) %}
   <div class="bg-white rounded-xl border border-gray-200 p-5 mt-4">
     <h2 class="text-sm font-semibold text-gray-900 mb-4">Conformité</h2>
@@ -368,9 +342,7 @@
         <p class="text-xs text-gray-600 mt-1">{{ check.notes }}</p>
         {% endif %}
         {% if check.presumed %}
-        {# The ONE path that turns the inscription into the lawyer's
-           attestation. The etag says « I read THIS version »: a fiche that
-           changed since is refused, never confirmed unseen. #}
+        {# Confirmation de l'inscription présumée, gardée par etag. #}
         <form method="post"
               action="{{ url_for('parties.kyc_confirm', partie_id=partie.id, check=check.slug) }}"
               class="mt-2">
@@ -517,8 +489,7 @@
        class="bg-white rounded-2xl shadow-xl w-full max-w-sm overflow-hidden">
     <div class="p-6">
       <h3 class="text-base font-semibold text-gray-900 mb-2">Supprimer ce contact ?</h3>
-      {# The model refuses to delete a contact holding a proof of identity
-         (models/partie.delete_partie): the sentence only informs. #}
+      {# La suppression est refusée par models/partie.delete_partie tant que des preuves subsistent. #}
       <p class="text-sm text-gray-600 mb-6">Cette action est irréversible. Toutes les données de ce contact seront supprimées.{% if preuves and preuves.detenues %} Ce contact détient des preuves d'identité : supprimez-les d'abord dans la section Conformité, sinon la suppression sera refusée.{% endif %}</p>
       <div class="flex gap-3 justify-end">
         <button @click="open = false"
@@ -537,7 +508,7 @@
   </div>
 </div>
 
-{# ── « Gérer » — the proofs of identity (lot 2, 2026-11) ───────────── #}
+{# ── « Gérer » — proofs of identity ────────────────────────────── #}
 {% if preuves and preuves.visible %}
 {% include "parties/_pieces_identite_gestion.html" %}
 {% endif %}

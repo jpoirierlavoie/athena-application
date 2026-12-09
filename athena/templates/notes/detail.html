@@ -16,8 +16,7 @@
     <div class="flex items-center gap-2">
       <form method="post" action="{{ url_for('notes.note_pin', note_id=note.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        {# The state this button was rendered to reach — never « flip »:
-           a stale page then asks for what is true, and nothing moves. #}
+        {# Explicit target state (never flip/toggle on submit). #}
         <input type="hidden" name="pinned" value="{{ '0' if note.pinned else '1' }}">
         <button type="submit"
                 title="{{ 'Désépingler' if note.pinned else 'Épingler' }}"
@@ -93,16 +92,11 @@
           {{ note.dossier_file_number }} — {{ note.dossier_title }}
         </a>
         {% endif %}
-        {# Creation/modification metadata (formerly the bottom « Dates »
-           card) — Montréal calendar dates; « Modifiée » only when it adds
-           information (a different day than the creation). #}
+        {# Montréal calendar dates (« Modifiée » shown only if day differs). #}
         {% set month_names = ['', 'janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'] %}
         {% set created = note.created_at|to_mtl if note.created_at and note.created_at.strftime is defined else None %}
         {% set updated = note.updated_at|to_mtl if note.updated_at and note.updated_at.strftime is defined else None %}
-        {# « Versions précédentes : N » (D17) — the texts this note's content
-           replaced, on any path (app, phone, connector), kept write-once in
-           notes/{id}/revisions/. Read-only count; nothing lists them here.
-           Shown only when the count was read and is not zero. #}
+        {# Write-once revision count from notes/{id}/revisions/ (display only). #}
         {% set versions = revision_count if revision_count else 0 %}
         {% if created or updated or versions %}
         <p class="text-xs text-gray-500 mt-1">
@@ -134,8 +128,7 @@
        class="inline-flex items-center justify-center min-h-[44px] min-w-[44px] p-2.5 text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">
       {{ ms('assignment', 20) }}<span class="sr-only">Créer une tâche liée</span>
     </a>
-    {# Impression via le gabarit « Note (impression) » — POST navigateur
-       ordinaire (jamais HTMX : la réponse est une pièce jointe .docx). #}
+    {# POST navigateur vers .docx en pièce jointe (jamais HTMX). #}
     <form method="post" action="{{ url_for('notes.note_gabarit_docx', note_id=note.id) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button type="submit"

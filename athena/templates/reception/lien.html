@@ -19,8 +19,7 @@
       il ne fonctionnera qu'avec cette adresse courriel.
     </div>
     <label class="block text-xs text-gray-500 mb-1">Lien de connexion (usage unique, personnel)</label>
-    {# Pas de onclick : la CSP refuse tout gestionnaire inline (règle
-       maison) — sélection manuelle du texte. #}
+    {# Pas de onclick (CSP) — sélection manuelle du texte. #}
     <textarea readonly rows="4"
               class="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-mono text-gray-700">{{ lien }}</textarea>
     {% if invitation %}

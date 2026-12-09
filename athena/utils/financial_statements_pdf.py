@@ -1,47 +1,16 @@
-"""« États financiers » — the firm's management statements for one period.
+"""« États financiers » PDF renderer (LETTER portrait, NotoSerif only).
 
-LETTER portrait, NotoSerif only. The module RENDERS what it is handed and
-computes nothing: the sections arrive pre-labelled and pre-ordered, their
-amounts in integer cents, and it imports no model. Its rules are the
-page's own:
+Pure presentation layer over pre-labelled sections and integer-cent values:
+* ``unavailable`` replaces rows and notes on failed computations (never partial
+  figures or zeros);
+* ``None`` cell values print blank (not « 0,00 $ »); invalid styles/levels/
+  column counts/non-int cents raise ``ValueError`` before layout;
+* figure columns stay wide enough never to wrap/clip money (``splitLongWords=0``).
 
-* a section is ``{"key", "title", "columns", "rows", "notes",
-  "unavailable"}``: one or two figure columns (« Période », or « Début » /
-  « Fin »), its rows, the notes printed under it, and ``unavailable``, a
-  French sentence when the section could not be established. That sentence
-  prints IN PLACE of the rows and of the notes (a note may quote a figure),
-  and such a section needs no columns: a statement that could not be
-  computed says so, it never prints a part of itself or a zero;
-* a row is ``{"label", "values", "level", "style", "note"}``: one value per
-  column, in cents, and ``None`` prints BLANK, never « 0,00 $ » (« sans
-  objet » and « nul » are different claims); ``level`` (0, 1 or 2) indents
-  the label; ``style`` is ``line``, ``heading`` (bold, no figures: its
-  ``values`` may be empty), ``subtotal`` (bold, a thin rule above the
-  figures), ``total`` (bold, a heavier rule) or ``note`` (small muted text
-  across the width, its values ignored); ``note`` is a small line printed
-  under the label;
-* what breaks that contract (a section without one or two columns; a row
-  with an unknown style or level, a value count other than the column
-  count, a value that is not integer cents) fails the whole document with
-  the French 500 below: a figure printed under the wrong heading, or a
-  float rounded on its way to the page, is worse than no page.
-
-The figure columns are as wide as the widest amount of the whole document
-(or column heading, within reason), never narrower than
-``_MONEY_MIN_WIDTH``, so an amount is never clipped,
-wrapped or ellipsised (a money Paragraph cannot break at its no-break
-spaces, and ``splitLongWords`` is off), and every section's last column
-shares one right edge. The label column takes the rest and wraps. A
-section that fits on one page is never split across two; a longer one
-flows from where it starts, and its title sits in its table's first row,
-with the column headings, so both repeat at the top of every page it runs
-onto.
-
-Font trap (documented in export_pdf.py): importing utils.export_pdf is what
-registers NotoSerif; SimpleDocTemplate needs ``initialFontName``, every
-table style names its FONTNAME, and the footer calls ``canvas.setFont``
-explicitly, or the « no Helvetica » assertion fires. NotoSerif has no
-comparison signs, arrows or check marks: no string here uses them.
+Font trap (see ``export_pdf.py``): importing ``utils.export_pdf`` registers
+NotoSerif; ``SimpleDocTemplate`` needs ``initialFontName``, table styles name
+``FONTNAME``, and footers call ``canvas.setFont`` explicitly. Avoid ``<``,
+``>``, arrows, or checkmarks because NotoSerif lacks those glyphs.
 """
 
 import io
@@ -118,9 +87,8 @@ _MONEY_PAD = 6         # left padding of a figure column (right padding: 0)
 # amount widens every figure column of the document.
 _MONEY_MIN_WIDTH = 84
 _HEADING_SIZE = 8      # the column headings, bold
-# A column heading up to this wide (« Au 30 septembre 2026 ») widens the
-# figure columns to stay on one line; a longer one wraps instead of
-# squeezing the labels.
+# Column headings up to this width widen figure columns to stay single-line;
+# longer headings wrap instead of squeezing labels.
 _HEADING_FIT_MAX = 130
 _SUBTOTAL_RULE = 0.5
 _TOTAL_RULE = 1.2
@@ -364,9 +332,7 @@ def _build_story(
     story: list = [Paragraph(escape(TITLE), styles["title"])]
     if firm_name:
         story += [Spacer(1, 2), Paragraph(escape(firm_name), styles["firm"])]
-    # periods.label_fr and span_fr are lower case (« octobre 2026 », « du 1er
-    # octobre 2026 au 31 octobre 2026 »): they read as one line after
-    # « Période : », each kept verbatim.
+    # periods.label_fr and span_fr are lowercase and kept verbatim after « Période : ».
     period = ", ".join(part for part in (period_label, span) if part)
     if period:
         story += [Spacer(1, 6),

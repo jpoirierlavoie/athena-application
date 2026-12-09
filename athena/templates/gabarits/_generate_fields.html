@@ -1,6 +1,4 @@
-{# Generation popup — step 2 (field form), root IS #gabarit-champs so the
-   partial can replace itself (hx-swap="outerHTML") on slot changes,
-   destinataire picks, and after generation (success state). #}
+{# Generation popup — step 2 (#gabarit-champs, hx-swap="outerHTML"). #}
 <div id="gabarit-champs">
 
   {% if generated %}
@@ -164,9 +162,7 @@
           {% endif %}
         </label>
         {% if f.options %}
-        {# (label, value) couples: « (aucune mention) » prints nothing, which
-           the blank first option — meaning « not chosen » — must not be
-           confused with. It yields [À COMPLÉTER : nom] instead. #}
+        {# Blank first option = unset ([À COMPLÉTER]); « (aucune mention) » prints nothing. #}
         <select name="champ__{{ f.name }}"
                 class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
           <option value=""></option>
@@ -175,11 +171,7 @@
           {% endfor %}
         </select>
         {% elif f.multiline %}
-        {# A block value (one paragraph per party): an <input type=text> would
-           strip its newlines and the paragraph expansion would never fire. #}
-        {# maxlength = the field's REAL ceiling (services.gabarits.field_ceiling),
-           the one the server refuses past — never a fixed 2000, under which a
-           prefilled 3 000-character sommaire could not be edited and sent. #}
+        {# Multiline block for paragraph expansion; maxlength enforces services.gabarits.field_ceiling. #}
         <textarea name="champ__{{ f.name }}" rows="5" maxlength="{{ f.ceiling }}"
                   class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-none">{{ f.value }}</textarea>
         {% else %}

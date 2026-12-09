@@ -1,16 +1,12 @@
-"""An image's dimensions read from its header bytes alone — stdlib, no
-decoder (2026-11-10).
+"""Header-only image dimension parser (pure stdlib, no decoder).
 
-The receipt read (``get_admin_receipt``) decides whether a photo may reach
-Pillow BEFORE Pillow sees a byte of it (``utils/receipt_image``): a JPEG must
-be baseline or progressive Huffman — SOF0, SOF1 or SOF2 — with 1 or 3
-components; a lossless (SOF3), hierarchical or arithmetic-coded JPEG, or a
-4-component (CMYK/YCCK) one, is answered « unsupported » here, and never
-decoded. A PNG is read from its IHDR chunk, which the format puts first.
+Gates whether an uploaded image may reach Pillow (``utils/receipt_image``):
+JPEG must be baseline/progressive Huffman (SOF0, SOF1, SOF2) with 1 or 3
+components (lossless/hierarchical/arithmetic or 4-component CMYK/YCCK are
+refused here); PNG dimensions come from the leading IHDR chunk.
 
-The walk is linear and bounded by the data itself: each step moves forward,
-nothing is allocated in proportion to a size the file declares, and a
-truncated or malformed header answers ``None`` — never an exception.
+Walks linearly with bounded reads and no header-driven allocations, returning
+``None`` on truncated or malformed input.
 """
 
 from __future__ import annotations

@@ -2,9 +2,7 @@
 {% block title %}Administration — Journal de caisse — Pallas Athena{% endblock %}
 {% block content %}
 <div class="max-w-5xl mx-auto px-4 py-6">
-  {# flex-wrap : sur 375 px, le groupe de boutons passe SOUS le titre au lieu
-     de déborder — « Comptes » et « Conciliations » sont visibles sur mobile
-     depuis le 2026-08-15 (le miroir du même correctif côté fidéicommis). #}
+  {# flex-wrap pour éviter le débordement mobile 375 px. #}
   <div class="flex flex-wrap items-center justify-between mb-6">
     <div>
       <h1 class="text-xl font-semibold text-gray-900">Administration</h1>
@@ -34,8 +32,7 @@
   </div>
   {% else %}
 
-  {# Ré-émis hors bande par _transaction_rows.html à chaque échange HTMX —
-     garder l'id en phase avec ce bloc. #}
+  {# Ré-émis hors bande par _transaction_rows.html lors des échanges HTMX. #}
   <div id="admin-header">
     {% include "administration/_header_cards.html" %}
   </div>
@@ -45,8 +42,7 @@
     <div id="filters" class="flex flex-wrap items-end gap-3">
       <div>
         <label class="block text-xs font-medium text-gray-700 mb-1">Compte</label>
-        {# hx-include comme les autres contrôles : sans lui, changer de compte
-           perdrait silencieusement les filtres actifs (revue 2026-08-13). #}
+        {# hx-include conserve les filtres actifs lors d'un changement de compte. #}
         <select name="account_id" hx-get="{{ url_for('admin_ledger.journal') }}" hx-target="#admin-rows" hx-include="#filters select, #filters input" hx-push-url="true"
                 class="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white">
           {% for a in accounts %}
@@ -60,9 +56,7 @@
         <select name="kind" hx-get="{{ url_for('admin_ledger.journal') }}" hx-target="#admin-rows" hx-include="#filters select, #filters input" hx-push-url="true"
                 class="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white">
           <option value="">Tous</option>
-          {# Chaque type enregistré, groupé par famille (admin_ledger
-             .KIND_FAMILIES) — les deux virements à part, le paiement de
-             carte et la correction parmi les écritures particulières. #}
+          {# Groupes dérivés d'admin_ledger.KIND_FAMILIES. #}
           {% for family_label, kinds in kind_filter_groups %}
           <optgroup label="{{ family_label }}">
             {% for k in kinds %}
@@ -102,8 +96,7 @@
         <input type="date" name="date_to" value="{{ filters.date_to }}" hx-get="{{ url_for('admin_ledger.journal') }}" hx-target="#admin-rows" hx-include="#filters select, #filters input" hx-push-url="true"
                class="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white">
       </div>
-      {# Re-emitted out-of-band by _transaction_rows.html on every HTMX filter
-         change — keep the id and the classes in step with that block. #}
+      {# Ré-émis hors bande par _transaction_rows.html lors des échanges HTMX. #}
       <div id="admin-export" class="ml-auto flex gap-2">
         {% include "administration/_export_links.html" %}
       </div>

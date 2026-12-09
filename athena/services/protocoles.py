@@ -1,28 +1,8 @@
-"""Protocol orchestration — the web routes today, the MCP connector from lot 1b.
+"""Protocol orchestration shared across web routes and the MCP connector.
 
-The RULES live in ``models/protocol.py`` (whitelists, the one-actif rule,
-the C.p.c. locks, the non-toggle step status, the recompute preservation),
-where every path meets them. What lives HERE is what crosses into another
-subsystem after a protocol write has committed, so that two callers cannot
-do it two ways:
-
-* **creation** builds the protocol's snapshot fields from the dossier the
-  caller resolved (the tribunal as ``court``, the file number and title
-  labels) — hoisted from ``routes/protocols.protocol_create`` — and creates
-  the linked tasks only when ASKED (``create_linked_tasks`` defaults to
-  False; the web wizard passes its checkbox, unchecked by default);
-* **alignment**: nothing kept a linked task's due date in step with its
-  step — ``create_linked_tasks`` copies the date once, at creation. A step
-  whose deadline moves (a new start date, an edited deadline) now carries
-  its task along, IF the task still sat on the step's old date: a due date
-  the lawyer set by hand is his, and is left alone and reported. Every
-  task written has its DAV collection bumped (the tasks are DAV-exposed;
-  the phone learns only through the CTag).
-
-Every function returns ``(result, errors, report)`` — the model's pair plus
-what the orchestration did, in counts a banner (or a tool payload) can say.
-Nothing here raises once the model has committed: a failure after the
-commit is logged by ids and reported.
+Model rules live in ``models/protocol.py``; this service handles dossier
+snapshots on creation, linked-task deadline alignment when steps move, and
+post-commit DAV CTag bumps. Never raises once the model write commits.
 """
 
 from __future__ import annotations
@@ -76,14 +56,7 @@ def create_protocol(
     inscription_variation: str = "",
     create_linked_tasks: bool = False,
 ) -> tuple[Optional[dict], list[str], dict]:
-    """Create a protocol on a dossier the CALLER has resolved.
-
-    ``court`` is the dossier's ``tribunal`` (a ``court`` key never existed
-    on dossiers — the copy used to write "" on every protocol). Linked
-    tasks are created only when asked: ``create_linked_tasks`` defaults to
-    False here, and the web wizard passes its own checkbox explicitly.
-    Report: ``tasks_created``, ``tasks_linked``, ``tasks_failed``.
-    """
+    """Create a protocol from *dossier* snapshot; optionally create linked tasks."""
     report = {"tasks_created": 0, "tasks_linked": 0, "tasks_failed": 0}
     default_title = (
         "Protocole préjudiciaire" if protocol_type == "prejudiciaire"
@@ -127,15 +100,7 @@ def add_step(
     *,
     create_linked_task: bool = False,
 ) -> tuple[Optional[dict], list[str], dict]:
-    """Add a custom step; optionally create and link its task.
-
-    Report: ``task_created``, ``task_linked``. With a task, the step is
-    re-read so the caller holds its CURRENT etag (the link is a step
-    write). A protocol that cannot be re-read for the task's labels leaves
-    the step created and the task not — reported, never raised. A
-    protocol that is not « actif » refuses the step for every caller (the
-    model's rule since D17, 2026-09-27).
-    """
+    """Add a step on an active protocol; optionally create/link its task and refresh etag."""
     report = {"task_created": False, "task_linked": False}
     step, errors = protocol_model.add_step(protocol_id, step_data)
     if step is None or not create_linked_task:
@@ -161,14 +126,7 @@ def update_step(
     *,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], dict]:
-    """Edit a step; a changed deadline carries its linked task along.
-
-    Report: the :data:`ALIGN_OUTCOMES` counts (all zero when the deadline
-    did not change or the step links no task), plus ``tasks`` — the entry
-    :func:`align_linked_tasks_detailed` made for the linked task, if the
-    deadline moved a step that links one. A protocol that is not « actif »
-    refuses the edit for every caller (the model's rule since D17).
-    """
+    """Edit a step on an active protocol and align its linked task if the deadline moved."""
     step, errors = protocol_model.update_step(
         protocol_id, step_id, data, expected_etag=expected_etag)
     if step is None:
@@ -192,13 +150,7 @@ def set_step_status(
     *,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], dict]:
-    """Complete or reopen a step — the model's non-toggle rule, whole.
-
-    The gate, the reactivation of an auto-closed protocol, the task
-    cascade (with its CTag bump) and the completion check all live in
-    ``protocol_model.set_step_status``; this is the one door the routes and
-    the connector use, so the order cannot be re-implemented elsewhere.
-    """
+    """Delegate step status transition (non-toggle) to ``models/protocol``."""
     return protocol_model.set_step_status(
         protocol_id, step_id, target, expected_etag=expected_etag)
 
@@ -209,16 +161,7 @@ def update_protocol(
     *,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], dict]:
-    """Edit a protocol; a new start date moves the steps and their tasks.
-
-    The recompute happens in the model's own transaction; the linked tasks
-    of the steps it MOVED are then aligned. Report: ``moved``,
-    ``preserved_completed``, ``preserved_confirmed`` and the
-    :data:`ALIGN_OUTCOMES` counts — what a banner says — plus the detail a
-    tool payload names step by step: ``moved_steps`` (``{step_id, old,
-    new, linked_task_id}``), ``preserved_steps`` (``{step_id, reason}``)
-    and ``tasks`` (:func:`align_linked_tasks_detailed`'s entries).
-    """
+    """Edit a protocol and align linked tasks of any recomputed steps."""
     protocol, errors = protocol_model.update_protocol(
         protocol_id, data, expected_etag=expected_etag)
     report = {"moved": 0, "preserved_completed": 0, "preserved_confirmed": 0,
@@ -244,12 +187,7 @@ def update_protocol(
 
 
 def _align_one(task_id: str, old, new) -> tuple[str, Optional[str]]:
-    """``(outcome, dossier_id)`` of carrying one task from *old* to *new*.
-
-    Compare-and-set against the task just read — the decision (« it still
-    sat on the old date ») was made on that version; one re-read is
-    allowed when a write lands in between.
-    """
+    """CAS-move *task_id* from *old* to *new* only if its due date still matches *old*."""
     for _attempt in range(2):
         task = task_model.get_task(task_id)
         if task is None:
@@ -276,16 +214,7 @@ def _align_one(task_id: str, old, new) -> tuple[str, Optional[str]]:
 def align_linked_tasks(
     moved: Iterable[dict], *, protocol_id: str = ""
 ) -> dict:
-    """Carry each moved step's linked task to the step's new deadline.
-
-    *moved* holds ``{step_id, old, new, linked_task_id}`` entries (the
-    model's recompute report, or an edited step). A task moves only if its
-    due date still equals the step's OLD deadline — one the lawyer changed
-    by hand, or cleared, stays his (``diverged``); a closed task is left
-    alone. Each DAV collection a task was written in is bumped once, after
-    the writes, each bump guarded on its own. Returns the
-    :data:`ALIGN_OUTCOMES` counts; never raises.
-    """
+    """Align linked tasks still sitting on moved steps' old dates; return outcome counts."""
     counts, _tasks = align_linked_tasks_detailed(moved,
                                                  protocol_id=protocol_id)
     return counts
@@ -294,15 +223,7 @@ def align_linked_tasks(
 def align_linked_tasks_detailed(
     moved: Iterable[dict], *, protocol_id: str = ""
 ) -> tuple[dict, list[dict]]:
-    """:func:`align_linked_tasks`, plus what happened to EACH task.
-
-    Returns ``(counts, tasks)``: the :data:`ALIGN_OUTCOMES` counts, and one
-    ``{task_id, step_id, outcome, ctag_bumped}`` entry per step that links
-    a task, in *moved*'s order. ``ctag_bumped`` is true only for an
-    ``aligned`` task whose collection's bump succeeded — the phone learns
-    of a moved task through that bump alone, so a caller reporting a sync
-    must be able to say when it did not happen. Never raises.
-    """
+    """Like :func:`align_linked_tasks`, also returning per-task outcomes and ``ctag_bumped`` flags (never raises)."""
     report = _empty_alignment()
     entries: list[dict] = []
     touched: set[str] = set()

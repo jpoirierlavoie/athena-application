@@ -2,11 +2,7 @@
 {% block title %}Budget — {{ dossier.file_number or dossier.title }} — Pallas Athena{% endblock %}
 
 {% block content %}
-{# Budget form — versioned repeater (the prescription_events pattern):
-   seed in a NON-EXECUTABLE JSON block, Alpine state, ONE hidden JSON field.
-   Every save mints a NEW immutable version (models/budget.py — the
-   deontological proof of WHEN the client was informed). Live totals are
-   DISPLAY ONLY — the server reparses and stays the authority. #}
+{# Versioned repeater: non-executable JSON seed, Alpine state, hidden JSON payload; server is authority. #}
 <script type="application/json" id="budget-initial">{{ seed | tojson }}</script>
 
 <div class="max-w-3xl mx-auto px-4 py-6"
@@ -83,9 +79,7 @@
   <form method="post" action="{{ url_for('budgets.budget_create') }}" class="space-y-6">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <input type="hidden" name="dossier_id" value="{{ dossier.id }}">
-    {# The version this form was built on (lot 3a): the save is refused if
-       another one was recorded since. Absent when the page re-renders a
-       submission that carried none (a page older than the field). #}
+    {# Base version for optimistic concurrency; omitted when re-rendering a versionless submission. #}
     {% if base_version is not none %}
     <input type="hidden" name="base_version" value="{{ base_version }}">
     {% endif %}

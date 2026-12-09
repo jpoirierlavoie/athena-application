@@ -117,18 +117,11 @@ PRETRIAL_READINESS_HEADINGS: tuple[dict[str, str], ...] = (
     },
 )
 
-# The « Prochaines » window: get_protocol_summary's `upcoming` counts open
-# steps due within this many calendar days. Shared by the dossier-tab amber
-# tile and the MCP summary — the value travels in the payload
-# (upcoming_window_days) so consumers stop guessing what « upcoming » means.
+# Window shared by dashboard tiles and MCP summary (returned via upcoming_window_days).
 UPCOMING_WINDOW_DAYS = 7
 
-# Which court each C.p.c. template regime GOVERNS — the coherence gate
-# (PA-D03). cq_simplifié tracks arts. 535.x (Cour du Québec simplified
-# track); cs_ordinaire tracks arts. 145-148 + 173 (Superior Court);
-# conventionnel is deliberately absent — it is the unrestricted escape
-# hatch (admin tribunals, arbitration, appeals…). The strings match what
-# models/dossier writes into `tribunal` from the juridiction table.
+# Court governed by each C.p.c. template regime (conventionnel is unrestricted).
+# Strings match models/dossier `tribunal`.
 PROTOCOL_TYPE_TRIBUNAL = {
     "cq_simplifié": "Cour du Québec",
     "cs_ordinaire": "Cour supérieure",
@@ -142,7 +135,6 @@ VALID_COURTS = (
     "autre",
 )
 
-# Display labels (French)
 PROTOCOL_TYPE_LABELS = {
     "cq_simplifié": "CQ — Procédure simplifiée",
     "cs_ordinaire": "CS — Procédure ordinaire",
@@ -170,7 +162,6 @@ STEP_STATUS_LABELS = {
     "en_retard": "En retard",
 }
 
-# Color mapping for protocol type badges (existing compiled Tailwind palette)
 PROTOCOL_TYPE_COLORS = {
     "cq_simplifié": "bg-blue-100 text-blue-700",
     "cs_ordinaire": "bg-indigo-100 text-indigo-700",
@@ -185,19 +176,11 @@ STEP_STATUS_COLORS = {
     "en_retard": "bg-red-100 text-red-700",
 }
 
-# `closed_by` — WHO took a protocol out of « actif » (stamped with
-# `closed_at`, both cleared when it is reactivated). CLOSED_BY_AUTO means the
-# completion of its last step closed it (_check_protocol_completion); any
-# other value is the provenance path of a deliberate status change (« web »,
-# « mcp »…, models.provenance.VALID_VIA). `""` (absent on a legacy document)
-# = not recorded. Only CLOSED_BY_AUTO is ever reopened automatically — by
-# reopening one of its steps, or the task linked to one: a closure the
-# lawyer (or a protocol closed before this field existed) decided stays
-# closed until someone reactivates it on purpose.
+# Who closed the protocol (`CLOSED_BY_AUTO` or provenance path); cleared on reactivation.
+# Only `CLOSED_BY_AUTO` is automatically reopened when a step or linked task reopens.
 CLOSED_BY_AUTO = "auto"
 
-# The one-actif rule's refusals. Checked FAIL-CLOSED, inside the transaction
-# that writes: a read error is a refusal, never « none found ».
+# Checked fail-closed inside the write transaction.
 ONE_ACTIVE_ERROR = (
     "Ce dossier a déjà un protocole actif. "
     "Complétez ou suspendez le protocole existant avant d'en créer un nouveau."
@@ -212,14 +195,7 @@ OTHER_ACTIVE_ON_REOPEN = (
     "Rien n'a été modifié."
 )
 
-# ── Protocol Templates ──────────────────────────────────────────────────
-#
-# Phase O: every template step carries a litigation-phase annotation
-# (`phase`/`sous_phase`, utils/phases.py). This mapping is LEGAL CONTENT,
-# approved with the Phase O plan (2026-08-10) — change it only on the
-# practitioner's say-so. It is what makes the protocol→budget→time join
-# possible, and it drives the phase default suggested on new time/expense/
-# task entries (get_current_phase_for_dossier below).
+# Template step phase/sous_phase annotations are legal content driving protocol->budget->time joins.
 
 CQ_TEMPLATE_STEPS = [
     {
@@ -582,9 +558,6 @@ def get_template(protocol_type: str) -> list[dict]:
     return []
 
 
-# ── Default docs ────────────────────────────────────────────────────────
-
-
 def track_for_type(protocol_type: str) -> str:
     """Return the parallel track for a protocol type (``instance`` or ``ouverture``)."""
     return TRACK_OUVERTURE if protocol_type == "ouverture" else TRACK_INSTANCE
@@ -779,25 +752,15 @@ def _default_step() -> dict:
         "linked_hearing_id": None,
         "notes": "",
         "date_confirmed": False,
-        # When the lawyer confirmed the date (a date change, or an explicit
-        # confirmation) — since lot 1a; None before, or never confirmed.
-        # What makes a CS date « truly confirmed » for the recompute rule.
         "date_confirmed_at": None,
-        # Phase O — litigation-phase annotation ("" = unannotated, e.g. a
-        # custom step the user did not classify, or a conventionnel protocol)
+        # Litigation-phase annotation ("" when unannotated).
         "phase": "",
         "sous_phase": "",
         "created_at": None,
         "updated_at": None,
-        # Rule 7, since lot 1a: every write to the step regenerates it —
-        # except check_overdue_steps' derived « en_retard » stamp, which a
-        # mere page view applies and which must not invalidate the etag a
-        # caller holds. '' on a step written before steps carried one.
+        # Regenerated on every step edit except check_overdue_steps' derived stamp.
         "etag": "",
     }
-
-
-# ── Sanitization & validation ───────────────────────────────────────────
 
 
 def _sanitize_data(data: dict) -> dict:
@@ -841,20 +804,11 @@ def _validate_protocol(data: dict) -> list[str]:
 
 
 def regime_mismatch(protocol_type: str, dossier: Optional[dict]) -> bool:
-    """True when the template's C.p.c. regime cannot govern this dossier.
+    """Return ``True`` when the template's C.p.c. regime cannot govern *dossier*.
 
-    The live case that motivated the gate: a cq_simplifié protocol (arts.
-    535.x C.p.c.) active on a Superior Court file — deadlines tracked from a
-    Code regime that does not govern it. Pure predicate, shared by the
-    creation gate, the wizard annotation and the MCP regime_mismatch flag,
-    so the three surfaces cannot drift.
-
-    Conservative on unknowns: no dossier, a conventionnel template, or a
-    dossier whose tribunal is blank (préjudiciaire, unparsed) → False —
-    there is nothing to validate against, and refusing would strand the
-    file. A non-judicial forum (administratif/federal) mismatches BOTH
-    C.p.c. templates. A ``prejudiciaire`` protocol mismatches once a real
-    court file number is assigned before a judicial/admin/federal forum.
+    Shared by the creation gate, wizard annotation, and MCP ``regime_mismatch`` flag.
+    Conservative on unknowns (returns ``False`` when dossier is missing,
+    template is ``conventionnel``, or tribunal is blank).
     """
     if not dossier:
         return False
@@ -977,17 +931,8 @@ def _compute_end_date(start_date: datetime, steps: list[dict]) -> datetime:
     return max(computed, max_date)
 
 
-# ── Helpers ─────────────────────────────────────────────────────────────
-
-
 class _Refusal(Exception):
-    """A refusal decided inside a model transaction — nothing was written.
-
-    Raised from inside the ``@firestore.transactional`` body, so the real
-    decorator rolls the transaction back and re-raises it; the caller turns
-    it into its ``(None, messages)`` return and a typed log line carrying
-    the machine-stable ``reason`` (never the French text).
-    """
+    """Transaction-local refusal causing Firestore to roll back with a typed reason."""
 
     def __init__(self, messages, reason: str) -> None:
         super().__init__(reason)
@@ -1002,18 +947,10 @@ def _get_active_protocols_strict(
     track: Optional[str] = TRACK_INSTANCE,
     transaction=None,
 ) -> list[dict]:
-    """The dossier's « actif » protocols (scoped by *track* unless ``None``) — a read failure PROPAGATES.
+    """Return the dossier's active protocols (scoped by *track*); propagates read errors.
 
-    The one-actif rule used to read through a helper that answered ``[]``
-    on ANY exception: a Firestore blip read as « no active protocol » and a
-    second one was minted. Every caller now turns an exception into a
-    refusal. Pass the caller's ``transaction`` so the query joins its read
-    set: a protocol activated between this read and the commit then aborts
-    the transaction (and its retry sees it) instead of slipping past.
-
-    Two equality filters, merged by Firestore from the automatic
-    single-field indexes — no composite index. Track filtering runs in
-    Python so legacy documents missing ``track`` resolve as ``instance``.
+    Pass the caller's *transaction* so the one-actif check joins its read set.
+    Track filtering runs in Python so legacy rows without ``track`` resolve as ``instance``.
     """
     query = db.collection(COLLECTION).where(
         filter=FieldFilter("dossier_id", "==", dossier_id)
@@ -1059,21 +996,11 @@ def _created_sort_key(proto: dict) -> float:
 def find_step_for_task(
     task_id: str, dossier_id: Optional[str]
 ) -> Optional[tuple[dict, dict]]:
-    """``(protocol, step)`` for the step linked to *task_id*, or ``None``.
+    """Return ``(protocol, step)`` for *task_id* (protocol without steps), or ``None``.
 
-    Searched in the task's own dossier first — EVERY protocol there, actif
-    first then newest, since a step of a protocol closed by the cascade
-    must still be found when its task is reopened — then, as a fallback,
-    every « actif » protocol of the firm: a task moved to another dossier
-    before moves of linked tasks were refused keeps its step in the old
-    dossier's protocol, and the cascade has always scanned the firm-wide
-    actif protocols to reach it. What this returns is therefore what the
-    cascade acts on — never a narrower guess.
-
-    The protocol returned is its document, without steps. PROPAGATES read
-    errors: callers decide between refusing (a move) and logging (a
-    cascade), and « not found » must never stand in for « unreadable ».
-    No collection-group query — so no fieldOverride, no composite index.
+    Searches the task's dossier first (active then newest), then falls back to
+    all active firm protocols to catch legacy cross-dossier links. Propagates
+    read errors without requiring a collection-group index.
     """
     if not task_id:
         return None
@@ -1109,13 +1036,7 @@ def find_step_for_task(
     return None
 
 
-# ── CRUD ────────────────────────────────────────────────────────────────
-
-
-# What a caller may name on a new protocol — everything else is set here
-# (id, type, dossier, dates, steps) or server-owned (status starts « actif »,
-# closed_by/closed_at, the stamps). Refused, never dropped: a key outside
-# this list is a caller that believes it set something.
+# Allowed caller keys on create; unknown keys are refused rather than dropped.
 _CREATE_FIELDS = frozenset({
     "title", "notes", "court", "dossier_file_number", "dossier_title",
     "inscription_variation", "pretrial_headings",
@@ -1194,7 +1115,6 @@ def create_protocol(
                            dossier_id=dossier_id)
         return None, errors
 
-    # Regime/forum coherence gate (PA-D03)
     regime = _regime_errors(dossier_id, protocol_type)
     if regime:
         log_protocol_event("protocol_refused", "", outcome="refused",
@@ -1205,7 +1125,6 @@ def create_protocol(
     now = datetime.now(timezone.utc)
     protocol_id = str(uuid.uuid4())
 
-    # Generate steps from template
     template_steps = get_template(protocol_type)
     step_docs = []
     for tmpl in template_steps:
@@ -1218,7 +1137,6 @@ def create_protocol(
         step["date_confirmed"] = _step_confirmation_flag(protocol_type, step)
         step_docs.append(step)
 
-    # Compute end date
     if step_docs:
         merged["end_date"] = _compute_end_date(start_date, step_docs)
     else:
@@ -1234,8 +1152,7 @@ def create_protocol(
 
     @firestore.transactional
     def _create(txn) -> None:
-        # The read comes first (the real client refuses a transactional read
-        # after a staged write) and is the one-actif check itself.
+        # Transactional read must precede staged writes (also serves as the one-actif check).
         if initial_status == "actif":
             try:
                 active = _get_active_protocols_strict(
@@ -1269,7 +1186,6 @@ def create_protocol(
                        dossier_id=dossier_id, protocol_type=protocol_type,
                        step_count=len(step_docs))
 
-    # Auto-create linked tasks if requested
     if auto_create_tasks and step_docs:
         create_linked_tasks(protocol_id, merged, step_docs)
 
@@ -1418,21 +1334,10 @@ def sync_ouverture_conflict_step(
 
 
 def get_protocol_strict(protocol_id: str) -> Optional[dict]:
-    """A protocol with its steps; ``None`` ONLY when it does not exist.
+    """Return protocol with its steps; ``None`` if absent or non-addressable ID.
 
-    A read failure PROPAGATES. :func:`get_protocol` answers ``None`` on any
-    exception, which is right for a page that degrades — and wrong for a
-    writer: « Protocole introuvable » about a protocol that exists sends
-    the caller hunting for an id that was right all along (the connector's
-    edit tools, lot 1b, read through this). Each step carries its ``id``
-    even if a legacy document lacks the field.
-
-    An id that can name no protocol (``document.is_addressable_id``: blank,
-    holding « / », or one Firestore refuses, such as ``__x__``) is ABSENT —
-    ``None``, nothing read: the store would refuse the read, and « lecture
-    impossible — réessayez » would send the caller retrying a call no retry
-    can ever satisfy (the refusals lot, 2026-11-06: this read now decides
-    the web's protocol and step deletions).
+    Propagates Firestore read errors so writers can distinguish outages from
+    missing records.
     """
     if not is_addressable_id(protocol_id):
         return None
@@ -1453,11 +1358,7 @@ def get_protocol_strict(protocol_id: str) -> Optional[dict]:
 
 
 def get_protocol(protocol_id: str) -> Optional[dict]:
-    """Fetch a single protocol by ID, with all its steps.
-
-    Fails OPEN — ``None`` on a read error as on an absence; a writer that
-    must tell the two apart reads through :func:`get_protocol_strict`.
-    """
+    """Fetch a protocol by ID with steps; fails open to ``None`` on error."""
     try:
         return get_protocol_strict(protocol_id)
     except Exception:
@@ -1534,12 +1435,8 @@ def get_current_phase_for_dossier(dossier_id: str) -> tuple[str, str]:
     « L'étape courante » = the first step, in ``order``, whose status is not
     « complété » (the implicit logic of ``_check_protocol_completion``). Its
     ``(phase, sous_phase)`` annotation is the suggested default for a new
-    time/expense/task entry (D-6 §10). Returns ``("", "")`` when there is no
-    active protocol, no annotated open step (conventionnel), or no dossier.
-
-    COST: ~10 Firestore reads (protocol query + steps subcollection). Callers
-    pay it ONLY on a form GET that already knows its dossier — never on the
-    DAV path, never on a blank form (the ``_linked_step`` short-circuit rule).
+    time/expense/task entry. Returns ``("", "")`` when there is no active
+    protocol, open annotated step, or dossier.
     """
     if not dossier_id:
         return "", ""
@@ -1547,12 +1444,11 @@ def get_current_phase_for_dossier(dossier_id: str) -> tuple[str, str]:
         protocol = get_protocol_for_dossier(dossier_id, active_only=True)
         if not protocol:
             return "", ""
-        for step in protocol.get("steps", []):  # already sorted by order
+        for step in protocol.get("steps", []):
             if step.get("status") != "complété":
                 return step.get("phase", "") or "", step.get("sous_phase", "") or ""
         return "", ""
     except Exception:
-        # A suggestion must never break a form render.
         return "", ""
 
 
@@ -1607,11 +1503,7 @@ def list_protocols(
         return []
 
 
-# What a caller may change on an existing protocol. Refused, never
-# dropped: protocol_type and dossier_id would re-found the protocol (its
-# template, its regime gate, its one-actif scope) and have no edit path;
-# end_date, closed_by/closed_at and the stamps are server-owned; the steps
-# have their own writers.
+# Allowed caller keys on update; structural/server fields are refused.
 _PROTOCOL_EDITABLE = frozenset({
     "title", "notes", "court", "start_date", "status",
     "inscription_variation", "pretrial_headings",
@@ -1634,27 +1526,18 @@ def _date_key(value) -> Optional[date]:
     return None
 
 
-# ── LEGACY — the pre-2026-09-30 holiday calendar, for ONE comparison ─────
-#
-# Until 2026-09-30 ``utils.deadlines`` added 2 January / 25 June / 26
-# December only when the holiday before them fell on a Sunday, and never
-# made a weekday 26 December or 2 January non-juridical (art. 82 C.p.c.).
-# A CS step flagged ``date_confirmed`` BEFORE ``date_confirmed_at`` existed
-# is judged by comparing its stored date to a recomputation — and a date
-# the OLD calendar suggested no longer equals what the new one computes, so
-# without this it would read « confirmed » (badge gone, MCP
-# ``date_is_suggestion`` false, PRESERVED by a start-date change) on the
-# sole evidence that the calendar was fixed. These two helpers exist ONLY
-# to recognise such a suggestion. Never compute a deadline with them.
+# Legacy art. 82 C.p.c. holiday calendar (2 Jan / 25 June / 26 Dec only when
+# Sunday -> Monday): comparison-only to distinguish pre-stamp CS template
+# suggestions from lawyer-confirmed dates. Never compute deadlines with these.
 
 
 def _legacy_is_juridical_day(d: date) -> bool:
-    """LEGACY — the retired calendar. See the block comment above."""
+    """Comparison-only legacy juridical-day check; see block comment above."""
     if d.weekday() >= 5:
         return False
     if d in deadlines.get_quebec_holidays(d.year, regime=deadlines.CIVIL):
         return False
-    # The retired « Sunday → Monday » substitutes: 2 Jan, 25 June, 26 Dec.
+    # Legacy Sunday -> Monday substitutes only (2 Jan, 25 June, 26 Dec).
     for month, day in ((1, 1), (6, 24), (12, 25)):
         holiday = date(d.year, month, day)
         if holiday.weekday() == 6 and d == holiday + timedelta(days=1):
@@ -1663,8 +1546,7 @@ def _legacy_is_juridical_day(d: date) -> bool:
 
 
 def _legacy_compute_deadline(start_date: datetime, offset_days: int) -> datetime:
-    """LEGACY — what :func:`_compute_deadline` returned before 2026-09-30
-    (art. 83 forward, on the retired calendar). Comparison only."""
+    """Comparison-only legacy art. 83 deadline computation."""
     current = start_date.date() + timedelta(days=offset_days)
     for _ in range(10):
         if _legacy_is_juridical_day(current):
@@ -1676,20 +1558,10 @@ def _legacy_compute_deadline(start_date: datetime, offset_days: int) -> datetime
 def _date_truly_confirmed(
     protocol_type: str, start_date, step: dict
 ) -> bool:
-    """True when a CS step's date was CONFIRMED by the lawyer.
+    """Return ``True`` when a CS step's date was genuinely confirmed by the lawyer.
 
-    ``date_confirmed`` alone is not evidence: until lot 1a every save of a
-    CS step's inline form — which always posts the deadline beside the
-    notes — set it, so a notes-only edit « confirmed » a date nobody had
-    looked at. Since lot 1a it is set only by an actual date change or an
-    explicit confirmation, stamped ``date_confirmed_at``. For a step
-    confirmed before that stamp existed, the evidence is the date itself:
-    one that still equals what the template computes from the stored start
-    date was never moved by hand, and follows the start date like any
-    suggestion. « What the template computes » includes what it computed
-    BEFORE the 2026-09-30 calendar fix (:func:`_legacy_compute_deadline`):
-    such a step was necessarily flagged before that date, and its stored
-    date may be the old calendar's suggestion.
+    Requires ``date_confirmed_at``, or (for pre-stamp rows) a stored date that
+    differs from both current and legacy template computations for ``start_date``.
     """
     if protocol_type != "cs_ordinaire" or not step.get("date_confirmed"):
         return False
@@ -1707,15 +1579,10 @@ def _date_truly_confirmed(
 
 
 def date_needs_confirmation(protocol: dict, step: dict) -> bool:
-    """True while a CS template step's date is still a SUGGESTION.
+    """Return ``True`` while a CS template step's date is still an unconfirmed suggestion.
 
-    What the page shows as « À modifier » and offers to confirm (« Confirmer
-    cette date »), and what :func:`update_step` accepts a ``confirm_date``
-    for. It is the recompute's own test (:func:`_date_truly_confirmed`),
-    not the raw ``date_confirmed`` flag: until lot 1a a notes-only save set
-    that flag, so a step can read ``date_confirmed = True`` and still be a
-    suggestion the next start-date change moves — the page must not call it
-    confirmed, and the lawyer must be able to confirm it for real.
+    Uses :func:`_date_truly_confirmed` rather than the raw ``date_confirmed``
+    flag so legacy unconfirmed rows can still be confirmed and moved.
     """
     ptype = protocol.get("protocol_type", "")
     if ptype != "cs_ordinaire" or step.get("deadline_offset_days") is None:
@@ -1730,21 +1597,11 @@ _MOVED_CS_RESET = {"date_confirmed": False, "date_confirmed_at": None}
 def _recompute_plan(
     protocol: dict, steps: list[dict], new_start: datetime
 ) -> tuple[list[dict], list[dict], list[dict]]:
-    """``(moved, preserved, steps_after)`` for a new start date — pure.
+    """Return ``(moved, preserved, steps_after)`` for a new start date.
 
-    Only an offset-based step (a template step) whose computed deadline
-    CHANGES is considered. It moves unless it is completed (a past
-    deadline is history) or its CS date was truly confirmed
-    (:func:`_date_truly_confirmed`). CQ steps are C.p.c. deadlines: they
-    always follow the law, completed ones excepted. ``moved`` carries
-    ``{step_id, old, new, linked_task_id}``; ``preserved`` carries
-    ``{step_id, reason}`` with reason ``completed`` or ``confirmed``.
-
-    A moved CS step is, by construction, NOT truly confirmed (a confirmed
-    one is preserved): its new date is the template's suggestion, so its
-    stored ``date_confirmed``/``date_confirmed_at`` are cleared with the
-    move (:data:`_MOVED_CS_RESET`) — a legacy flag set by a notes-only save
-    must not keep calling « confirmed » a date the system just computed.
+    Recomputes offset-based deadlines unless completed or (for CS) truly
+    confirmed; clears confirmation flags on moved CS steps so template suggestions
+    do not stay falsely marked confirmed.
     """
     ptype = protocol.get("protocol_type", "")
     old_start = protocol.get("start_date")
@@ -1793,30 +1650,12 @@ def _read_steps(proto_ref, txn) -> list[dict]:
 def update_protocol(
     protocol_id: str, data: dict, *, expected_etag: Optional[str] = None
 ) -> tuple[Optional[dict], list[str]]:
-    """Update a protocol's title / notes / court / start date / status.
+    """Update a protocol's editable fields and/or recompute deadlines in one transaction.
 
-    Returns ``(protocol, errors)``; the protocol carries its ``steps`` and,
-    transiently (never stored), ``_recompute`` =
-    ``{"moved": [...], "preserved": [...]}`` — what a start-date change
-    moved and kept (:func:`_recompute_plan`), for the caller that aligns
-    the linked tasks (``services.protocoles``).
-
-    Everything is decided and written in ONE transaction on the protocol
-    and its steps as they stand at commit:
-
-    * any key outside :data:`_PROTOCOL_EDITABLE` is REFUSED (rule 9);
-    * ``expected_etag`` (optional) must still be the protocol's etag;
-    * status → « actif » from another status obeys the one-actif rule,
-      read fail-closed inside the transaction (it had NO guard at all:
-      the edit form reactivated a second protocol freely), and clears
-      ``closed_by``/``closed_at``; status → « complété » or « suspendu »
-      stamps ``closed_by`` with the writing path (``provenance``) and
-      ``closed_at`` — never ``auto``, which only the last step's
-      completion writes;
-    * a start date that CHANGES recomputes the step deadlines in the SAME
-      write (it used to be a second write whose errors were ignored), and
-      refreshes ``end_date``;
-    * nothing changed → nothing written (no etag churn).
+    Returns ``(protocol, errors)`` with transient ``_recompute`` details on
+    start-date changes. Refuses unknown keys, enforces one-actif per track
+    inside the transaction on reactivation, and stamps ``closed_by`` with the
+    calling provenance (never ``auto``) on manual closure.
     """
     unknown = sorted(set(data) - _PROTOCOL_EDITABLE)
     if unknown:
@@ -1902,10 +1741,7 @@ def update_protocol(
                         entry["step_id"]),
                     fields,
                 )
-                # The steps handed back carry what was STORED — the new
-                # etag included: a caller chaining an edit on a moved step
-                # would otherwise present a version nobody else wrote, and
-                # be refused for it (the L2 review rule).
+                # Keep returned step dicts aligned with stored etag/fields for chained edits.
                 by_id.get(entry["step_id"], {}).update(fields)
             merged["end_date"] = _compute_end_date(merged["start_date"], steps)
             report = {"moved": moved, "preserved": preserved}
@@ -1939,12 +1775,7 @@ def update_protocol(
     return result, []
 
 
-# What a delete answers when the store SAYS the record is absent — only ever
-# after a STRICT read (the refusals lot, 2026-11-06): the fail-open
-# ``get_protocol`` used to answer a Firestore blip with « Protocole
-# introuvable. » about a protocol still there, which the web page then
-# printed over that very protocol. A read that failed is
-# ``concurrency.READ_UNAVAILABLE_ERROR``.
+# Static not-found messages returned only after a strict read succeeds.
 PROTOCOL_NOT_FOUND = "Protocole introuvable."
 STEP_NOT_FOUND = "Étape introuvable."
 
@@ -1984,26 +1815,16 @@ def delete_protocol(protocol_id: str) -> tuple[bool, str]:
         return False, "Erreur lors de la suppression. Veuillez réessayer."
 
 
-# ── Step operations ─────────────────────────────────────────────────────
-
-
-# What a caller may name on a NEW step. Everything else is pinned here: a
-# custom step is never mandatory nor locked, has no template offset, starts
-# « à venir », and is linked to a task only through _link_task_to_step.
 _STEP_CREATE_FIELDS = frozenset({
     "title", "description", "cpc_reference", "deadline_date", "notes",
     "phase", "sous_phase",
 })
-# What a caller may change on an existing step. `status` is NOT here: it
-# changes through set_step_status only (the task cascade and the completion
-# check live there — a status written here skipped both). `confirm_date`
-# is a flag, not a field: it confirms the current date without changing it.
+# ``status`` is excluded (use :func:`set_step_status`); ``confirm_date`` confirms the current date.
 _STEP_EDITABLE = frozenset({
     "deadline_date", "notes", "phase", "sous_phase", "title", "description",
     "cpc_reference", "confirm_date",
 })
-# The C.p.c. text of a template (mandatory) step — the law's, not the
-# lawyer's to reword.
+# Template mandatory C.p.c. wording cannot be altered.
 _STEP_LEGAL_FIELDS = ("title", "description", "cpc_reference")
 
 STEP_STATUS_NOT_EDITABLE = (
@@ -2024,10 +1845,7 @@ MANDATORY_DEADLINE_REQUIRED = (
 
 
 def inactive_protocol_edit_error(status: str) -> str:
-    """The refusal of a step addition or edit on a protocol that is not
-    « actif » — on every path since D17 (2026-09-27): the web form, the
-    connector, any caller. It names the web's way out; the connector maps
-    it onto its own (``update_protocol``, ``mcp/handlers``)."""
+    """Return refusal message for adding/editing a step on a non-active protocol."""
     label = STATUS_LABELS.get(status, status).lower()
     return (
         f"Ce protocole est « {label} » : réactivez-le (Modifier le protocole "
@@ -2039,22 +1857,10 @@ def inactive_protocol_edit_error(status: str) -> str:
 def add_step(
     protocol_id: str, step_data: dict,
 ) -> tuple[Optional[dict], list[str]]:
-    """Add a custom step at the end of a protocol. Returns (step, errors).
+    """Add a custom step at the end of an active protocol in one transaction.
 
-    Only :data:`_STEP_CREATE_FIELDS` may be named — any other key is
-    REFUSED (every step field used to be caller-settable, and the route's
-    own pinning was the only guard); the rest is pinned. The step (with its
-    stamps and etag) and the protocol's refreshed ``end_date`` and stamp
-    commit in ONE transaction — the step's order is taken from the steps as
-    they stand at commit.
-
-    A protocol that is not « actif » AS READ IN THE TRANSACTION refuses
-    the step, nothing written (:func:`inactive_protocol_edit_error`) — for
-    EVERY caller since D17 (2026-09-27); it was the connector's choice
-    (``require_active``) until then, and the web form added to any
-    protocol. A step added to a completed protocol is an open step inside
-    a closed timeline, which no completion check will ever revisit; one
-    added to a suspended protocol changes a timeline its owner froze.
+    Refuses keys outside :data:`_STEP_CREATE_FIELDS` and non-active protocols
+    (checked inside the transaction), and refreshes ``end_date``.
     """
     unknown = sorted(set(step_data) - _STEP_CREATE_FIELDS)
     if unknown:
@@ -2117,8 +1923,7 @@ def add_step(
         return None, refusal.messages
     except Exception:
         log_unexpected("protocol write failed")
-        # The step id is fresh: read it back before answering
-        # (robustness-1) — the transaction's commit may have landed.
+        # Fresh step ID: settle uncertain create commit by reading it back.
         outcome, doc = concurrency.settle_failed_create(
             proto_ref.collection(STEPS_SUBCOLLECTION).document(step_id))
         if outcome == concurrency.WRITE_UNKNOWN:
@@ -2137,39 +1942,12 @@ def update_step(
     *,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Update a step's deadline, notes, phase or (custom steps) text.
+    """Update a step's deadline, notes, phase, or custom text in one transaction.
 
-    Returns ``(step, errors)``; when the deadline changed, the step carries
-    ``_deadline_changed = {"old", "new"}`` transiently (never stored), for
-    the caller that aligns the linked task.
-
-    Decided and written in ONE transaction on the step, its siblings and
-    its protocol as they stand at commit:
-
-    * only :data:`_STEP_EDITABLE` — ``status`` is refused with its own
-      message (a status written here skipped the task cascade and the
-      completion check: :func:`set_step_status` is the one path);
-    * ``expected_etag`` (optional) must still be the step's etag;
-    * on a template (mandatory) step the C.p.c. text — title, description,
-      reference — is locked, and the deadline cannot be cleared; a
-      ``deadline_locked`` (CQ) step keeps its deadline;
-    * ``date_confirmed`` is set ONLY when the deadline actually CHANGES,
-      or on an explicit ``confirm_date`` of a date that is still a
-      suggestion (:func:`date_needs_confirmation` — a legacy flag set by a
-      notes-only save included) — never because the inline form posted the
-      unchanged date beside a note (it did, on every save, and the
-      recompute rule relies on the flag), stamped ``date_confirmed_at``;
-    * a changed deadline refreshes the protocol's ``end_date``;
-    * a protocol that is not « actif » as read in the transaction is
-      refused (:func:`inactive_protocol_edit_error`) — for every caller
-      since D17 (2026-09-27; the connector's ``require_active`` choice
-      until then, the web edited the steps of any protocol);
-    * nothing changed → nothing written (before the « actif » gate: a
-      request that changes nothing needs no open protocol).
-
-    The one way to change a step of a protocol that is not « actif » is
-    :func:`set_step_status` reopening a step of a protocol the cascade
-    closed (``closed_by == CLOSED_BY_AUTO``), which reactivates it.
+    Refuses ``status`` edits (use :func:`set_step_status`), mandatory C.p.c.
+    wording changes, locked deadlines, and edits on non-active protocols; sets
+    ``date_confirmed``/``date_confirmed_at`` only on an actual deadline change or
+    explicit ``confirm_date``. Sets transient ``_deadline_changed`` when moved.
     """
     data = dict(data)
     unknown = sorted(set(data) - _STEP_EDITABLE)
@@ -2317,20 +2095,12 @@ def delete_step(
         return False, "Erreur lors de la suppression. Veuillez réessayer."
 
 
-# The two states a one-click step control can ask for. `en_cours` and
-# `en_retard` are never a target: `en_retard` is derived from the deadline
-# (check_overdue_steps), and neither is offered by any control.
+# User-selectable targets only; `en_retard` is deadline-derived.
 STEP_STATUS_TARGETS: tuple[str, ...] = ("complété", "à_venir")
 
 
 def _step_already_at(status: str, target: str) -> bool:
-    """True when a step in *status* already is what *target* asks for.
-
-    « à_venir » asks for an OPEN step, so a step already open in any form —
-    à_venir, en_cours, or en_retard (the deadline-derived stamp) — is
-    already there: reopening it would erase the en_cours/en_retard state
-    for nothing.
-    """
+    """Return ``True`` if *status* already matches *target* (any open state satisfies ``à_venir``)."""
     if target == "complété":
         return status == "complété"
     return status != "complété"
@@ -2369,25 +2139,11 @@ def _reopen_blocker(protocol: dict, protocol_id: str, txn) -> Optional[_Refusal]
 def step_reopen_refusal(
     protocol: dict, step: dict
 ) -> Optional[tuple[str, str]]:
-    """Why reopening *step* (to « à_venir ») would be refused now, or ``None``.
+    """Return ``(message, reason)`` if reopening *step* would be refused, else ``None``.
 
-    Returns ``(message, reason)`` — the French refusal and the machine
-    reason :func:`set_step_status` would log. It is the READ-ONLY twin of
-    that function's gate for a reopen, the same rules in the same order:
-    a step already open needs nothing; an « actif » protocol accepts; a
-    protocol the CASCADE closed (``closed_by == CLOSED_BY_AUTO``) accepts
-    provided no other protocol of the dossier is actif (read fail-closed);
-    anything else — suspended, or completed on purpose or before
-    ``closed_by`` existed — refuses.
-
-    For a caller that must decide BEFORE its own write whether the cascade
-    can follow: the connector's ``reopen_task`` (through
-    ``models/task.update_task(require_step_follow=True)``), which must not
-    leave a task reopened beside a step that stays « complété » — the very
-    state ``set_step_status`` refuses to create. It is a prediction, read
-    outside any transaction: ``set_step_status`` re-decides in its own and
-    stays the authority. *protocol* is the protocol's document (without
-    steps, as ``find_step_for_task`` returns it).
+    Read-only preview matching :func:`set_step_status` (for callers checking
+    whether linked-task reopening can cascade); ``set_step_status`` remains the
+    transactional authority.
     """
     if _step_already_at(step.get("status", ""), "à_venir"):
         return None
@@ -2410,45 +2166,12 @@ def set_step_status(
     *,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], dict]:
-    """Complete (``complété``) or reopen (``à_venir``) a step — never a toggle.
+    """Complete (``complété``) or reopen (``à_venir``) a step (explicit target, never a toggle).
 
-    Returns ``(step, errors, outcome)``. ``outcome`` reports what happened
-    beyond the step — ``changed`` (False: the step already was *target*, and
-    NOTHING was written or cascaded), ``task_id`` (the linked task, if any),
-    ``task_sync`` (:func:`_sync_task_status`'s word, or ``"none"``),
-    ``protocol_closed`` (completing the last open step closes the protocol)
-    and ``protocol_reopened`` (reopening a step of a protocol the cascade
-    had closed reactivates it).
-
-    Why not :func:`complete_step`: it toggles, so a page rendered before the
-    phone, a second tab or the connector changed the step does the OPPOSITE
-    of what the lawyer clicked, and cascades that opposite into the linked
-    task. Here the caller names the state it wants, and a step already in it
-    is a no-op — no etag churn, no cascade, no CTag bump — whatever
-    ``expected_etag`` says: a request that changes nothing needs neither a
-    current version nor an open protocol.
-
-    Otherwise, in this order, all of it decided and staged in ONE
-    transaction on the step and protocol it re-reads (a write landing in
-    between aborts it; the retry decides again on the new state):
-
-    1. ``expected_etag`` (optional) must still be the step's etag;
-    2. the PROTOCOL gate — an « actif » protocol accepts both targets; a
-       protocol the cascade closed (``closed_by == CLOSED_BY_AUTO``)
-       accepts a reopen, which reactivates it; anything else (suspended, or
-       completed by a deliberate change or before ``closed_by`` existed) is
-       refused, naming how to reactivate it;
-    3. a reactivation must be feasible — no OTHER « actif » protocol in the
-       dossier, read fail-closed — or the request is refused BEFORE any
-       write: the step never lands open inside a closed protocol;
-    4. the step's partial ``update()`` (status, completed_date, its stamp
-       and etag) and the protocol's (its stamp, plus status « actif » and
-       cleared ``closed_by``/``closed_at`` on a reactivation) commit
-       together.
-
-    The task cascade and the completion check run after the commit — they
-    follow a committed write, so they report instead of raising
-    (``outcome``), as they always have.
+    Returns ``(step, errors, outcome)``. No-ops when already in *target*.
+    Commits step + protocol updates atomically (auto-reactivating only
+    ``CLOSED_BY_AUTO`` protocols when no other track protocol is active),
+    then runs the task cascade and completion check best-effort.
     """
     outcome: dict = {
         "changed": False, "task_id": None, "task_sync": "none",
@@ -2466,8 +2189,7 @@ def set_step_status(
 
     @firestore.transactional
     def _apply(txn) -> tuple[dict, str, bool, bool]:
-        # Reads first: the real client refuses a transactional read after
-        # a staged write.
+        # Reads must precede staged writes in Firestore transactions.
         proto_snap = proto_ref.get(transaction=txn)
         step_snap = step_ref.get(transaction=txn)
         if not proto_snap.exists:
@@ -2544,13 +2266,7 @@ def set_step_status(
 def complete_step(
     protocol_id: str, step_id: str
 ) -> tuple[Optional[dict], list[str]]:
-    """DEPRECATED toggle, kept for compatibility. Returns (step_doc, errors).
-
-    It reads the step and asks :func:`set_step_status` for the OPPOSITE
-    state — so a caller holding a stale view still flips it the wrong way.
-    That is why nothing in ``routes/`` or ``mcp/`` calls it any more (a test
-    pins the absence): name the target with :func:`set_step_status`.
-    """
+    """Deprecated toggle wrapper; prefer :func:`set_step_status` with an explicit target."""
     protocol = get_protocol(protocol_id)
     if not protocol:
         return None, ["Protocole introuvable."]
@@ -2569,33 +2285,18 @@ def complete_step(
 def recompute_deadlines(
     protocol_id: str, new_start_date: datetime
 ) -> tuple[Optional[dict], list[str]]:
-    """Move the protocol's start date and recompute its step deadlines.
-
-    Kept for compatibility: it IS :func:`update_protocol` with only a start
-    date — so it inherits the preservation rules (completed steps and truly
-    confirmed CS dates never move, :func:`_recompute_plan`) and the single
-    transaction. The report travels in ``protocol["_recompute"]``.
-    """
+    """Recompute step deadlines for a new start date via :func:`update_protocol`."""
     return update_protocol(protocol_id, {"start_date": new_start_date})
 
 
 def check_overdue_steps(protocol_id: str) -> int:
-    """Scan steps and update status to en_retard where overdue. Returns count.
-
-    Calendar-date rule (shared with get_protocol_summary and the MCP step
-    row): a step due TODAY is not overdue yet — the old wall-clock compare
-    flipped the stored status to en_retard at 00:00 UTC on the due date,
-    a day earlier than every read surface claimed.
-    """
+    """Scan steps and mark overdue ones as ``en_retard`` (due today is not overdue)."""
     protocol = get_protocol(protocol_id)
     if not protocol:
         return 0
 
     now = datetime.now(timezone.utc)
-    # The Montréal calendar day, against the PROROGUED deadline — the same
-    # rule every read surface applies since 2026-08-02. The old UTC-date
-    # compare stamped « en_retard » from 20:00 EDT the evening before, and
-    # nothing ever clears the stamp.
+    # Montréal calendar day against the prorogued deadline (Rule 5).
     today = deadlines.today_mtl()
     count = 0
 
@@ -2696,8 +2397,7 @@ def list_urgent_steps(cutoff: datetime, limit: int = 50) -> list[dict]:
         step["_protocol_title"] = proto.get("title", "")
         step["_protocol_id"] = proto.get("id", protocol_id)
         step["_dossier_file_number"] = proto.get("dossier_file_number", "")
-        # The live dossier id, so consumers can refresh the (possibly
-        # stale) denormalized label above with a batched join (PA-D04).
+        # Live dossier id lets consumers refresh denormalized file numbers via join.
         step["_dossier_id"] = proto.get("dossier_id", "")
         urgent_steps.append(step)
         if len(urgent_steps) >= limit:
@@ -2706,9 +2406,6 @@ def list_urgent_steps(cutoff: datetime, limit: int = 50) -> list[dict]:
     if len(urgent_steps) >= limit:
         logger.info("list_urgent_steps: result window full (limit=%d)", limit)
     return urgent_steps
-
-
-# ── Summary ─────────────────────────────────────────────────────────────
 
 
 _SUMMARY_UNSET = object()
@@ -2721,19 +2418,9 @@ def get_protocol_summary(
     protocol: object = _SUMMARY_UNSET,
     protocols: Optional[list[dict]] = None,
 ) -> dict:
-    """Return protocol summary for a dossier (active protocol only).
+    """Return active-protocol summary for *dossier_id* using Montréal calendar days.
 
-    One rule on every surface since 2026-08-02: the Montréal calendar day,
-    against the PROROGUED deadline. The web caller (the dossier's Protocole
-    tab tiles) aligns through the default; the MCP passes the same value
-    explicitly so one response shares one clock read.
-
-    ``protocol``/``protocols`` let a caller that already holds the active
-    protocol (with steps) and the dossier's protocol list reuse them instead
-    of re-reading — the Protocole tab was paying the same document + steps
-    stream four times per render. ``protocol`` distinguishes « not supplied »
-    (sentinel → read here) from « supplied as None » (caller affirmed no
-    active protocol exists).
+    Accepts pre-loaded *protocol* / *protocols* to avoid duplicate Firestore reads.
     """
     if protocol is _SUMMARY_UNSET:
         protocol = get_protocol_for_dossier(dossier_id, active_only=True)
@@ -2758,11 +2445,7 @@ def get_protocol_summary(
         }
 
     steps = protocol.get("steps", [])
-    # Calendar-date rule, shared with the MCP step row: deadline_date is
-    # date-only (midnight UTC), so comparisons run on UTC calendar dates —
-    # a step due TODAY is upcoming, never overdue (the old wall-clock
-    # comparison flipped it to overdue at 00:00 UTC while the MCP row said
-    # is_overdue: false, a cross-tool contradiction on the same document).
+    # deadline_date is date-only (midnight UTC); compare on calendar dates (Rule 5).
     today = today or deadlines.today_mtl()
     window_end = today + timedelta(days=UPCOMING_WINDOW_DAYS)
     completed = [s for s in steps if s.get("status") == "complété"]
@@ -2794,10 +2477,6 @@ def get_protocol_summary(
         "total": len(steps),
         "completed": len(completed),
         "overdue": len(overdue),
-        # « upcoming » was an unnamed 7-day web-tile window leaking into the
-        # MCP contract as if it meant « all future steps » (PA-D05) — the
-        # window now travels with the count, and next_deadline_date is the
-        # field a caller actually wants.
         "upcoming": len(upcoming),
         "upcoming_window_days": UPCOMING_WINDOW_DAYS,
         "next_deadline_date": (
@@ -2806,24 +2485,12 @@ def get_protocol_summary(
     }
 
 
-# ── Task sync helpers ───────────────────────────────────────────────────
-
-
 def _link_task_to_step(
     protocol_id: str, step_id: str, task_id: str
 ) -> Optional[tuple[dict, dict]]:
-    """Point a step at its linked task.
+    """Link *step_id* to *task_id* atomically and return committed ``(step_fields, proto_fields)`` or ``None``.
 
-    Returns ``(step_fields, protocol_fields)`` — exactly what the committed
-    batch wrote on each — or ``None`` when the link did not commit. A
-    caller holding the step or the protocol applies them, so the etags it
-    hands on are the STORED ones: the link regenerates both, and a caller
-    returning the pre-link etags would have its next compare-and-set
-    refused for a version nobody else wrote.
-
-    A write to the step like any other: its stamp and etag move, and so
-    does the protocol's, in ONE batch. Never raises — the task it links has
-    already been created; a failed link is an orphan task, logged by ids.
+    Regenerates both etags so callers keep exact stored versions; never raises.
     """
     now = datetime.now(timezone.utc)
     proto_ref = db.collection(COLLECTION).document(protocol_id)
@@ -2849,20 +2516,10 @@ def _link_task_to_step(
 def create_linked_tasks(
     protocol_id: str, protocol: dict, steps: list[dict]
 ) -> dict:
-    """Create one linked task per step; return what happened.
+    """Create one linked task per step and return ``{"created", "linked", "failed"}``.
 
-    ``{"created", "linked", "failed"}`` counts. Each step is its own
-    attempt: one outer ``try`` used to abort every remaining step on the
-    first exception, silently, leaving the rest of the protocol without its
-    tasks. A step that got its task has ``linked_task_id`` — and the stamp
-    and etag the link wrote — set in *steps* (the caller's list), and
-    *protocol* (the caller's dict) takes the protocol stamp of the last
-    link: a caller returning them shows the links AND the stored etags.
-
-    The per-dossier CTag is bumped HERE, once per task created — a
-    documented in-model bump (the tasks are DAV-exposed and created behind
-    the caller's back), each guarded on its own: the task it announces has
-    committed.
+    Continues per step on error, updates caller *steps*/*protocol* with stored
+    links and etags, and bumps the per-dossier CTag per created DAV task.
     """
     from dav.sync import bump_ctag, collection_for
     from models.task import create_task
@@ -2870,11 +2527,7 @@ def create_linked_tasks(
 
     dossier_id = protocol.get("dossier_id")
     report = {"created": 0, "linked": 0, "failed": 0}
-    # A task the CONNECTOR creates carries the dated mention its own
-    # create_task writes (finitions, truth-2): the consent screen and
-    # INSTRUCTIONS promise it on every task Claude creates, and the ones a
-    # create_protocol / add_protocol_step made through here carried none —
-    # only the invisible created_via. The same words, the Montréal day.
+    # MCP-created linked tasks carry the same dated creation attribution as create_task.
     stamp = ""
     if provenance.current_via() == "mcp":
         stamp = ("\n\n*Créée par Claude le "
@@ -2892,8 +2545,6 @@ def create_linked_tasks(
             "priority": "normale",
             "status": "à_faire",
             "category": "suivi",
-            # Phase O: the linked task inherits its step's annotation, so
-            # time logged against the task's phase matches the protocol.
             "phase": step.get("phase", ""),
             "sous_phase": step.get("sous_phase", ""),
         }
@@ -2933,25 +2584,9 @@ _SYNCING: set[str] = set()  # Circular sync guard
 def cascaded_task_status(
     step_status: str, task_status: str
 ) -> tuple[Optional[str], Optional[str]]:
-    """What a step's new status does to its linked task — pure.
+    """Map *step_status* to the cascaded task status and optional ``skip_reason``.
 
-    Returns ``(new_task_status, skip_reason)``: ``(None, None)`` means the
-    task already agrees (nothing to write); a ``skip_reason`` means the
-    task is deliberately LEFT ALONE and the skip is worth a trace.
-
-    * A CANCELLED task is never touched, in either direction. Completing
-      its step used to turn « annulée » into « terminée », reopening it
-      turned it into « à_faire » — the lawyer's cancellation silently
-      rewritten, the harm ``complete_task`` already refuses on the task
-      side (``tache_annulee``).
-    * ``complété`` → the task is done (``terminée``).
-    * ``à_venir`` (a reopen) → a DONE task reopens to ``à_faire``; an open
-      one (``à_faire`` or ``en_cours``) is already « not done » and keeps
-      its state — the old cascade demoted ``en_cours`` to ``à_faire``.
-    * ``en_cours`` → ``à_faire`` advances to ``en_cours``; a done task is
-      never downgraded by it (``tache_terminee``).
-    * Any other step status (``en_retard`` is a deadline stamp) cascades
-      nothing.
+    Never alters ``annulée`` tasks and never downgrades ``terminée`` on ``en_cours``.
     """
     if step_status not in ("complété", "à_venir", "en_cours"):
         return None, None
@@ -2970,29 +2605,9 @@ def cascaded_task_status(
 def _sync_task_status(
     task_id: str, step_status: str, *, protocol_id: str = ""
 ) -> str:
-    """Carry a step's new status to its linked task. Returns what happened.
+    """Sync a step's status change to its linked task via CAS and bump DAV CTag.
 
-    ``"synced"`` (the task was written, and its DAV collection bumped),
-    ``"noop"`` (it already agreed), ``"skipped_cancelled"`` (a cancelled
-    task, left alone — :func:`cascaded_task_status`), ``"skipped"`` (a done
-    task an ``en_cours`` step would have downgraded), ``"missing"`` (the
-    linked task was not found), ``"failed"`` (the write was refused or
-    raised), ``"none"`` (re-entered through the sync guard).
-
-    The task write compare-and-sets against the version this function just
-    read: the decision above was made on it, and a write landing in between
-    (the phone cancelling the task) must be decided again, not overwritten.
-    One re-read is allowed; a second conflict reports ``"failed"``.
-
-    The CTag bump lives HERE, not in a route — a documented in-model bump,
-    like :func:`create_linked_tasks`. This write is made behind the
-    caller's back on a DAV-exposed record: the web step route never bumped,
-    so the phone never learned that the task was completed or reopened.
-    Every caller of the cascade now bumps by construction. The bump is
-    guarded on its own: the task write it follows has committed.
-
-    Never raises: the step write it follows has committed. Failures are
-    logged (ids only) and reported.
+    Never raises after the committed step write; retries once on etag conflict.
     """
     if task_id in _SYNCING:
         return "none"
@@ -3044,11 +2659,7 @@ def _sync_task_status(
                            task_id=task_id, step_status=step_status)
         return "failed"
     except Exception:
-        # Swallowed on purpose — the step write it follows has committed —
-        # but never SILENTLY: a task left out of step with its step is a
-        # data inconsistency, so it goes through the typed helper (plan
-        # rule 14 — the raw logger.warning of the cascade is gone). Ids
-        # only; the traceback is scrubbed by the RedactionFilter.
+        # Post-commit cascade failure: log via typed helper (IDs only) rather than raising.
         log_unexpected("protocol cascade: task status sync failed",
                        task_id=task_id, step_status=step_status)
         return "failed"
@@ -3057,16 +2668,10 @@ def _sync_task_status(
 
 
 def _check_protocol_completion(protocol_id: str) -> bool:
-    """Close an « actif » protocol whose steps are ALL complété (not only
-    the mandatory ones). True when it closed.
+    """Close an ``actif`` protocol in one transaction once all steps are ``complété``.
 
-    Decided and written in ONE transaction on the protocol and its steps as
-    they stand at commit: a step reopened between the read and the write
-    aborts it, and the retry leaves the protocol open — the old
-    read-then-update could close a protocol over a step that had just
-    reopened. The closure is stamped ``closed_by = CLOSED_BY_AUTO`` with
-    ``closed_at``: it is the one closure the cascade may undo by itself
-    (reopening a step or its linked task reactivates the protocol).
+    Stamps ``closed_by = CLOSED_BY_AUTO`` so reopening a step or linked task
+    can reactivate it.
     """
     proto_ref = db.collection(COLLECTION).document(protocol_id)
     now = datetime.now(timezone.utc)

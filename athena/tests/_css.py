@@ -1,27 +1,5 @@
-"""Stdlib helpers for the stylesheet guards (``tests/test_theme_palette.py``).
-
-Three parts, none of which imports Flask, the app or a third-party package:
-
-* **Reading CSS**: the hand-written ``static/src/app.input.css`` and the
-  minified Lightning CSS artifact ``static/vendor/app.*.css``. The artifact
-  is one long line: attribute values lose their quotes
-  (``[data-theme=sombre]``), media features lose their spaces
-  (``(prefers-color-scheme:dark)``), numbers lose their leading zero
-  (``.01``), colours may be shortened (``#fff``) and rules are regrouped per
-  ``@media``. So a rule is found by structure, never by its spelling:
-  comments are stripped, braces are matched by a scanner that skips quoted
-  strings and backslash escapes, and colours are compared as numbers.
-* **Colour math**: CSS Color 4 / Björn Ottosson's OKLab and OKLCH, the sRGB
-  transfer function, WCAG 2 relative luminance and contrast, and ΔE_OK; and
-  the finders of literal colours (hex, colour functions, named keywords).
-* **Reading class lists**: the class sets of the templates (per element and
-  per Jinja or Alpine branch) and of the Python string constants that
-  Tailwind's scan set compiles.
-
-Every scanner is a single forward pass (``str.find`` loops, or one character
-at a time). There is no regular expression in this module, so nothing here
-can backtrack (CWE-1333).
-"""
+"""Stdlib CSS, OKLab/WCAG colour math, and Jinja/Alpine class-list scanners for palette guards.
+Uses single-pass scanners without regexes (CWE-1333)."""
 
 import ast
 import math
@@ -29,18 +7,11 @@ from dataclasses import dataclass, field
 from itertools import product
 from typing import Iterator
 
-# ══════════════════════════════════════════════════════════════════════
-# 1. Reading CSS
-# ══════════════════════════════════════════════════════════════════════
 
 _BACKSLASH = "\\"
 
 
 def _skip_quoted(text: str, i: int) -> int:
-    """Index just past the quoted string that opens at ``text[i]``.
-
-    A backslash escapes the next character, as in CSS, Jinja, JavaScript
-    and Python string literals."""
     quote = text[i]
     j = i + 1
     n = len(text)
@@ -56,11 +27,7 @@ def _skip_quoted(text: str, i: int) -> int:
 
 
 def strip_comments(css: str) -> str:
-    """``css`` with each ``/* … */`` comment replaced by one space.
-
-    Quoted strings are skipped whole, so a ``/*`` inside one is not a
-    comment, and a brace inside a comment (``app.input.css`` has some)
-    never reaches the brace scanner. An unclosed comment raises."""
+    """Replace CSS comments with a single space while skipping quoted strings."""
     out = []
     start = 0
     i = 0
@@ -86,12 +53,7 @@ def strip_comments(css: str) -> str:
 
 @dataclass
 class Rule:
-    """One ``prelude { … }`` block: a selector list or an at-rule.
-
-    ``declarations`` are the ``;``-separated statements directly inside the
-    block (``name:value`` declarations, or a block-less at-rule such as
-    ``@slot``), stripped. ``index`` is the block's rank in document order
-    (the root, which holds the top level, is -1)."""
+    """CSS prelude { declarations } block in document order (root block index is -1)."""
 
     prelude: str
     declarations: list = field(default_factory=list)
@@ -100,12 +62,7 @@ class Rule:
 
 
 def parse_css(css: str) -> Rule:
-    """Parse ``css`` (comments included) into a tree of ``Rule`` blocks.
-
-    One forward pass. Quoted strings and backslash escapes (``.dark\\:invert``,
-    ``.bg-\\[\\#fff\\]``) are skipped, so a brace inside them is not
-    structural, and a ``;`` inside parentheses (``url(data:…;…)``) does not
-    end a declaration. Unbalanced braces raise ``ValueError``."""
+    """Parse CSS into a Rule tree in one pass, skipping strings, escapes, and parens."""
     css = strip_comments(css)
     root = Rule("")
     stack = [root]
@@ -157,16 +114,14 @@ def parse_css(css: str) -> Rule:
 
 
 def walk(rule: Rule, ancestors: tuple = ()) -> Iterator[tuple]:
-    """``(ancestors, rule)`` for every block under ``rule``, in document
-    order; ``ancestors`` runs from the outermost block to the parent."""
+    """Yield (ancestors, rule) in document order under rule."""
     for child in rule.children:
         yield ancestors, child
         yield from walk(child, ancestors + (child,))
 
 
 def declaration_map(rule: Rule) -> dict:
-    """``{property: value}`` of the block's own declarations (the last one
-    of a name wins, as in the cascade). Block-less at-rules are left out."""
+    """Return {property: value} for a block's declarations (last declaration wins)."""
     out = {}
     for statement in rule.declarations:
         if statement.startswith("@"):
@@ -178,8 +133,7 @@ def declaration_map(rule: Rule) -> dict:
 
 
 def blank_strings(text: str) -> str:
-    """``text`` with the contents of its quoted strings removed (the quotes
-    stay): a file name or a font feature never reads as a colour."""
+    """Strip quoted string contents (keeping quotes) so filenames do not scan as colours."""
     out = []
     start = 0
     i = 0
@@ -200,13 +154,10 @@ def blank_strings(text: str) -> str:
 
 
 def squash(text: str) -> str:
-    """``text`` without any whitespace: ``@media screen and
-    (prefers-color-scheme: dark)`` and its minified twin squash alike."""
     return "".join(text.split())
 
 
 def unquote(value: str) -> str:
-    """A CSS value without its surrounding quotes, if it has any."""
     value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
         return value[1:-1]
@@ -214,8 +165,7 @@ def unquote(value: str) -> str:
 
 
 def attribute_values(selector: str, attribute: str) -> list:
-    """The values the selector gives ``[attribute=…]``, quoted or not, in
-    order; a bare ``[attribute]`` (presence) yields ``None``."""
+    """Return values assigned to [attribute=...] in a selector (None for bare presence)."""
     out = []
     needle = "[" + attribute
     i = selector.find(needle)
@@ -229,15 +179,11 @@ def attribute_values(selector: str, attribute: str) -> list:
             out.append(None)
         elif rest.startswith("="):
             out.append(unquote(rest[1:]))
-        # Anything else (``[data-themed]``, ``[attr~=…]``) is another
-        # attribute or another operator: not this one's value.
         i = selector.find(needle, end)
     return out
 
 
 def var_references(text: str, prefix: str = "--") -> list:
-    """The custom property names referenced through ``var(`` in ``text``
-    that start with ``prefix``, in order (with repeats)."""
     out = []
     i = text.find("var(")
     while i >= 0:
@@ -259,12 +205,7 @@ def _is_identifier_char(c: str) -> bool:
 
 
 def property_var_references(text: str, prefix: str = "--") -> list:
-    """``(property, name)`` for every ``var(name…)`` of ``text`` whose name
-    starts with ``prefix``. ``property`` is the last ``identifier:`` written
-    before the reference (lower-cased; ``""`` when none is), so a CSS
-    declaration list, or one a JavaScript or Jinja expression builds
-    (``'…px); background: var(--color-green-100)'``), attributes each
-    reference to its declaration. One forward pass."""
+    """Yield (property, var_name) for var(...) references matching prefix in one pass."""
     out = []
     current = ""
     i = 0
@@ -297,9 +238,7 @@ def property_var_references(text: str, prefix: str = "--") -> list:
 
 
 def unescape_identifier(text: str) -> str:
-    """A CSS identifier with its backslash escapes resolved (``dark\\:invert``
-    gives ``dark:invert``). Hex escapes do not occur in Tailwind's class
-    selectors and are kept as the escaped character's text."""
+    """Resolve CSS backslash escapes in an identifier."""
     out = []
     i = 0
     while i < len(text):
@@ -314,7 +253,6 @@ def unescape_identifier(text: str) -> str:
 
 
 def class_names_in_selector(selector: str) -> list:
-    """The class names (unescaped) of every ``.class`` in the selector."""
     out = []
     i = 0
     n = len(selector)
@@ -344,17 +282,8 @@ def class_names_in_selector(selector: str) -> list:
     return out
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 2. Colour math
-# ══════════════════════════════════════════════════════════════════════
-#
-# Colours travel as OKLab triples (L, a, b), L from 0 to 1. Contrast is
-# computed the way an sRGB screen shows the colour: linear sRGB is CLIPPED
-# to [0, 1] per channel before the WCAG luminance, since a channel outside
-# that range cannot be displayed. Tailwind's 400/500 shades and its reds
-# and indigos lie outside sRGB (a P3 screen shows them unclipped); the dark
-# tokens are kept inside it (``in_srgb_gamut``), so their contrast is the
-# same on every screen.
+# Linear sRGB is clipped to [0, 1] before WCAG luminance; dark tokens stay
+# inside sRGB gamut so contrast stays uniform across sRGB and P3 displays.
 
 _SRGB_TO_LMS = (
     (0.4122214708, 0.5363325363, 0.0514459929),
@@ -387,30 +316,25 @@ def _cbrt(x: float) -> float:
 
 
 def oklch_to_oklab(lightness: float, chroma: float, hue: float) -> tuple:
-    """OKLCH (L from 0 to 1, hue in degrees) to OKLab."""
     h = math.radians(hue)
     return (lightness, chroma * math.cos(h), chroma * math.sin(h))
 
 
 def oklab_to_linear_srgb(lab) -> tuple:
-    """OKLab to linear sRGB, unclipped (Ottosson's inverse matrices)."""
     lms = tuple(v ** 3 for v in _mul(_OKLAB_TO_LMS, lab))
     return _mul(_LMS_TO_SRGB, lms)
 
 
 def linear_srgb_to_oklab(rgb) -> tuple:
-    """Linear sRGB to OKLab (Ottosson's forward matrices)."""
     lms = tuple(_cbrt(v) for v in _mul(_SRGB_TO_LMS, rgb))
     return _mul(_LMS_TO_OKLAB, lms)
 
 
 def srgb_to_linear(v: float) -> float:
-    """The sRGB transfer function, decoded (0..1 to 0..1)."""
     return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
 
 
 def linear_to_srgb(v: float) -> float:
-    """The sRGB transfer function, encoded (0..1 to 0..1)."""
     return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055
 
 
@@ -419,8 +343,7 @@ def _clip(v: float) -> float:
 
 
 def hex_to_oklab(text: str) -> tuple:
-    """``#rgb``, ``#rgba``, ``#rrggbb`` or ``#rrggbbaa`` to OKLab. An alpha
-    below 1 raises: a token is an opaque colour."""
+    """Convert opaque #hex (#rgb/#rgba/#rrggbb/#rrggbbaa) to OKLab; alpha < 1 raises."""
     digits = text.strip().lstrip("#")
     if len(digits) in (3, 4):
         digits = "".join(d * 2 for d in digits)
@@ -434,15 +357,13 @@ def hex_to_oklab(text: str) -> tuple:
 
 
 def oklab_to_hex(lab) -> str:
-    """OKLab to ``#rrggbb``: linear sRGB clipped to [0, 1], encoded, and
-    rounded to 8 bits per channel."""
+    """Convert OKLab to #rrggbb (clipped to [0, 1] linear sRGB)."""
     rgb = oklab_to_linear_srgb(lab)
     return "#" + "".join(
         f"{round(linear_to_srgb(_clip(c)) * 255):02x}" for c in rgb)
 
 
 def hex_channels(text: str) -> tuple:
-    """The three 8-bit channels of an opaque hex colour."""
     digits = text.strip().lstrip("#")
     if len(digits) in (3, 4):
         digits = "".join(d * 2 for d in digits)
@@ -466,9 +387,7 @@ _NAMED = {"white": "#fff", "black": "#000"}
 
 
 def parse_color(text: str) -> tuple:
-    """A CSS colour to OKLab: hex, ``oklch(…)``, ``oklab(…)``, or the
-    keywords ``white``/``black``. Numbers may be ``.01``-style, lightness a
-    percentage or a number. An alpha below 1, or any other form, raises."""
+    """Parse opaque hex, oklch(), oklab(), white, or black to OKLab."""
     value = text.strip().lower()
     if value in _NAMED:
         value = _NAMED[value]
@@ -492,27 +411,23 @@ def parse_color(text: str) -> tuple:
 
 
 def relative_luminance(lab) -> float:
-    """WCAG 2 relative luminance of an OKLab colour as an sRGB screen shows
-    it: linear sRGB clipped to [0, 1], then 0.2126 R + 0.7152 G + 0.0722 B."""
+    """WCAG 2 relative luminance of OKLab clipped to sRGB [0, 1]."""
     r, g, b = (_clip(c) for c in oklab_to_linear_srgb(lab))
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
 
 
 def contrast(lab1, lab2) -> float:
-    """WCAG 2 contrast ratio, (L1 + 0.05) / (L2 + 0.05), lighter first."""
     y1, y2 = sorted((relative_luminance(lab1), relative_luminance(lab2)),
                     reverse=True)
     return (y1 + 0.05) / (y2 + 0.05)
 
 
 def delta_e_ok(lab1, lab2) -> float:
-    """ΔE_OK: the Euclidean distance in OKLab (L from 0 to 1)."""
     return math.dist(lab1, lab2)
 
 
 def in_srgb_gamut(lab, tolerance: float = 1e-3) -> bool:
-    """True when every linear sRGB channel lies in [0, 1] within
-    ``tolerance``, so sRGB and P3 screens show the colour alike."""
+    """True if all linear sRGB channels lie in [0, 1] within tolerance."""
     return all(-tolerance <= c <= 1 + tolerance
                for c in oklab_to_linear_srgb(lab))
 
@@ -522,11 +437,7 @@ COLOR_FUNCTIONS = ("rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(",
 
 
 def color_literals(text: str, functions=COLOR_FUNCTIONS) -> list:
-    """The literal colours written in ``text``: ``#hex`` (3, 4, 6 or 8 hex
-    digits, ending at a non-word character) and the colour functions in
-    ``functions`` (case-insensitive, never the tail of a longer name, so
-    ``color-mix(`` is not ``color(``). Named keywords are not detected here:
-    ``named_colors`` finds them."""
+    """Return hex and colour-function literals in text (named keywords handled separately)."""
     lowered = text.lower()
     found = []
     i = lowered.find("#")
@@ -549,8 +460,7 @@ def color_literals(text: str, functions=COLOR_FUNCTIONS) -> list:
     return found
 
 
-# The named colours of CSS Color 4 (§6.1, 148 keywords). ``transparent``
-# and ``currentcolor`` are left out: neither writes a colour of its own.
+# CSS Color 4 named colours excluding transparent and currentcolor.
 NAMED_COLORS = frozenset((
     "aliceblue antiquewhite aqua aquamarine azure beige bisque black "
     "blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse "
@@ -579,11 +489,7 @@ NAMED_COLORS = frozenset((
 
 
 def named_colors(text: str) -> list:
-    """The named colours (``NAMED_COLORS``, any case) written in ``text`` as
-    whole identifiers, in order. An identifier is a maximal run of letters,
-    digits, ``-`` and ``_``, so ``--color-white``, ``bg-red-500`` and
-    ``12tan`` each read as one identifier, never as ``white``, ``red`` or
-    ``tan``. One forward pass."""
+    """Return CSS named colour keywords appearing as whole identifiers."""
     found = []
     i = 0
     n = len(text)
@@ -600,16 +506,9 @@ def named_colors(text: str) -> list:
     return found
 
 
-# ══════════════════════════════════════════════════════════════════════
-# 3. Reading class lists
-# ══════════════════════════════════════════════════════════════════════
-
 
 def strip_jinja_comments(text: str) -> str:
-    """``text`` without its ``{# … #}`` comments: Jinja removes them before
-    anything else, whatever they contain. Each comment leaves the newlines
-    it held, so every line after it keeps its number. An unclosed comment
-    raises."""
+    """Strip Jinja {# ... #} comments while preserving newlines for line numbering."""
     out = []
     start = 0
     i = text.find("{#")
@@ -630,8 +529,6 @@ def _is_jinja_open(text: str, i: int) -> bool:
 
 
 def jinja_end(text: str, i: int) -> int:
-    """Index just past the ``{{ … }}`` or ``{% … %}`` block opening at
-    ``text[i]``; string literals inside the block are skipped whole."""
     close = "}}" if text[i + 1] == "{" else "%}"
     j = i + 2
     n = len(text)
@@ -647,9 +544,7 @@ def jinja_end(text: str, i: int) -> int:
 
 
 def string_literals(code: str) -> list:
-    """The contents of the quoted string literals in a Jinja, JavaScript or
-    Python expression, in order (``\\'`` unescaped). Backtick literals count,
-    their ``${…}`` parts read as a space."""
+    """Return quoted string literal contents from Jinja, JS, or Python expressions."""
     out = []
     i = 0
     n = len(code)
@@ -697,8 +592,6 @@ def _unescape(body: str) -> str:
 
 
 def identifiers(code: str) -> set:
-    """The names (``[A-Za-z_][A-Za-z0-9_]*``) of an expression, string
-    literals excluded."""
     names = set()
     i = 0
     n = len(code)
@@ -724,9 +617,7 @@ def identifiers(code: str) -> set:
 
 @dataclass
 class Tag:
-    """A start tag: its lower-cased name, its attributes as ``(name,
-    value)`` pairs in order (``value`` keeps its Jinja; ``None`` for a bare
-    attribute) and its 1-based line."""
+    """HTML start tag with lower-cased name, ordered (attr, value) pairs, and 1-based line."""
 
     name: str
     attrs: list
@@ -738,9 +629,7 @@ class Tag:
 
 @dataclass
 class Markup:
-    """What ``scan_markup`` reads: the start tags in document order, the
-    Jinja blocks outside tags, and the bodies of ``<script>`` and
-    ``<style>`` elements."""
+    """Parsed start tags, outside-tag Jinja blocks, and raw <script>/<style> bodies."""
 
     tags: list
     jinja: list
@@ -748,8 +637,6 @@ class Markup:
 
 
 def _quoted_value_end(text: str, j: int, quote: str) -> int:
-    """Index of the closing ``quote`` of an attribute value starting at
-    ``j``, skipping Jinja blocks (a Jinja string may hold the same quote)."""
     q = text.find(quote, j)
     while True:
         if q < 0:
@@ -817,13 +704,7 @@ def _parse_tag(text: str, p: int, line: int) -> tuple:
 
 
 def scan_markup(text: str) -> Markup:
-    """Read a Jinja/HTML template, Jinja comments stripped first.
-
-    One forward pass over the text: a Jinja block outside a tag is kept
-    whole (``<`` inside it is not markup), ``<!-- … -->``, end tags and
-    doctypes are skipped, each start tag is parsed into its attributes
-    (quoted values may hold Jinja, which may hold the same quote), and a
-    ``<script>`` or ``<style>`` body is kept raw, never read as markup."""
+    """Parse Jinja/HTML markup into start tags, Jinja blocks, and raw script/style bodies."""
     text = strip_jinja_comments(text)
     tags, jinja = [], []
     raw = {"script": [], "style": []}
@@ -876,9 +757,7 @@ def scan_markup(text: str) -> Markup:
 
 
 def jinja_segments(value: str) -> list:
-    """An attribute value cut into ``("text", …)``, ``("expr", …)`` and
-    ``("stmt", …)`` segments; Jinja blocks keep their delimiters stripped
-    (and their ``-``/``+`` whitespace markers)."""
+    """Split an attribute value into ('text'|'expr'|'stmt', content) segments."""
     out = []
     start = 0
     i = value.find("{")
@@ -899,9 +778,7 @@ def jinja_segments(value: str) -> list:
 
 
 def jinja_set_values(blocks) -> dict:
-    """``{name: [string literals]}`` of the ``{% set name = … %}`` blocks
-    among ``blocks`` (raw ``{% … %}`` texts). A name set twice keeps the
-    literals of both: the scanner cannot tell which one is in scope."""
+    """Map {% set name = ... %} variable names to their string literals."""
     out = {}
     for block in blocks:
         if not block.startswith("{%"):
@@ -922,13 +799,7 @@ def _word(code: str, word: str) -> bool:
 
 
 def expression_alternatives(expr: str, names: dict) -> tuple:
-    """``(alternatives, always)`` of a Jinja expression used as classes.
-
-    The alternatives are its string literals plus the literals of every
-    ``{% set %}`` name it reads (a map's values, a string's value). An
-    ``if`` without ``else`` adds the empty alternative. ``always`` is true
-    when the expression can only produce its single alternative (``{{
-    tab_base }}``), which then belongs to the element's static classes."""
+    """Return (alternatives, always) for a Jinja class expression."""
     alternatives = list(string_literals(expr))
     for name in sorted(identifiers(expr) & set(names)):
         alternatives.extend(names[name])
@@ -941,9 +812,7 @@ def expression_alternatives(expr: str, names: dict) -> tuple:
 
 
 def _branch_alternatives(segments: list, names: dict, cap: int) -> list:
-    """Every class string one pass through ``segments`` can produce: the
-    product of each nested ``{% if %}`` chain and multi-valued expression.
-    More than ``cap`` combinations raise: the attribute needs a look."""
+    """Return all class strings produced across nested Jinja branches, capped at cap."""
     combos = [""]
     i = 0
     while i < len(segments):
@@ -967,8 +836,6 @@ def _branch_alternatives(segments: list, names: dict, cap: int) -> list:
 
 
 def _if_chain(segments: list, i: int, names: dict, cap: int) -> tuple:
-    """The alternatives of the ``{% if %}`` chain starting at
-    ``segments[i]``, and the index just past its ``{% endif %}``."""
     branches = [[]]
     has_else = False
     depth = 0
@@ -1000,13 +867,7 @@ def _if_chain(segments: list, i: int, names: dict, cap: int) -> tuple:
 
 
 def class_value_sets(value: str, names: dict, cap: int = 64) -> tuple:
-    """``(static, groups)`` of a ``class`` attribute value.
-
-    ``static`` is the class text every rendering carries: the text outside
-    any Jinja branch, plus the expressions that can only produce one value.
-    ``groups`` lists, per Jinja branch point (an ``{% if %}`` chain, or a
-    multi-valued expression such as a ternary or a map lookup), the class
-    strings it can add, one of which applies at a time."""
+    """Return (static, dynamic_groups) for a class attribute value."""
     static = []
     groups = []
     segments = jinja_segments(value)
@@ -1034,9 +895,7 @@ def class_value_sets(value: str, names: dict, cap: int = 64) -> tuple:
 
 
 def alpine_class_literals(value: str, names: dict) -> list:
-    """The class strings an Alpine ``:class`` expression can add: each of
-    its quoted literals, with the Jinja inside a literal resolved through
-    ``names`` (``'{{ tab_active }}'``)."""
+    """Return class literals from an Alpine :class expression."""
     out = []
     for literal in string_literals(value):
         static, groups = class_value_sets(literal, names)
@@ -1047,10 +906,7 @@ def alpine_class_literals(value: str, names: dict) -> list:
 
 
 def fragment_attribute_values(text: str, attribute: str = "class") -> list:
-    """The values of every ``attribute="…"`` / ``attribute='…'`` written in
-    a string (an HTML fragment built in Python), never the tail of a longer
-    name (``:class``, ``data-class``). A value cut off by the end of the
-    string runs to its end."""
+    """Extract attribute="..." values from Python HTML-fragment strings."""
     out = []
     for quote in "\"'":
         needle = attribute + "=" + quote
@@ -1068,9 +924,7 @@ def fragment_attribute_values(text: str, attribute: str = "class") -> list:
 
 
 def python_strings(source: str) -> list:
-    """Every string constant of a Python module, read with ``ast`` (never
-    imported). An f-string is rebuilt with each placeholder as a space; its
-    literal parts are not repeated on their own."""
+    """Extract string constants from a Python file via ast without importing it."""
     tree = ast.parse(source)
     parts = set()
     for node in ast.walk(tree):
@@ -1088,9 +942,7 @@ def python_strings(source: str) -> list:
     return out
 
 
-# Every ASCII character that cannot occur in a palette class token, plus
-# the typographic punctuation of French prose and the no-break spaces,
-# reads as a separator.
+# Treat non-class ASCII punctuation, French typographic punctuation, and NBSP as separators.
 _TOKEN_SEPARATORS = str.maketrans({
     c: " " for c in (
         [chr(k) for k in range(128)
@@ -1102,15 +954,11 @@ _TOKEN_SEPARATORS = str.maketrans({
 
 
 def class_tokens(text: str) -> list:
-    """The class-like tokens of ``text``: maximal runs of letters, digits
-    and ``-:/[]_!#%``. Quotes, braces, parentheses, ``=``, ``<``, ``>``,
-    commas, dots and whitespace separate them."""
+    """Split text into Tailwind class-like tokens."""
     return text.translate(_TOKEN_SEPARATORS).split()
 
 
 def split_variants(token: str) -> tuple:
-    """``("hover", "md")``-style variant tuple and the utility of a class
-    token (``md:hover:bg-gray-50`` gives ``(("md", "hover"), "bg-gray-50")``);
-    the ``!`` important marker is dropped."""
+    """Return (variants, utility) for a class token, dropping any leading '!'."""
     parts = token.split(":")
     return tuple(parts[:-1]), parts[-1].strip("!")

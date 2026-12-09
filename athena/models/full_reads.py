@@ -1,35 +1,10 @@
-"""Whole-collection reads inside a transaction, capped — lot B (2026-11-07).
+"""Whole-collection reads inside a transaction, capped.
 
-The financial statements read every administration and trust entry, every
-invoice, every time entry and disbursement, in ONE read-only transaction
-(``services/financial_statements``): one consistent snapshot, no tear
-between collections read a moment apart. Each model exposes a strict
-reader built on :func:`stream_all`; none holds this module's state.
-
-Strict, by CLAUDE.md « A failed read never passes for absence »: a read
-error propagates to the caller, and so does a truncation — a total built
-on a capped read is never reported (« Nor does a capped read pass for
-complete »). The cap is far above the firm's volumes (the administration
-ledger grows by a few thousand rows a year, invoices by dozens): it bounds
-a runaway read, it never trims a real one.
-
-No ``select()`` projection: a field a projection forgot reads as ABSENT,
-which every rule here takes as zero — a silent wrong figure, for a
-bandwidth saving these volumes do not need.
-
-The ``id`` of every row is the document's own (``snap.id``), whatever a
-stored ``id`` field says.
-
-Private-API reliance (2026-11-11), pinned by ``tests/test_full_reads.py``:
-a row's fields are the snapshot's private ``_data``, not ``to_dict()``.
-The library deep-copies the decoded fields into ``_data`` when it builds
-the snapshot, and ``to_dict()`` deep-copies them a SECOND time — about a
-fifth of the work of turning a read into rows (local benchmarks). The
-snapshot never leaves :func:`stream_all`'s loop, so nothing else holds
-that copy: each row stays an object graph of its own, as before. A
-library without a ``dict`` ``_data`` falls back to ``to_dict()`` (slower,
-same rows); the tests pin the fast path, so a dependency bump that loses
-it fails CI instead.
+Used by financial statements to read ledgers, invoices, time entries, and
+disbursements in one consistent read-only transaction. Strict fail-closed:
+read errors and cap truncation (``TruncatedRead``) propagate rather than
+returning partial totals, and no ``select()`` projection is used so missing
+fields are never silently read as zero. Row ``id`` always comes from ``snap.id``.
 """
 
 from __future__ import annotations

@@ -1,35 +1,8 @@
-"""A template RENAME, checked against its source dossiers (fixups of lot 2A).
+"""Check template renames against source dossiers' identifiers.
 
-A gabarit's name prints into the name of every document generated from it,
-for every client (« REF - date - Projet {name} »,
-``models.document.projet_document_name``). The name of a NEW template was
-already checked against the dossier its file came from (the review of lot 2A
-T9); a later rename was checked against NOTHING — the connector's
-``update_template`` metadata mode and the web edit form alike — so « Mise en
-demeure Tremblay » could be typed onto a firm-wide template and print on the
-next client's letters (the critic of lot 2A, finding « medium »).
-
-The template now RECORDS where its files came from: ``source_dossier_id`` at
-creation, and each version entry's own (``models.doc_template``). A rename is
-checked against every one of those dossiers' identifiers
-(``services.docx_identifiers.dossier_identifiers`` — parties, numbers,
-addresses, the firm's own excluded) with the SAME matcher as the creation
-check (``utils.docx_leak_scan.text_residues``: folding, whole words, the
-``accept`` escape hatch).
-
-What it cannot do, stated: a template with NO recorded source — uploaded
-through the web form, created before these fixups, or through an upload
-ticket that declared ``aucun_dossier_source`` — has nothing to be checked
-against, and ``performed`` is then False (the connector's result says so);
-a recorded source dossier that no longer exists is reported, not checked.
-It checks the dossiers the files came from, never the whole firm: a name
-typed after ANOTHER client is not caught.
-
-Fail CLOSED: an unreadable version list, dossier or linked party raises
-:class:`NameCheckUnavailable` — never « nothing found ». No write, no log
-line: its callers (``models.doc_template.update_template``, which enforces
-it on every path, and the connector's handler, which names each residue)
-refuse and log.
+A gabarit name prints into generated filenames, so renames are checked against
+the identifiers of every dossier recorded in ``source_dossier_id`` / version
+history. Fail-closed: raises :class:`NameCheckUnavailable` on unreadable stores.
 """
 
 from __future__ import annotations
@@ -56,17 +29,7 @@ class NameCheckUnavailable(Exception):
 
 @dataclass(frozen=True)
 class NameCheck:
-    """What :func:`check_rename` found.
-
-    * ``performed`` — False when no source dossier is recorded, or none of
-      the recorded ones exists any more: NOTHING was checked;
-    * ``dossier_ids`` — the dossiers actually checked;
-    * ``missing_dossier_ids`` — recorded sources that no longer exist;
-    * ``residues`` — identifiers found in the name and NOT accepted: the
-      caller refuses unless empty;
-    * ``accepted`` — found, and named in ``accept``;
-    * ``unused_accept`` — ``accept`` entries matching nothing found.
-    """
+    """Result of :func:`check_rename`."""
 
     performed: bool
     dossier_ids: tuple[str, ...] = ()

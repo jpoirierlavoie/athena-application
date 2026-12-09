@@ -1,39 +1,24 @@
-"""Taxonomie des phases du litige (axe 1) — Phase O.
+"""Taxonomie des phases du litige (axe organisationnel et de facturation).
 
-Pure reference data and pure helpers — no Firestore, no Flask — mirroring
-``utils/taxonomie.py`` so the vocabulary stays unit-testable and importable
-from anywhere (``mcp/tools.py`` derives its enums from this module directly,
-the ``_COVERAGE_CODES`` precedent: a pure module can never drift from the
-schemas that expose it).
-
-Source: « SPEC_PHASE_O_PHASAGE.md » (10 août 2026), Annexe A — the reference
-data below is transcribed verbatim from that approved spec. Like taxonomie.py,
-**the content of this table changes only on an approved spec** — never edit a
-row by hand. Decisions that shape this module:
-
-- D-1  This axis is ORTHOGONAL to the action taxonomy (``taxonomie.py``) and
-       to the existing ``category`` fields of tasks/expenses (D-11). Never
-       merge, derive, or overload one with the other.
-- D-2  A phase is an ORGANIZATION/BILLING construct, never the source of a
-       delay — no ``ref_delai``/``ref_fondement`` here, by design.
-- D-3  Codes are strict ASCII (the DAV round-trip through Android offers no
-       NFC/NFD guarantee — ASCII is what protects CATEGORIES); labels are
-       accented French.
-- D-9  Every phase receives a synthesized ``-00`` « Général » and ``-99``
-       « Autre (préciser) » — except ``HOR``, which carries only ``HOR-00``
-       (its label comes from Annexe A.4, not the synthesized « Général »).
-- D-13 « CTS » is a visual anagram of the action domaine « CST » — never in
-       the same field, but human-facing output must show the LABEL, the code
-       staying technical (CSV columns, logs, CATEGORIES).
+Pure reference data and helpers (no Firestore, no Flask) so schemas and models
+read one source of truth. Invariants:
+* Orthogonal to the action taxonomy (``utils/taxonomie.py``) and to task/expense
+  categories — never merge or derive one from the other.
+* Organization/billing construct only (carries no deadline authority).
+* Codes are strict ASCII for Android DAV ``CATEGORIES`` safety (no NFC/NFD
+  drift); labels are accented French.
+* Every phase synthesizes ``-00`` (« Général ») and ``-99`` (« Autre (préciser) »)
+  except ``HOR``, which uses only its explicit ``HOR-00`` entry.
+* ``CTS`` collides visually with the action domain ``CST``; human-facing UIs must
+  show labels, keeping codes technical.
 """
 
 import functools
 from typing import NamedTuple, Optional
 
 # categorie ∈ {"tronc", "module", "transversal", "residuel"}. Only the tronc
-# is ordered (``ordre`` 1-9); calendar-duration analytics may only ever be
-# computed over the ordered tronc (spec §10 — mixing modules in falsifies
-# every interval).
+# is ordered (``ordre`` 1-9); calendar-duration analytics must only ever be
+# computed over the ordered tronc (mixing modules in falsifies intervals).
 
 
 class SousCode(NamedTuple):
@@ -60,13 +45,7 @@ def _phase(
     portee: str,
     sous: tuple[tuple[str, str], ...],
 ) -> Phase:
-    """Build a Phase, synthesizing the D-9 ``-00``/``-99`` sub-codes.
-
-    Explicit sub-codes come from Annexe A; the synthesized pair brackets them
-    (``-00`` first — it is the default imputation — ``-99`` last, mirroring
-    the taxonomy's « Autre (préciser) » convention). ``HOR`` is the one phase
-    whose sub-code is explicit (A.4) and receives no synthesis.
-    """
+    """Build a Phase, synthesizing ``-00`` and ``-99`` sub-codes (except ``HOR``)."""
     if code == "HOR":
         codes = tuple(SousCode(c, l) for c, l in sous)
     else:
@@ -299,7 +278,7 @@ def phase_of(sous_code: str) -> str:
 
 
 def default_sous_phase(phase_code: str) -> str:
-    """The ``-00`` imputation of a phase (D-4 default), "" for unknown."""
+    """Return the default ``-00`` sub-code for a valid phase, or ``""``."""
     return f"{phase_code}-00" if phase_code in PHASES else ""
 
 
@@ -360,11 +339,9 @@ def resolve_pair(phase: str, sous_phase: str) -> tuple[str, str]:
 
 
 def apply_sous_phase_default(doc: dict) -> None:
-    """D-4: a phased document with no sub-code imputes to the phase's ``-00``.
+    """Default a phased document's missing ``sous_phase`` to ``-00`` in place.
 
-    Mutates *doc* in place (called on the merged dict just before validation
-    in the models' ``create_*``/``update_*``). A blank phase stays blank —
-    never invent an imputation.
+    Called on the merged dict right before validation; leaves a blank phase blank.
     """
     if doc.get("phase") and not doc.get("sous_phase"):
         doc["sous_phase"] = default_sous_phase(doc["phase"])

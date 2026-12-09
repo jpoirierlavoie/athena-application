@@ -1,17 +1,4 @@
-{# Accusé de réception « bordereau » — corps du courriel (portail L1).
-   Rendu côté service principal par routes/taches_portail._corps_accuse et
-   expédié par Graph. AUTOESCAPÉ (noms de fichiers / parties / intitulés =
-   données client). STYLES EN LIGNE seulement : les clients courriel
-   ignorent les classes CSS et les blocs <style>.
-
-   Contexte attendu :
-     quand        : chaîne « 25 juillet 2026 à 13 h 09 » (date de RÉCEPTION)
-     client       : {nom, organisation, adresse_lignes[], telephone, courriel}
-     cabinet      : {nom, organisation, adresse_lignes[], telephone, telecopieur}
-     file_number  : « Notre référence » (vide → ligne omise)
-     dossier      : {court_file_number, title} ou None (bloc omis si None)
-     fichiers     : [{nom, taille, sha512}, …]
-#}
+{# Accusé de réception « bordereau » — courriel Graph (autoescapé ; styles en ligne seulement ; attendu : quand, client, cabinet, file_number, dossier, fichiers). #}
 {% extends "reception/_courriel_cadre.html" %}
 {% set _en = (lang is defined and lang == 'en') %}
 {% block email_kicker %}{{ 'Acknowledgment of receipt — Technical transmittal' if _en else 'Accusé de réception — Bordereau technique' }}{% endblock %}

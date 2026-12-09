@@ -1,17 +1,8 @@
-"""Portal-service configuration — constants (Annexe C) + lazy secrets.
+"""Portal-service configuration: shared constants and lazy secret resolvers.
 
-The constants are plain module-level values importable by BOTH services: the
-main service's invitation model/emission need PORTAIL_DB, PORTAIL_HOST and
-the quotas, and the portal's own factory reads everything. Secrets are
-resolved by FUNCTIONS called from the portal app factory only — never at
-import time — so the main service can import this module without holding
-accessor rights on the portal's secrets (and vice versa: no GRAPH_* value
-exists here, spec L1 §8.1).
-
-The _secret helpers mirror config.py's resolution policy (Secret Manager in
-production, env vars locally) — duplicated rather than imported because
-importing config.py resolves the MAIN service's required secrets at import
-time, which the portal's service account must not need.
+Constants are safe for both services to import; secrets are resolved lazily by
+functions called only from the portal app factory (never at import time) so
+the portal never needs main-service secret access (and vice versa).
 """
 
 import os
@@ -21,8 +12,6 @@ from typing import NamedTuple, Optional
 
 from utils.occupations import OCCUPATIONS
 
-# ── Annexe C ─────────────────────────────────────────────────────────────
-
 PORTAIL_HOST = os.environ.get("PORTAIL_HOST", "portail.poirierlavoie.ca")
 _PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "")
 PORTAIL_BUCKET = os.environ.get(
@@ -30,8 +19,7 @@ PORTAIL_BUCKET = os.environ.get(
 )
 PORTAIL_DB = "portail"          # named Firestore database (NOT the default)
 PORTAIL_QUEUE = "portail"       # Cloud Tasks queue name
-# Must equal the App Engine application region (verify with
-# `gcloud app describe` before creating the queue — spec L1 §8.2).
+# Must match App Engine application region.
 TASKS_LOCATION = os.environ.get("TASKS_LOCATION", "northamerica-northeast1")
 PORTAIL_RDV_ACTIF = os.environ.get("PORTAIL_RDV_ACTIF", "false").lower() == "true"
 PORTAIL_SESSION_HOURS = 24
@@ -39,54 +27,21 @@ PORTAIL_MAX_FILE_MB = 200
 PORTAIL_MAX_FILES = 50
 PORTAIL_MAX_TOTAL_MB = 1024
 INVITATION_DOCUMENTS_JOURS = 14
-INVITATION_INTAKE_JOURS = 14    # réservé à la phase L3
-# Plafond de renvois de lien par invitation (décision utilisateur D-4,
-# 2026-07-27). La limite 5/h de /api/renvoi est par IP et se réinitialise ;
-# celle-ci borne le total sur la vie de l'invitation. Appliqué EN SILENCE :
-# la réponse de /api/renvoi reste identique octet pour octet (§6.3), sinon
-# un message distinct deviendrait un oracle d'existence.
+INVITATION_INTAKE_JOURS = 14
+# Lifetime resend cap per invitation, enforced silently (anti-enumeration).
 INVITATION_MAX_RENVOIS = 10
-# Statuts depuis lesquels le client peut encore ouvrir une session et
-# téléverser (décision D-2, 2026-07-27) : un lot soumis reste ouvert jusqu'à
-# ce que le JURISTE le marque traité, pour que « j'ai oublié une page » soit
-# récupérable. « traitée » est terminal — ses fichiers de quarantaine sont
-# purgés, un téléversement écrirait dans un lot archivé.
-# DÉFINI ICI parce que les DEUX services l'importent : une copie par service
-# dériverait, et le portail enfilerait des renvois que le service principal
-# rejetterait en silence (courriel fantôme).
+# Single source shared by portal and main service: submitted lots allow follow-up uploads until treated.
 STATUTS_SESSION = ("envoyée", "ouverte", "soumise")
-# Statuts FERMÉS — dont rien ne fait jamais revenir. Ils gouvernent deux
-# décisions qui doivent s'accorder, et qui vivaient dans deux fichiers
-# différents (portail et service principal) : la dérogation de finalisation du
-# portail, et la promotion de statut de ``ajouter_soumission``. « traitée » en
-# fait partie au même titre que « révoquée »/« refusée » : ses fichiers de
-# quarantaine sont purgés et son enveloppe archivée. La leçon de
-# STATUTS_SESSION ci-dessus vaut ici : une copie par service dériverait, et la
-# dérive ROUVRIRAIT une invitation close — ``ajouter_soumission`` remet le
-# statut à « soumise », lequel autorise de nouveau le téléversement.
+# Terminal statuses shared by both services (quarantine purged/archived; never re-open).
 STATUTS_FERMES = ("révoquée", "refusée", "traitée")
 CHUNK_MIB = 8                   # multiple of 256 KiB (GCS resumable protocol)
 
-# ── Formulaire d'ouverture « intake » (L3 §7) ────────────────────────────
-# Les bornes ne sont PAS cosmétiques. Le brouillon vit dans la session Flask,
-# c'est-à-dire dans un témoin signé, que les navigateurs plafonnent à ~4096
-# octets — et un dépassement est SILENCIEUX : le navigateur jette le témoin,
-# donc le client perd sa session en plein formulaire, alors que son lien à
-# usage unique est déjà consommé. INTAKE_BROUILLON_MAX est la ceinture : le
-# serveur refuse une étape en français plutôt que de laisser le témoin
-# déborder. Le pire cas des bornes ci-dessous dépasse ce plafond : la
-# ceinture le refuse, et tests/test_portail_intake.py mesure ce qui passe.
+# Intake draft lives inside the signed session cookie (~4 KiB browser ceiling);
+# INTAKE_BROUILLON_MAX bounds total UTF-8 size so the server refuses cleanly before cookie overflow.
 INTAKE_MAX_ADVERSES = 5
 INTAKE_NOM_MAX = 120
-# La spec L3 §7 disait 200. Mesure faite (test_portail_intake), le pire cas à
-# 200 pèse 4451 octets sérialisés — au-delà du témoin, donc un formulaire
-# légitimement rempli au maximum aurait été refusé, ou pire aurait fait
-# disparaître la session. 160 caractères restent très généreux pour une ligne
-# du genre « mon ancien employeur ».
 INTAKE_PRECISION_MAX = 160
-INTAKE_CHAMP_MAX = 100          # champs libres d'identité et d'adresse
-# Bornes plus serrées là où la donnée l'est : un code postal ou une province
-# n'a aucune raison de consommer le budget d'un nom.
+INTAKE_CHAMP_MAX = 100
 INTAKE_CHAMP_MAX_PAR_NOM = {
     "nature": 8,
     "langue": 2,
@@ -94,25 +49,14 @@ INTAKE_CHAMP_MAX_PAR_NOM = {
     "adresse_province": 60,
     "adresse_pays": 60,
     "adresse_code_postal": 10,
-    "date_naissance": 10,       # AAAA-MM-JJ
-    # Une clé de utils/occupations, jamais un libellé : la plus longue suffit.
+    "date_naissance": 10,
     "occupation": max(len(cle) for cle in OCCUPATIONS),
     "employeur": INTAKE_NOM_MAX,
 }
-# Plafond DUR, en octets UTF-8 du brouillon sérialisé. Il ne double pas les
-# bornes par champ ci-dessus, il les CEINTURE : celles-ci bornent chaque
-# saisie, celui-ci garantit que le témoin final tient, accents compris (« é »
-# pèse deux octets, donc un formulaire entièrement accentué pèse le double
-# d'un formulaire ASCII de même longueur). La valeur tient compte de
-# l'inflation base64 (4/3) et de ce que le témoin porte aussi l'identité, le
-# secret CSRF et la signature. Épinglé empiriquement par
-# tests/test_portail_intake.py, qui mesure le Set-Cookie réel.
 INTAKE_BROUILLON_MAX = 2500
 INTAKE_CONSENTEMENT_VERSION = "1"
 
-# Inert-handling whitelist (spec §7.5, aligned 1:1 with document.ALLOWED_EXTENSIONS):
-# notably NO svg/html/htm/js and NO macro-enabled Office (.docm/.xlsm/.pptm).
-# Archives remain INERT: nothing server-side ever unpacks them.
+# Inert-handling allowlist (aligned 1:1 with document.ALLOWED_EXTENSIONS; no HTML/SVG/JS/macros).
 PORTAIL_EXTENSIONS = {
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
     "odt", "ods", "odp", "rtf", "txt", "csv", "md",
@@ -123,8 +67,6 @@ PORTAIL_EXTENSIONS = {
     "zip", "7z", "rar",
 }
 
-# ── Lazy secret resolution (mirror of config.py's policy) ────────────────
-
 
 def _is_production() -> bool:
     return os.environ.get("ENV") == "production"
@@ -132,9 +74,7 @@ def _is_production() -> bool:
 
 @lru_cache(maxsize=1)
 def _secret_manager_client():
-    """ONE Secret Manager client per process (2026-11-12), as in config.py:
-    each client opens its own gRPC channel and resolves credentials. A
-    failed construction is not cached: the next secret tries again."""
+    """Share one Secret Manager gRPC client per worker; failed init is not cached."""
     from google.cloud import secretmanager
 
     return secretmanager.SecretManagerServiceClient()
@@ -229,14 +169,8 @@ class OriginSecret(NamedTuple):
 
 
 def cf_origin_secret() -> OriginSecret:
-    """The SAME `cf-origin-secret` the main service checks (2026-09-30).
-
-    Fail-closed in production (``ENV == "production"``): an unreadable or empty
-    secret aborts startup, matching the main service's policy. Outside
-    production it stays optional so local development runs without a secret.
-    """
-    # Through `_secret`, like every other secret of this module: the
-    # portail.yaml inventory is pinned against these calls, in both directions.
+    """Resolve ``cf-origin-secret`` (fail-closed in prod, optional locally)."""
+    # Must read via _secret() so portail.yaml inventory checks stay aligned.
     errors: list = []
     value = _secret("cf-origin-secret", "CF_ORIGIN_SECRET",
                     required=_is_production(), errors=errors)

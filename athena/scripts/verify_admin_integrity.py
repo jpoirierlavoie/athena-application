@@ -1,95 +1,24 @@
 """Verify administration-register integrity. READ-ONLY — writes nothing.
 
-The sibling of verify_trust_integrity.py, minus the frozen-balance rows this
-module deliberately does not have (balances are computed at read). Checks:
-
-  1. Σ admin_delta per account == the denormalized ``ledger_balance``;
+Checks:
+  1. Σ admin_delta per account == denormalized ``ledger_balance``;
   2. ventilation exactness: net + TPS + TVQ == amount on every déboursé;
   3. reversal pairing: symmetric links, equal amounts, opposite directions,
      coherent status algebra;
-  4. card-payment legs: symmetric links, one déboursé on an « opérations »
-     account + one recette on a « carte_crédit » account, equal amounts,
-     both legs ``paiement_carte`` and on the same UTC DAY (one payment, one
-     date — a time of day stays check 10's note);
+  4. two-leg transfers (``paiement_carte`` / ``virement_interne``): symmetric
+     links, equal amounts, opposite directions, same UTC day;
   5. sequences unique per account, counter >= max;
-  6. every COMPLETED reconciliation still re-proves at its period_end (the
-     lock's ongoing warranty — book_as_of + outstanding − in_transit vs the
-     statement, in ledger sign);
-  7. compensée ⇒ cleared_date present;
-  8. ``sum_invoice_receipts`` per invoice == the invoice's recorded
-     ``amount_paid``. This became a PROBLEM on 2026-08-17: the accounting
-     module is the only writer of a payment since the invoice's own form was
-     removed, so a mismatch is no longer explainable and means the operations
-     account is understated by the difference. It was degraded to a mere note
-     while that form existed as a legitimate second writer — the reason five
-     invoices carried 5 397,36 $ that no ledger row ever recorded, and this
-     very check could not see it.
+  6. every completed reconciliation still re-proves at ``period_end``;
+  7. ``compensée`` implies ``cleared_date`` present;
+  8. ``sum_invoice_receipts`` per invoice == recorded ``amount_paid``;
+  9. simple-kind direction matches ``admin_ledger._KIND_DIRECTION``;
+ 10. NOTE: date-only fields carrying a non-midnight UTC time;
+ 11. valid kinds and ``NON_RESULT_KINDS`` / ``REFUND_KINDS`` / reversal invariants;
+ 12. interest notices on invoices;
+ 13. invoice write-offs, unique credit-note/interest-notice numbers, and
+     paid-status invariant I4 (manual ``payée`` with shortfall is a NOTE).
 
-     The sum comes from the MODEL, not from a local reimplementation: the
-     copy that lived here omitted ``reversed_by_id`` and would report a false
-     gap after any contre-passation of a compensée encaissement — the one
-     correction flow the two-step lifecycle exists for. For the same reason
-     an invoice enters this check as CITED only by a STANDING encaissement:
-     reversed rows citing an invoice voided and deleted since (the normal
-     reverse → void → delete path) are not « orphans ».
-  9. the direction of every SIMPLE kind is the one its kind implies
-     (``models/admin_ledger._KIND_DIRECTION``, the one source of that map).
-     Since lot 0b the model derives the
-     direction and refuses a contradicting one, and a web edit — which
-     always names the kind — RE-DERIVES it: an « Autre recette » stored as a
-     déboursé by an older direct model call would have its sign flipped, and
-     the ledger balance moved by twice its amount, the first time anyone
-     edits it. Run this BEFORE deploying lot 0b; each row it names is a
-     decision for the lawyer, never an automatic repair.
- 10. NOTE (2026-10-06) — a date-only field (``date``, ``cleared_date``)
-     carrying a time of day. The model stores both at midnight UTC on every
-     path; any other value was written outside it (the Firestore console
-     edits in LOCAL time). Every reader takes its UTC day, so no figure
-     moves — a time of day only reorders the entry within its day — but it
-     is the trace of an edit no trail records.
- 11. (2026-10-07) every kind is one the register knows — an unknown kind is
-     named, never skipped — and the natures outside the results
-     (``admin_ledger.NON_RESULT_KINDS``: the lawyer's prélèvement and apport,
-     the internal transfers, since 2026-11-07 the TPS/TVQ remittances and
-     refunds, since 2026-11-08 a client's advance) carry what their model
-     writes: no category, the canonical split (``canonical_ventilation`` — no
-     TPS, no TVQ claimed), no invoice, no trust link, and no dossier on a
-     nature of ``admin_ledger.NO_DOSSIER_KINDS``. A supplier's refund
-     (``admin_ledger.REFUND_KINDS``) carries a category of the vocabulary and
-     a split that sums to its amount, no invoice and no trust link; a
-     ``transfer_purpose`` sits only on a virement interne sortant, from
-     ``admin_ledger.TRANSFER_PURPOSES``.
-     A correction reversing one of them carries no category and no split at
-     all (net included): either would leak into the journal's totals. What
-     a correction reverses is its ``reverses_kind`` stamp, else its
-     original's kind (a reversal by an older release carries no stamp); a
-     stamp that contradicts the original is named too.
- 12. (reserved — the « avis d'intérêts » of lot 4b.)
- 13. (lot 3a, 2026-11-12) the write-offs, over every invoice, read apart
-     from check 8's sweep (which does not change): the events are
-     well-formed — the vocabulary, the ids, the integer cents, the dates,
-     and every contre_passation naming an earlier radiation of the same
-     invoice with the same figures, none cancelled twice, every radiation
-     numbered « AAAA-NC### » (lot 3b): the model's ONE judge,
-     ``invoice.write_off_events``; no credit note number borne by the
-     radiations of two invoices (lot 3b — the judge sees one invoice at a
-     time; a cancelled radiation keeps its number); what stands written off
-     never
-     exceeds what is due less what is paid; a radiation stands only on a
-     billed invoice (envoyée, en retard, payée); and wherever a settlement
-     is recorded (``amount_paid`` > 0 or any write-off event), a billed
-     invoice is « payée » exactly when its balance (``invoice.balance_of``)
-     is zero — invariant I4. One state the model itself leaves on purpose
-     is a NOTE, not an écart: a « payée » set by hand, with no write-off,
-     whose recorded payment falls short — the lawyer's own statement,
-     which ``invoice.payment_updates`` never touches (the financial
-     statements list its shortfall as « présumé réglé »).
-
-Exit 1 when an écart is found, 2 when only notes are, 0 when clean. Every
-finding prints with a key; ``--revue FICHIER`` names the findings the
-lawyer has already reviewed (:mod:`scripts.findings_review`).
-
-Run:  python -m scripts.verify_admin_integrity [--revue FICHIER]
+Exit 1 on écart, 2 on notes only, 0 when clean. Supports ``--revue FICHIER``.
 """
 
 import argparse
@@ -105,8 +34,7 @@ from models import invoice as invoice_model
 from scripts.findings_review import report
 from tz import to_mtl
 
-# Every entry the last :func:`collect` read, by id — what a finding's review
-# key binds to (:func:`scripts.findings_review.finding_key`).
+# Entries read during the last collect(), keyed by id for finding_key().
 _LAST_ENTRIES: dict[str, dict] = {}
 
 _DATE_ONLY_FIELDS = (("date", "date de l'écriture"), ("cleared_date", "date de compensation"))
@@ -131,8 +59,7 @@ def _account_transactions(account_id: str) -> list[dict]:
 
 
 def _check_write_offs(invoices: list[dict]) -> tuple[list[str], list[str]]:
-    """Checks 12 & 13 (lot 3a/3b write-offs + lot 4a interest notices) over
-    *invoices*. PURE; returns ``(problems, notes)``."""
+    """Checks 12 & 13 (write-offs and interest notices) over *invoices*."""
     problems: list[str] = []
     notes: list[str] = []
     bearers: dict[str, list[str]] = {}
@@ -479,26 +406,11 @@ def collect() -> tuple[list[str], list[str]]:
                     f"{al.KIND_LABELS[reversed_kind]} » portant une catégorie "
                     f"ou une ventilation — elle fausserait les totaux du journal"
                 )
-        # 8. Lot P cumulative — on ne retient ici que les factures CITÉES par
-        # le registre ; les autres sont balayées plus bas, car une facture
-        # payée SANS écriture est exactement le trou que ce contrôle a manqué.
-        # Citée par un encaissement DEBOUT seulement — le prédicat de
-        # ``sum_invoice_receipts`` (ni annulé, ni contre-passé). Le chemin
-        # normal de l'application est « contre-passer l'encaissement, annuler
-        # la facture, la supprimer » (l'annulation refuse tant qu'un
-        # encaissement tient) : les lignes contre-passées citent alors une
-        # facture disparue, et les compter en faisait un faux « encaissements
-        # orphelins » — un écart que les modèles n'ont jamais produit, sur le
-        # contrôle même que le lot 5a exige propre avant son déploiement.
+        # 8. Standing encaissement_facture only (reversed rows after void+delete are valid history).
         if (t.get("kind") == "encaissement_facture" and t.get("invoice_id")
                 and t.get("status") != "annulée" and not t.get("reversed_by_id")):
             invoice_ids.add(t["invoice_id"])
 
-    # Toute facture portant un montant encaissé entre dans le contrôle, qu'une
-    # écriture la cite ou non : la version antérieure n'examinait que les
-    # factures déjà présentes au registre, si bien qu'un paiement saisi hors
-    # comptabilité — le cas même qu'elle était censée révéler — restait
-    # invisible.
     try:
         for snap in db.collection("invoices").stream():
             inv = snap.to_dict() or {}
@@ -530,8 +442,7 @@ def collect() -> tuple[list[str], list[str]]:
                 f"2026-08-17; le compte d'opérations est faux de l'écart."
             )
 
-    # 13. The write-offs (lot 3a) — over every invoice, in a read of its
-    # own: check 8's sweep above stays exactly as it was.
+    # 13. Invoice write-offs and interest notices.
     try:
         invoices = [{**(snap.to_dict() or {}), "id": snap.id}
                     for snap in db.collection("invoices").stream()]

@@ -2,8 +2,7 @@
 {% block title %}Configuration — Pallas Athena{% endblock %}
 
 {% block content %}
-{# LECTURE SEULE. Aucun script, aucun attribut hx-*, aucune valeur de secret :
-   les lignes ne portent qu'une longueur, une version et un verdict. #}
+{# Lecture seule : aucune valeur de secret ni script (longueur, version et verdict seulement). #}
 <div class="max-w-2xl mx-auto px-4 py-6">
 
   <h1 class="text-lg font-semibold text-gray-900 mb-6">Paramètres</h1>
@@ -58,8 +57,7 @@
     <p class="text-xs text-gray-500 mb-4">{{ section.explication }}</p>
 
     {% if section.fork %}
-    {# Replié : sur le déploiement d'origine tout y est attendu, et 25 lignes
-       ambre en permanence apprendraient à ignorer la page entière. #}
+    {# Replié sur le déploiement d'origine. #}
     <details>
       <summary class="text-sm text-indigo-600 hover:text-indigo-800 mb-3">
         Afficher les {{ section.lignes|length }} valeurs du propriétaire
@@ -87,15 +85,7 @@
           <p class="text-xs text-gray-400 mt-1">version {{ ligne.detail.version }}</p>
           {% endif %}
 
-          {# ── La recette, repliée ─────────────────────────────────────
-             Rendue en TEXTE INERTE : aucun `|safe`, aucun script, aucun
-             attribut hx-*. Jinja échappe les guillemets et l'esperluette,
-             et un `<textarea>` les redécode au parsage — donc ce qu'on
-             copie est exactement ce qu'on a écrit.
-
-             La liste vient de la ROUTE, par une table fermée : cette boucle
-             ne peut rendre que des commandes construites autour d'un
-             identifiant de secret connu. #}
+          {# ── Recette repliée (texte inerte échappé ; commandes depuis table fermée côté route) ─ #}
           {% if ligne.recette %}
           <details class="mt-2">
             <summary class="text-xs text-indigo-600 hover:text-indigo-800 cursor-pointer">

@@ -1,19 +1,4 @@
-"""A minimal compound-file (OLE2/CFB, version 3) WRITER for the .msg tests —
-synthetic fixtures only: this repository is public, so no real Outlook
-export (a sender's address, headers, a mailbox's ids) ever enters it.
-
-``build_cfb({"path/inside": bytes, ...})`` writes a valid compound file:
-512-byte sectors and a FAT; streams under 4 096 bytes in the mini stream
-(64-byte sectors, a mini FAT), larger ones in regular sectors; storages
-created from the paths' folders; each storage's children chained through
-their right siblings (a degenerate but valid tree). olefile — what the code
-under test reads with — reads it back; tests/test_msg_text.py proves it.
-
-``msg_streams(...)`` builds the named MAPI streams of a message
-([MS-OXMSG]): ``__substg1.0_PPPPTTTT`` string properties (UTF-16LE), the
-root's ``__properties_version1.0`` with a submit time, and attachment
-storages.
-"""
+"""Minimal OLE2/CFB v3 writer for synthetic .msg fixtures (never real Outlook exports)."""
 
 from __future__ import annotations
 
@@ -32,7 +17,6 @@ def _chunks(data: bytes, size: int) -> list[bytes]:
 
 
 def build_cfb(streams: dict[str, bytes]) -> bytes:
-    # 1. The directory: the root, the storages the paths name, the streams.
     entries = [{"name": "Root Entry", "type": 5, "children": [], "data": None}]
     index = {"": 0}
     for path, data in streams.items():
@@ -47,7 +31,6 @@ def build_cfb(streams: dict[str, bytes]) -> bytes:
             index[key] = len(entries) - 1
             entries[index["/".join(parts[:depth])]]["children"].append(index[key])
 
-    # 2. The bytes: small streams in the mini stream, the others in sectors.
     sectors: list[bytes] = []
     fat: list[int] = []
 
@@ -84,7 +67,6 @@ def build_cfb(streams: dict[str, bytes]) -> bytes:
                      if minifat else ENDOFCHAIN)
     minifat_sectors = -(-len(minifat) * 4 // SECTOR) if minifat else 0
 
-    # 3. The directory sectors: 128-byte entries, siblings chained right.
     for entry in entries:
         kids = entry["children"]
         entry["child"] = kids[0] if kids else NOSTREAM
@@ -106,7 +88,6 @@ def build_cfb(streams: dict[str, bytes]) -> bytes:
                 + b"\x00" * 36 + struct.pack("<IQ", 0, 0))
     directory_start = allocate(bytes(raw))
 
-    # 4. The FAT, its own sectors marked FATSECT, at the end.
     data_sectors = len(sectors)
     fat_count = 1
     while data_sectors + fat_count > fat_count * (SECTOR // 4):
@@ -145,8 +126,7 @@ def _filetime(moment: datetime) -> int:
 def msg_streams(*, subject="", sender="", sender_email="", to="", cc="",
                 body=None, html=None, rtf_only=False, sent=None,
                 attachments=()) -> dict[str, bytes]:
-    """The named streams of a synthetic message. ``attachments`` are
-    ``(filename, mime, data)`` triples."""
+    """Build named MAPI streams for a synthetic message with (filename, mime, data) attachments."""
     streams: dict[str, bytes] = {}
     for prop, value in ((0x0037, subject), (0x0C1A, sender), (0x5D01, sender_email),
                         (0x0E04, to), (0x0E03, cc)):

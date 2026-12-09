@@ -1,23 +1,11 @@
-{# Sélecteur de facture du paiement d'honoraires — contenu de
-   #facture-select, rendu au chargement du formulaire et rechargé par
-   /fideicommis/factures-du-dossier quand le dossier change (événement
-   « rafraichir-factures »). N'offre QUE les factures ÉMISES
-   (envoyée/en_retard) : exactement ce que la vérification transactionnelle
-   de models/trust acceptera, avec le solde dû qu'elle plafonne. La garde
-   services.comptabilite.resolve_fee_invoice (égalité exacte dans le
-   dossier, lecture STRICTE — lot 5a) puis la transaction du paiement
-   d'honoraires restent le verdict final ; un select désactivé ne soumet rien — le champ « facture
-   antérieure » demeure la voie des factures papier pré-Athéna.
-   Contexte requis : factures ([{invoice_number, solde_fmt, provision}]),
-   selected. #}
+{# Sélecteur de facture (#facture-select, rechargé sur changement de dossier) : factures émises ; vérification finale transactionnelle (models/trust). #}
 {% if factures %}
 <select name="invoice_number"
         class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
   <option value="">Choisir la facture…</option>
   {% for f in factures %}
   {% if f.provision %}
-  {# Provision imputée par la facture : un paiement d'honoraires la
-     compterait deux fois — le modèle refuse, l'option le dit. #}
+  {# Provision déjà imputée : non payable du fidéicommis. #}
   <option value="" disabled>{{ f.invoice_number }} — provision imputée : non payable du fidéicommis</option>
   {% else %}
   <option value="{{ f.invoice_number }}" {% if f.invoice_number == selected %}selected{% endif %}>{{ f.invoice_number }} — solde dû {{ f.solde_fmt }}</option>

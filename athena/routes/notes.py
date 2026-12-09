@@ -49,8 +49,7 @@ from routes._helpers import (
     redirect_after_post,
 )
 
-# Reserved filter value: items belonging to no dossier. Not a dossier id
-# (those are UUIDv4), so it can never collide with a real one.
+# Reserved filter value for notes without a dossier (never collides with UUIDv4 ids).
 GENERAL_FILTER = "general"
 
 notes_bp = Blueprint("notes", __name__, url_prefix="/notes")
@@ -72,14 +71,7 @@ def _template_context() -> dict:
 
 
 def _enrich_dossier_info(data: dict) -> tuple[dict, list[str]]:
-    """Attach the denormalized dossier labels; return (data, errors).
-
-    Since a note may legitimately have NO dossier (it then belongs to
-    « Général »), an unresolvable dossier_id can no longer be blanked: the
-    model would accept the result and quietly file a dossier note under
-    Général instead. « Aucun dossier choisi » and « dossier introuvable »
-    must stay distinguishable, so the second returns an error.
-    """
+    """Attach denormalized dossier labels; refuse unknown dossier IDs instead of blanking to Général."""
     return enrich_dossier_labels(
         data,
         strict=True,
@@ -155,30 +147,21 @@ def note_list() -> str:
     category_filter = request.args.get("category", "").strip()
     search_query = request.args.get("q", "").strip()
 
-    # Invalid categories are dropped (the legacy filter ignored them anyway)
-    # so a junk query string cannot force the unbounded fallback.
+    # Drop invalid categories so unknown query strings cannot bypass the bounded query.
     if category_filter not in VALID_CATEGORIES:
         category_filter = ""
 
     general_only = dossier_filter == GENERAL_FILTER
-    # « Général » has no server-side query: the models cannot express
-    # "no dossier" (tasks store None, notes ""), so it filters in Python
-    # over the materialized list.
+    # « Général » filters Python-side since notes store "" when unlinked.
     model_dossier = None if general_only else (dossier_filter or None)
 
     if search_query or category_filter or general_only:
-        # Legacy fallback: search scans title + content and category is a
-        # Python-side filter, so both need the fully materialized list.
-        # These are occasional paths; the default view stays bounded below.
         notes = list_notes(
             dossier_id=model_dossier,
             category=category_filter or None,
             search=search_query or None,
         )
     else:
-        # Bounded default path: pinned notes + most recent unpinned notes,
-        # ordered and limited server-side (~PINNED_LIMIT + RECENT_LIMIT
-        # reads max) while keeping the pinned-first / newest-first order.
         notes = list_notes_recent(dossier_id=model_dossier)
 
     if general_only:
@@ -261,9 +244,6 @@ def note_create() -> str:
 
     bump_ctag(collection_for(note.get("dossier_id")))
 
-    # Land on the freshly created note itself; thread the return_to (validated
-    # where it was read) so the detail view's « Retour » link still points
-    # back to the caller (e.g. the dossier Documents tab).
     return redirect_after_post(url_for(
         "notes.note_detail", note_id=note["id"], return_to=return_to or None
     ))
@@ -301,16 +281,11 @@ def note_detail(note_id: str) -> str:
     ctx["pin_error"] = _PIN_ERRORS.get(
         request.args.get("epinglage_erreur", "")
     )
-    # D17 — every change of a note's content, on any path, keeps the text
-    # it replaced (notes/{id}/revisions/). ONE count aggregation, display
-    # only: None (a failed read) prints nothing rather than « 0 ».
+    # Display-only revision count aggregation (None omits count rather than showing "0").
     ctx["revision_count"] = revision_model.count_revisions("notes", note_id)
     return render_template("notes/detail.html", **ctx)
 
 
-# A delete refused by the model comes back to the note with one of these
-# (a redirect, so the banner renders on a 2xx — never a silent return to
-# the list, where the note would still be standing unexplained).
 _DELETE_ERRORS = {
     "modifiee": (
         "Cette note a été modifiée entre-temps — dans l'application, sur le "
@@ -321,11 +296,6 @@ _DELETE_ERRORS = {
     "erreur": "La note n'a pas pu être supprimée. Veuillez réessayer.",
 }
 
-# A refused pin comes back to the note with this closed code (the refusals
-# lot, 2026-11-06) — it used to go to the list without a word, and htmx got
-# a 422 fragment it never swaps. One sentence for every refusal, and true
-# whatever happened: a write whose answer was lost may have landed, so it
-# never says « rien n'a changé » — the page, re-read, shows the state.
 _PIN_ERRORS = {
     "erreur": (
         "Le changement d'épinglage n'a pas pu être confirmé — vérifiez "
@@ -334,11 +304,7 @@ _PIN_ERRORS = {
 }
 
 
-# ── Impression via gabarit (kind « note », Phase H.3) ───────────────────
-
 _GABARIT_ERRORS = {
-    # The DESIGNATED note-print template (D11, lot 2A T3): no recency
-    # fallback, and a read failure is not « none designated ».
     "aucun_gabarit": (
         "Aucun gabarit « Note (impression) » n'est désigné comme actif : "
         "désignez-en un dans Gabarits."
@@ -365,11 +331,7 @@ def _gabarit_error_redirect(note_id: str, code: str) -> Response:
 @notes_bp.route("/<note_id>/gabarit-docx", methods=["POST"])
 @login_required
 def note_gabarit_docx(note_id: str) -> Response:
-    """Fill the note-print gabarit (kind « note ») from this note and stream
-    the .docx as a DIRECT download — never saved into the dossier's
-    documents (user decision 2026-08-10). Analyse notes included. The note's
-    Markdown body travels through the engine's rich hook (markdown →
-    formatted Word content)."""
+    """Stream filled note-print .docx as a direct download (never saved into dossier documents)."""
     import io as _io
 
     from flask import send_file
@@ -453,8 +415,7 @@ def note_gabarit_docx(note_id: str) -> Response:
         )
         return _gabarit_error_redirect(note_id, "erreur")
 
-    # Filename: "{ref} - YYYY-MM-DD - {titre}" — deliberately NOT
-    # projet_document_name (its « Projet » prefix is wrong for a note print).
+    # Filename uses "{ref} - YYYY-MM-DD - {title}" rather than projet_document_name.
     reference = note.get("dossier_file_number", "") or "Note"
     display = " - ".join(
         p
@@ -507,12 +468,7 @@ def note_edit(note_id: str) -> str:
 @notes_bp.route("/<note_id>", methods=["POST"])
 @login_required
 def note_update(note_id: str) -> str:
-    """Handle edit form submission."""
-    # STRICT (review of the finitions, sync-4): the fail-open read answered a
-    # blip with « no note », and the route redirected to the list — the
-    # lawyer's edit DISCARDED without a word. A read that failed re-renders
-    # the form with the submitted text and the refusal (the task / hearing
-    # routes' shape); only a note the store SAID is absent goes to the list.
+    """Handle edit form submission (strict pre-read preserves submitted edits on read failure)."""
     try:
         existing_note = get_note_strict(note_id)
         read_errors: list[str] = []
@@ -526,13 +482,7 @@ def note_update(note_id: str) -> str:
     link_errors = read_errors + link_errors
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
 
-    # The « Théorie de la cause » note is bound to its dossier: the form
-    # locks the picker, so a differing dossier_id can only come from a
-    # hand-crafted POST. Moving (or clearing) it would break the
-    # one-analyse-per-dossier invariant and strand the lawyer's analysis
-    # where no app view lists it. Since lot 1a (L3) the MODEL refuses it on
-    # every path (the DAV PUT included); this guard is kept, with the
-    # model's very words, as belt and braces.
+    # Belt-and-braces guard matching model lock keeping analyse notes bound to their dossier.
     if not link_errors and existing_note.get("is_analyse") and (
         (data.get("dossier_id") or "")
         != (existing_note.get("dossier_id") or "")
@@ -588,22 +538,13 @@ def note_update(note_id: str) -> str:
         )
         return render_template("notes/form.html", **ctx)
 
-    # Note moved between collections (dossier <-> dossier, or to/from
-    # « Général »)? Deletions travel ONLY via tombstones — without one the
-    # old collection's DavX5 copy survives forever (sync-collection reports
-    # live members + tombstones; an unmentioned href reads as "unchanged"),
-    # and the new collection drops any stale tombstone so one REPORT never
-    # calls the note both live and deleted. The order lives in dav.sync
-    # (relocation_plan); tests/test_mcp_dav_resync.py pins that it is this
-    # route's former hand-written block, call for call.
+    # Tombstone old collection and clear target tombstone when dossier moves.
     relocate_resource(
         note_id,
         old_dossier_id=existing_note.get("dossier_id"),
         new_dossier_id=note.get("dossier_id"),
     )
 
-    # Return to the note itself after saving; thread the return_to (validated
-    # where it was read) for the detail view's « Retour » link.
     return redirect_after_post(url_for(
         "notes.note_detail", note_id=note_id, return_to=return_to or None
     ))
@@ -616,29 +557,19 @@ def note_update(note_id: str) -> str:
 @login_required
 def note_delete(note_id: str) -> str:
     """Delete a note and redirect to the list (or back to the caller)."""
-    # Validated ONCE, here: a hostile value is one redirect_rejected line,
-    # whichever branch below uses it.
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
 
-    # The collection to tombstone comes from the document the MODEL read and
-    # deleted (finitions, sync-4) — never from a separate fail-open
-    # pre-read, whose blip tombstoned « Général » and left the note on the
-    # phone for good.
+    # Derive DAV collection from deleted_out rather than a fail-open pre-read.
     existing_note: dict = {}
     success, error = delete_note(note_id, deleted_out=existing_note)
     dossier_id = existing_note.get("dossier_id")
 
     if success:
-        # Tombstone BEFORE bumping: the bump makes DavX5 re-sync, and the
-        # sync report announces deletions only through tombstones — a bare
-        # bump leaves the deleted note on the phone forever (mirrors
-        # routes/tasks.py task_delete; was the note-delete gap the Analyse
-        # init→delete→re-init cycle made visible).
+        # Tombstone before bumping CTag so sync-collection reports the deletion.
         scope = collection_for(dossier_id)
         record_tombstone(scope, note_id)
         bump_ctag(scope)
-        # Append-only deletion trail (PA-G06) — the snapshot keeps the
-        # title only, never the note's content.
+        # Keep title only in deletion audit trail (never note content).
         record_deletion(
             "note", note_id,
             dossier_id=dossier_id or "",
@@ -648,10 +579,6 @@ def note_delete(note_id: str) -> str:
 
     target = return_to or url_for("notes.note_list")
     if not success and error != "Note introuvable.":
-        # A refused delete goes BACK to the note with a banner. It used to
-        # return silently to the list, the note still standing; and since
-        # lot 1a (L3) the théorie de la cause can refuse a delete that races
-        # an edit (the snapshot must be of what disappears).
         target = url_for(
             "notes.note_detail", note_id=note_id,
             suppression_erreur=(
@@ -738,19 +665,7 @@ def export_pdf_route() -> Response:
 @notes_bp.route("/<note_id>/pin", methods=["POST"])
 @login_required
 def note_pin(note_id: str) -> str:
-    """Pin or unpin a note, as the clicked button asked.
-
-    The button posts ``pinned`` = ``1``/``0`` — the state it was rendered
-    to reach — so a stale page asking for what is already true writes
-    nothing and bumps no CTag. A page rendered before the field existed
-    posts nothing and gets the old flip (``toggle_pin``).
-
-    Every outcome lands on the note (the only page with the button): a
-    refusal with the closed code ``epinglage_erreur`` (the notes
-    convention), where it used to send the lawyer to the list without a
-    word and htmx a 422 fragment. A note the page then cannot read — gone
-    meanwhile — goes on to the list, quietly.
-    """
+    """Set note pin state (``pinned`` = ``1``/``0``) or fall back to toggle."""
     raw = request.form.get("pinned")
     if raw is None:
         note, errors, changed = toggle_pin(note_id)

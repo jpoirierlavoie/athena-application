@@ -19,8 +19,7 @@
 {% if erreur %}
 <div class="text-red-600 text-sm mb-4 wrap-anywhere">{{ erreur }}</div>
 {% endif %}
-{# ── Son pendant affirmatif : une suppression destructive dit ce qui a
-   disparu, sinon elle ne laisse aucune trace à l'écran. #}
+{# Confirmation de suppression destructive (se dissipe à la navigation). #}
 {% if message %}
 <div class="text-gray-600 text-sm mb-4 wrap-anywhere">{{ message }}</div>
 {% endif %}
@@ -91,9 +90,7 @@
     </form>
   </template>
   <template x-if="!creating">
-    {# Racine unique obligatoire pour x-if — le bouton et le lien zip
-       partagent l'enveloppe. À la racine du dossier, le zip couvre tout
-       le dossier ; dans un sous-dossier, ce sous-arbre. #}
+    {# Enveloppe unique requise par x-if. #}
     <div class="flex items-center gap-2">
       <button @click="creating = true"
               class="inline-flex items-center gap-1.5 min-h-[44px] px-2 text-xs font-medium text-gray-500 hover:text-gray-700 rounded-lg hover:bg-gray-50">
@@ -111,16 +108,13 @@
 </div>
 {% endif %}
 
-{# ── La liste de tous les documents, lue page par page (2026-11-12) : un
-   document sans date de création échappe à ce tri — on le dit, au lieu de
-   le perdre en silence (models.document.count_documents_unordered). #}
+{# Signale les documents sans date de création omis par ce tri (count_documents_unordered). #}
 {% if sans_date %}
 <div class="text-gray-600 text-sm mb-4 wrap-anywhere">{% if sans_date == 1 %}1 document sans date de création n'apparaît pas dans ce classement — le tri « Nom » le montre.{% else %}{{ sans_date }} documents sans date de création n'apparaissent pas dans ce classement — le tri « Nom » les montre.{% endif %}</div>
 {% endif %}
 
 {# ── Content: folders then documents ──────────────────────── #}
-{# Une lecture échouée n'est jamais « aucun document » : la page le dit, à
-   200 (htmx n'échange que les réponses 2xx), et offre de réessayer. #}
+{# Lecture échouée : réponse 200 explicite (HTMX n'échange que les 2xx). #}
 {% if lecture_impossible %}
 <div class="flex flex-col items-center justify-center py-16 text-center" role="alert">
   {{ ms('error', 48, 'text-gray-300 mb-4') }}
@@ -167,9 +161,7 @@
             @keydown.escape="renaming = false">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="dossier_id" value="{{ dossier_id }}">
-        {# La version affichée (lot 2A, T2) : un renommage posé sur une page
-           périmée est refusé plutôt que d'écraser un changement fait
-           ailleurs — dans un autre onglet ou par le connecteur. #}
+        {# Concurrence optimiste sur le renommage. #}
         <input type="hidden" name="expected_etag" value="{{ f.etag or '' }}">
         <div class="w-10 h-10 rounded-lg bg-amber-50 flex items-center justify-center flex-shrink-0">
           {{ ms('folder_open', 20, 'text-amber-500') }}
@@ -204,13 +196,7 @@
              @click.outside="menuOpen = false"
              x-cloak
              class="absolute right-0 top-8 bg-white rounded-xl shadow-xl border border-gray-200 py-1 w-40 z-20">
-          {# Les sept dossiers de l'application — Mandat, Factures,
-             Déboursés, Interne, Projets, Autres, Reçus du portail —, trouvés
-             par leur rôle où qu'ils soient dans l'arborescence (plus
-             seulement à la racine) : ni renommage ni déplacement — le
-             modèle les refuse, le menu ne les propose pas. _system est jugé
-             sur TOUS les dossiers de classement du dossier
-             (routes/documents._attach_folder_counts). #}
+          {# Les dossiers système (_system) refusent le renommage et le déplacement. #}
           {% if not f._system %}
           <button @click="menuOpen = false; renaming = true"
                   class="block w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
@@ -228,18 +214,7 @@
           </button>
         </div>
 
-        {# Delete confirmation — le contenu se DÉPLACE ou se SUPPRIME, et le
-           juriste tranche. Le décompte porte sur TOUT le sous-arbre : c'est
-           le seul garde-fou avant une suppression irréversible (les octets
-           partent de GCS ; le registre des suppressions ne garde que les
-           titres). DEUX formulaires distincts plutôt que deux boutons
-           « name= » dans un seul : le repli sans JS reste exact et rien ne
-           dépend de l'inclusion du bouton soumetteur par HTMX. Chacun
-           RENVOIE le décompte annoncé (lot 2A, T2) et l'empreinte des
-           éléments annoncés (revue de T2 — un fichier sorti et un autre
-           entré laissent le décompte intact) : si le sous-arbre a changé
-           depuis — un fichier glissé dedans par le connecteur —, la
-           suppression est refusée et rien n'est touché. #}
+        {# Deux formulaires (déplacer vs supprimer) renvoyant décomptes et empreinte du sous-arbre pour éviter les courses. #}
         {% set nb_fichiers = f._subtree_documents or 0 %}
         {% set nb_sous_dossiers = f._subtree_folders or 0 %}
         <div x-show="deleteOpen"

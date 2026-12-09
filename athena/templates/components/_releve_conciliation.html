@@ -1,22 +1,7 @@
-{# The bank statement a reconciliation rests on (2026-11-10) — included by
-   both worksheets (trust/ and administration/reconciliation_worksheet.html),
-   composed by routes/_releve_conciliation.worksheet_view: every state comes
-   from models/releve_conciliation's predicates, never decided here.
-
-   A brouillon attaches, replaces or removes it; completing requires it; a
-   complétée without one takes it (the catch-up, « Relevés manquants »),
-   and a statement joined to a complétée is FROZEN — art. 32 of the
-   Règlement sur la comptabilité: kept as is, never replaced or removed.
-
-   The upload is the script's: browser → GCS directly (App Engine caps a
-   request at 32 MB), through the two JSON endpoints, one file. Server data
-   reaches the script only through the JSON block (CSP: no inline handler,
-   no server value in the script). « Retirer » is a plain POST in two steps;
-   « Consulter » a GET that redirects to a 15-minute signed URL. #}
+{# Relevé de conciliation (art. 32 du Règlement sur la comptabilité : figé une fois joint à une conciliation complétée). #}
 <section id="releve" class="bg-white rounded-xl border border-gray-200 p-4 mb-4 text-sm">
   <div class="flex items-center justify-between gap-3">
-    {# « carte » : la variable de la feuille d'administration (une carte de
-       crédit) ; la feuille du fidéicommis n'en a pas — relevé bancaire. #}
+    {# « carte » distingue les feuilles d'administration (carte de crédit) du fidéicommis. #}
     <h2 class="text-sm font-semibold text-gray-900">Relevé{% if carte %} de la carte{% else %} bancaire{% endif %}</h2>
     {% if releve.fige %}
     <span class="text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-700">Figé</span>
@@ -62,12 +47,9 @@
   {% if releve.peut_joindre %}
   <script type="application/json" id="releve-conciliation-config">{{ releve.config|tojson }}</script>
   <div class="mt-3" x-data="releveConciliation()">
-    {# The token the two JSON endpoints check (X-CSRFToken) — it CARRIES its
-       value: the test apps run without CSRFProtect, so an empty token
-       would pass every test and refuse every upload in production. #}
+    {# Valeur CSRF requise pour les appels JSON (les tests sans CSRFProtect ne verraient pas un champ vide). #}
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" x-ref="csrf">
-    {# The input is sr-only: its keyboard focus shows on the label (a border
-       colour bound to it, both colours already compiled). #}
+    {# L'input sr-only reporte son focus clavier sur le label. #}
     <label class="flex items-center justify-center gap-2 w-full px-4 py-3 text-sm font-medium text-gray-700 bg-white border-2 border-dashed rounded-xl cursor-pointer"
            :class="focusAjout ? 'border-indigo-600' : 'border-gray-300 hover:border-gray-400'">
       {{ ms('upload', 20) }}
@@ -82,8 +64,7 @@
              @change="choisir($event)">
     </label>
     <p class="text-xs text-gray-500 mt-2">{{ releve.consignes }}</p>
-    {# Once an outcome was « incertain », its sentence stays (reload before
-       restarting or completing), whatever a later attempt answers. #}
+    {# Un résultat incertain persiste à l'écran jusqu'au rechargement de la page. #}
     <p x-show="incertain && !(fichier && fichier.statut === 'incertain')" x-cloak class="mt-2 text-xs text-amber-700" x-text="incertainTexte"></p>
     <div aria-live="polite">
       <template x-if="fichier">
@@ -94,8 +75,7 @@
              :class="fichier.statut === 'rejeté' ? 'text-red-600' : (fichier.statut === 'joint' ? 'text-green-700' : (fichier.statut === 'incertain' ? 'text-amber-700' : 'text-gray-500'))"
              :aria-hidden="fichier.statut === 'en cours'"
              x-text="etiquette(fichier)"></p>
-          {# The catch-up FREEZES what it attaches: the chosen file is shown,
-             and attached only on an explicit « Joindre et figer ». #}
+          {# Confirmation explicite avant de figer le relevé en rattrapage. #}
           <div x-show="fichier.statut === 'à confirmer'" class="flex flex-wrap items-center gap-2 mt-2">
             <button type="button" @click="confirmerEnvoi()"
                     class="inline-flex items-center px-4 py-3 text-sm font-medium text-white bg-gray-900 rounded-lg hover:bg-gray-800">Joindre et figer</button>

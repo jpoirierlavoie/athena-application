@@ -1,17 +1,11 @@
-{#- Le contenu de #radiations-rows (lot 3c) : la page entière l'inclut, et la
-    barre de pagination (htmx) le remplace. Tout ce qui dépend de la période
-    y vit — l'en-tête, les totaux, les liens d'exportation, les rangées —,
-    si bien qu'aucun élément hors de la cible ne périme (règle 8). Lot 4b :
-    les avis d'intérêts y viendront en rangées de mémoire, hors des
-    totaux ; aucun n'est simulé ici. -#}
+{#- Contenu de #radiations-rows (en-tête, totaux, exports et rangées regroupés pour l'échange HTMX, Règle 8). -#}
 <div class="mb-4">
   <p class="text-sm text-gray-900">{{ heading.period_label }} — {{ heading.span }}</p>
   <p class="text-xs text-gray-500 mt-1">{{ heading.as_of_line }}</p>
 </div>
 
 {% if journal.unavailable %}
-{#- Une lecture manquée ou tronquée n'est jamais un journal vide : la raison,
-    et aucun total, aucune rangée, aucune exportation. -#}
+{#- Lecture échouée/tronquée : jamais affichée comme un journal vide. -#}
 <p role="alert" class="px-4 py-3 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">Journal indisponible — {{ journal.unavailable }}</p>
 {% else %}
 <div class="bg-white rounded-xl border border-gray-200 p-4 mb-4">
@@ -52,8 +46,7 @@
 <div class="bg-white rounded-xl border border-gray-200 overflow-x-auto">
   <table class="min-w-full text-sm">
     <thead>
-      {#- La bande au-dessus des colonnes : le côté de l'écriture de chaque
-          colonne d'argent (fs.JOURNAL_COLUMNS, regroupé par la route). -#}
+      {#- En-tête de groupe (côté comptable de chaque colonne d'argent). -#}
       <tr class="text-xs text-gray-500">
         {% for side, span in band %}
         {% if side %}
@@ -72,8 +65,7 @@
       </tr>
     </thead>
     <tbody class="divide-y divide-gray-100">
-      {#- Les plus récentes d'abord ; une annulation passe l'écriture
-          inverse, ses montants en négatif. -#}
+      {#- Ordre décroissant ; les annulations portent des montants négatifs. -#}
       {% for r in rows %}
       <tr>
         {% for key, label, side in columns %}

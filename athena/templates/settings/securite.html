@@ -2,13 +2,7 @@
 {% block title %}Sécurité — Pallas Athena{% endblock %}
 
 {% block content %}
-{# L'INVARIANT de cette page : aucun contrôle ne réduit les façons de se
-   connecter sans que le juriste ait DÉMONTRÉ, dans la même visite, contre
-   Google, par un vrai SMS, qu'une autre façon fonctionne encore. Le
-   déverrouillage n'est donc pas une formalité : c'est la preuve de
-   récupérabilité. Et la page ne peut que REFUSER de créer un verrouillage,
-   jamais en réparer un — à zéro facteur, `@login_required` ne laisse plus
-   personne revenir ici. #}
+{# Invariant : toute réduction de facteur exige un déverrouillage préalable par mot de passe + SMS ; refuse tout verrouillage à 0 facteur. #}
 <div class="max-w-2xl mx-auto px-4 py-6">
 
   <h1 class="text-lg font-semibold text-gray-900 mb-6">Paramètres</h1>
@@ -37,10 +31,7 @@
       </button>
     </div>
 
-    {# JAMAIS « aucun facteur » : l'état Firebase de ce navigateur vit dans
-       son propre IndexedDB, indépendamment du témoin Flask. Confondre les
-       deux invite à « activer » une vérification déjà en place, et rend
-       l'état d'alarme indiscernable du cas bénin. #}
+    {# L'absence d'état Firebase local (IndexedDB) ne signifie pas absence de MFA. #}
     <div x-show="vue === 'sans_etat_firebase'" x-cloak
          class="bg-amber-50 border border-amber-200 rounded-xl p-5 mb-4">
       <h2 class="text-sm font-semibold text-amber-900 mb-1">Reconnexion nécessaire</h2>
@@ -50,10 +41,7 @@
         Cela n'indique <strong>pas</strong> que la vérification en deux étapes
         est désactivée.
       </p>
-      {# Un lien vers /auth/login rebondirait au tableau de bord (la route
-         redirige quand la session est valide) et le bouton paraîtrait cassé :
-         la seule façon d'atteindre la page de connexion est de vider la
-         session d'abord. #}
+      {# Déconnecte d'abord la session Flask pour éviter le rebond vers le tableau de bord. #}
       <form method="post" action="/auth/logout" class="mt-3">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button type="submit"
@@ -108,11 +96,7 @@
           Aucun numéro enregistré.
         </p>
 
-        {# Le numéro est montré EN ENTIER. Masquer sur la seule page dont le
-           travail est de répondre « est-ce l'ancien ou le nouveau ? » nuit
-           activement, et le choix de celui à retirer deviendrait une
-           devinette. La page est derrière la session ET une connexion MFA
-           complète. #}
+        {# Numéros complets (page protégée session + MFA) pour distinguer l'ancien du nouveau. #}
         <template x-for="(f, i) in facteurs" :key="f.uid || i">
           <div class="flex items-center justify-between py-2 border-b border-gray-100">
             <div>
@@ -125,11 +109,7 @@
               </p>
             </div>
             <div>
-              {# La garde vit DANS la fonction, pas seulement dans
-                 `:disabled` — les outils de développement réactivent
-                 n'importe quel bouton. Le libellé dit la raison : une
-                 absence ressemble à un bogue et envoie chercher dans la
-                 console Google. #}
+              {# Garde réelle dans confirmerRetrait() ; :title explique le blocage du dernier facteur. #}
               <button type="button" @click="confirmerRetrait(i)"
                       :disabled="!peutRetirer"
                       :title="peutRetirer ? '' : 'Le dernier facteur ne peut pas être retiré : votre prochaine connexion serait refusée. Ajoutez d\'abord un autre numéro.'"
@@ -169,10 +149,7 @@
         </p>
 
         <div x-show="etape === 'mot_de_passe'">
-          {# method="post" sans action : si Alpine ne charge pas,
-             `@submit.prevent` ne se lie jamais et l'envoi par défaut part —
-             en GET, le mot de passe atterrirait dans la barre d'adresse,
-             l'historique et chaque journal d'accès. #}
+          {# method="post" pour éviter toute fuite du mot de passe en GET si Alpine ne se lie pas. #}
           <form method="post" @submit.prevent="deverrouiller()">
             <input type="text" name="username" autocomplete="username"
                    value="{{ compte_courriel }}" readonly
@@ -285,9 +262,7 @@
             </button>
           </div>
 
-          {# L'écho du numéro AVANT d'envoyer : `mfa_setup.html` préfixait
-             « +1 » à ce qui était tapé, donc 9 ou 11 chiffres produisaient
-             en silence un numéro faux ou invalide. #}
+          {# Écho du numéro formaté avant envoi SMS. #}
           <div x-show="etapeAjout === 'echo'" x-cloak>
             <p class="text-sm text-gray-700 mb-3">
               Un code sera envoyé au <strong x-text="numeroFormate"></strong>.
@@ -376,10 +351,7 @@
     </div>
   </div>
 
-  {# ── Marche à suivre en cas de verrouillage ───────────────────────
-       STATIQUE et SANS directive Alpine, à dessein : elle doit se lire même
-       quand le SDK n'a pas démarré et que tous les panneaux ci-dessus sont
-       bloqués. C'est sans doute l'élément le plus utile de la page. #}
+  {# ── Marche à suivre en cas de verrouillage (statique, sans Alpine) ─ #}
   <div class="bg-gray-50 border border-gray-200 rounded-xl p-5 mt-6">
     <h2 class="text-sm font-semibold text-gray-900 mb-2">Si vous n'arrivez plus à vous connecter</h2>
     <ol class="text-sm text-gray-700 space-y-2 list-decimal list-inside">
@@ -404,20 +376,13 @@
     </ol>
   </div>
 
-  {# UN SEUL conteneur reCAPTCHA, au niveau supérieur et HORS de tout
-     `x-show` : un reCAPTCHA invisible dans un sous-arbre `display:none` ne
-     peut pas afficher de défi quand Google décide d'en escalader un, et
-     `verifyPhoneNumber` reste alors bloqué sans erreur ni rejet. #}
+  {# Conteneur reCAPTCHA hors de tout x-show (escalade invisible bloquée si display:none). #}
   <div id="parametres-recaptcha"></div>
 </div>
 {% endblock %}
 
 {% block page_scripts %}
-{# SDK d'auth SEULEMENT. Ne JAMAIS charger firebase-app-compat ici : une
-   seconde évaluation créerait une instance de module indépendante, dont
-   `firebase.apps` est vide, et l'instance App Check activée par
-   appcheck-boot deviendrait orpheline — les requêtes htmx perdraient
-   silencieusement leur en-tête X-Firebase-AppCheck. #}
+{# SDK d'auth seul (ne jamais recharger firebase-app-compat ici, sinon App Check devient orphelin). #}
 <script src="{{ url_for('static', filename='vendor/firebase-auth-compat-10.12.2.js') }}"></script>
 
 <script nonce="{{ csp_nonce }}">

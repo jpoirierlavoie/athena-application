@@ -1,10 +1,4 @@
-"""CardDAV server — RFC 6352 endpoints for contacts (parties).
-
-Endpoints
----------
-/dav/addressbook/                   Address-book collection
-/dav/addressbook/<partie_id>.vcf    Individual contact resource
-"""
+"""CardDAV server (RFC 6352) for ``parties`` at ``/dav/addressbook/``."""
 
 import logging
 import xml.etree.ElementTree as ET
@@ -58,13 +52,11 @@ carddav_bp = Blueprint("carddav", __name__)
 
 COLLECTION_NAME = "parties"
 
-# A phone card naming a role the address book never carries (2026-11-11).
 SUPPLIER_FROM_PHONE_REFUSED = (
     "Un fournisseur s'inscrit dans Athena, jamais depuis le téléphone."
 )
 
-# What DavX5 shows in its collection list. Short on purpose — the label
-# is truncated mid-word there and in the Android contacts account.
+# Kept short because DavX5 truncates long collection labels.
 ADDRESSBOOK_DISPLAY_NAME = "Clients et parties impliqués"
 COLLECTION_PATH = "/dav/addressbook/"
 
@@ -76,12 +68,7 @@ class _ReadUnavailable(Exception):
 
 
 def _unavailable(operation: str, check: str) -> Response:
-    """503 + ``Retry-After`` — the address book, or its tombstones, could not
-    be read (finitions, sync-1). Never the EMPTY 207 the fail-open
-    ``list_parties`` produced: a PROPFIND-based sync deletes every local card
-    the server did not list, and a sync-collection answer carries the new
-    token, moving the client past changes it never received. DavX5 keeps
-    its contacts and retries."""
+    """Return 503 + Retry-After on failed reads so DavX5 keeps contacts and retries."""
     log_dav_operation(operation, "addressbook", status_code=503,
                       reason="lecture_indisponible", check=check)
     resp = Response("Service Unavailable", status=503)
@@ -90,18 +77,10 @@ def _unavailable(operation: str, check: str) -> Response:
 
 
 def _contact(partie_id: str) -> dict | None:
-    """One contact, STRICT (finitions, sync-3) — ``None`` only when the store
-    answered « absent »; a failed read raises :class:`_ReadUnavailable`.
-    The fail-open ``get_partie`` it replaces turned a blip into a 404 on
-    GET / multiget / DELETE (« deleted » to the client — on DELETE it drops
-    its copy while the contact stays) and, on a phone EDIT sent with
-    If-Match, into a 412 « conflict ». A name the store itself refuses can
-    hold no contact: its failed read is « absent ».
+    """Strict contact read; returns None when absent or excluded by ``in_address_book()``.
 
-    A contact the address book does not carry (a supplier,
-    ``utils/contact_roles.in_address_book``) is « absent » too: GET,
-    multiget and PROPFIND answer 404 — the tombstone's own answer — and a
-    phone DELETE of a stale copy never reaches the contact."""
+    Invalid resource IDs return None rather than raising ``_ReadUnavailable``.
+    """
     try:
         partie = get_partie_strict(partie_id)
     except Exception as exc:
@@ -113,11 +92,7 @@ def _contact(partie_id: str) -> dict | None:
 
 
 def _address_book() -> tuple[list[dict], list[str]]:
-    """The address book's members, and the ids of the contacts it leaves out
-    (the suppliers, ``utils/contact_roles.in_address_book``) — ONE strict
-    read, raising :class:`_ReadUnavailable` on a failed one (the traceback
-    logged). Suppliers are never members: the lawyer's decision of
-    2026-11-11 keeps them off the phone."""
+    """Return ``(address_book_members, excluded_ids)`` via one strict read; raises :class:`_ReadUnavailable` on error."""
     try:
         with firestore_span("query", COLLECTION_NAME):
             contacts = list_parties_strict()
@@ -134,8 +109,6 @@ def _members() -> list[dict]:
     return _address_book()[0]
 
 
-# ── OPTIONS ────────────────────────────────────────────────────────────────
-
 @carddav_bp.route("/dav/addressbook/", methods=["OPTIONS"])
 @carddav_bp.route("/dav/addressbook/<partie_id>.vcf", methods=["OPTIONS"])
 @dav_auth_required
@@ -145,8 +118,6 @@ def options(partie_id: str = None) -> Response:
     resp.headers["DAV"] = "1, 2, 3, addressbook"
     return resp
 
-
-# ── PROPFIND ───────────────────────────────────────────────────────────────
 
 @carddav_bp.route("/dav/addressbook/", methods=["PROPFIND"])
 @dav_auth_required
@@ -165,10 +136,8 @@ def propfind_collection() -> Response:
         return Response(_PAYLOAD_TOO_LARGE, status=413)
     multistatus = make_multistatus()
 
-    # Collection response (always included)
     _add_collection_response(multistatus, body)
 
-    # Depth:1 — include individual resources
     if depth == "1":
         try:
             parties = _members()
@@ -210,13 +179,11 @@ def _add_collection_response(
     resp = add_response(multistatus, COLLECTION_PATH)
     prop = add_propstat(resp)
 
-    # resourcetype
     if propfind_requests_prop(body, dav_tag("resourcetype")):
         rt = ET.SubElement(prop, dav_tag("resourcetype"))
         ET.SubElement(rt, dav_tag("collection"))
         ET.SubElement(rt, carddav_tag("addressbook"))
 
-    # displayname
     if propfind_requests_prop(body, dav_tag("displayname")):
         ET.SubElement(prop, dav_tag("displayname")).text = (
             "Pallas Athena \u2014 Clients"
@@ -232,7 +199,6 @@ def _add_collection_response(
         if want_sync:
             ET.SubElement(prop, dav_tag("sync-token")).text = f"data:,{ctag}"
 
-    # supported-report-set
     if propfind_requests_prop(body, dav_tag("supported-report-set")):
         srs = ET.SubElement(prop, dav_tag("supported-report-set"))
         sr = ET.SubElement(srs, dav_tag("supported-report"))
@@ -259,21 +225,17 @@ def _add_resource_response(
     resp = add_response(multistatus, href)
     prop = add_propstat(resp)
 
-    # getetag
     if propfind_requests_prop(body, dav_tag("getetag")):
         ET.SubElement(prop, dav_tag("getetag")).text = f'"{partie.get("etag", "")}"'
 
-    # getcontenttype
     if propfind_requests_prop(body, dav_tag("getcontenttype")):
         ET.SubElement(prop, dav_tag("getcontenttype")).text = (
             "text/vcard; charset=utf-8"
         )
 
-    # resourcetype (empty for non-collection resources)
     if propfind_requests_prop(body, dav_tag("resourcetype")):
         ET.SubElement(prop, dav_tag("resourcetype"))
 
-    # address-data (only when explicitly requested)
     if body is not None and propfind_requests_prop(
         body, carddav_tag("address-data")
     ):
@@ -281,8 +243,6 @@ def _add_resource_response(
             partie_to_vcard(partie)
         )
 
-
-# ── REPORT ─────────────────────────────────────────────────────────────────
 
 @carddav_bp.route("/dav/addressbook/", methods=["REPORT"])
 @dav_auth_required
@@ -294,7 +254,6 @@ def report_collection() -> Response:
     if body_root is None:
         return Response("Bad Request", status=400)
 
-    # Detect report type
     local = body_root.tag.split("}")[-1] if "}" in body_root.tag else body_root.tag
 
     if local == "sync-collection":
@@ -309,7 +268,6 @@ def report_collection() -> Response:
 
 def _handle_sync_collection(body_root: ET.Element) -> Response:
     """Handle DAV:sync-collection REPORT."""
-    # Extract client's sync-token
     token_el = body_root.find(dav_tag("sync-token"))
     client_token = ""
     if token_el is not None and token_el.text:
@@ -319,7 +277,6 @@ def _handle_sync_collection(body_root: ET.Element) -> Response:
     current_token = get_sync_token(COLLECTION_NAME)
 
     if not client_token or client_token != current_token:
-        # Full sync — return all current resources
         try:
             parties, left_out = _address_book()
         except _ReadUnavailable:
@@ -331,11 +288,7 @@ def _handle_sync_collection(body_root: ET.Element) -> Response:
             prop = add_propstat(resp)
             ET.SubElement(prop, dav_tag("getetag")).text = f'"{partie.get("etag", "")}"'
 
-        # Report tombstones (deleted resources) — never for live resources,
-        # or the same href would get both a 200 propstat and a 404 status
-        # (RFC 6578 violation).
-        # STRICT: this answer carries the CURRENT token — a deletion a failed
-        # read omitted would be skipped by this client for good.
+        # Omit tombstones for live IDs (RFC 6578); fail closed on tombstone read error.
         try:
             tombstones = get_tombstones_strict(COLLECTION_NAME)
         except Exception:
@@ -352,12 +305,7 @@ def _handle_sync_collection(body_root: ET.Element) -> Response:
                 404,
                 "Not Found",
             )
-        # The contacts the address book leaves out (the suppliers) are
-        # reported deleted at EVERY full sync, from the same read: whatever
-        # became of a supplier's tombstone — the door's commit failed after
-        # the contact's own, or the tombstone was pruned after
-        # TOMBSTONE_TTL_DAYS — a phone still holding its card drops it. A
-        # resource that merely stops being listed stays on the phone.
+        # Report excluded contacts (suppliers) as 404 on every full sync so phones drop stale cards.
         for partie_id in left_out:
             if partie_id in live_ids or partie_id in reported:
                 continue
@@ -368,7 +316,6 @@ def _handle_sync_collection(body_root: ET.Element) -> Response:
                 "Not Found",
             )
 
-    # Include current sync-token
     ET.SubElement(multistatus, dav_tag("sync-token")).text = (
         f"data:,{current_token}"
     )
@@ -383,7 +330,6 @@ def _handle_multiget(body_root: ET.Element) -> Response:
 
     for href_el in body_root.findall(dav_tag("href")):
         href = href_el.text or ""
-        # Extract partie_id from href
         partie_id = _extract_id_from_href(href)
         if not partie_id:
             add_status_response(multistatus, href, 404, "Not Found")
@@ -392,7 +338,7 @@ def _handle_multiget(body_root: ET.Element) -> Response:
         try:
             partie = _contact(partie_id)
         except _ReadUnavailable:
-            # One unreadable href would answer 404 — « deleted ».
+            # Fail closed so an unreadable href does not return 404 ("deleted").
             return _unavailable("report", "resource")
         if not partie:
             add_status_response(multistatus, href, 404, "Not Found")
@@ -430,8 +376,6 @@ def _handle_addressbook_query(body_root: ET.Element) -> Response:
     return Response(xml, status=207, content_type="application/xml; charset=utf-8")
 
 
-# ── GET ────────────────────────────────────────────────────────────────────
-
 @carddav_bp.route("/dav/addressbook/<partie_id>.vcf", methods=["GET"])
 @dav_auth_required
 def get_resource(partie_id: str) -> Response:
@@ -448,28 +392,20 @@ def get_resource(partie_id: str) -> Response:
     return resp
 
 
-# ── PUT ────────────────────────────────────────────────────────────────────
-
 @carddav_bp.route("/dav/addressbook/<partie_id>.vcf", methods=["PUT"])
 @dav_auth_required
 def put_resource(partie_id: str) -> Response:
-    # The URL names the resource, and a created contact is stored under that
-    # very name — so a name that can never be a document id is refused
-    # before any read (an existing contact necessarily has a valid id, so
-    # this never refuses an update).
+    # Reject invalid IDs before any read (existing contacts always have valid IDs).
     if not valid_resource_id(partie_id):
         log_dav_operation("put", "addressbook", status_code=400,
                           reason="nom_invalide")
         return Response("Bad Request — identifiant de ressource invalide.",
                         status=400)
 
-    # Conditional request handling
     if_match = request.headers.get("If-Match")
     if_none_match = request.headers.get("If-None-Match")
 
-    # STRICT: a blip answered by the fail-open read turned a phone EDIT
-    # (If-Match) into a 412 « conflict », and an edit without If-Match into
-    # the create branch, refused 412 by create().
+    # Strict read so an outage returns 503 instead of misrouting an edit to create or 412.
     try:
         existing = _contact(partie_id)
     except _ReadUnavailable:
@@ -479,17 +415,14 @@ def put_resource(partie_id: str) -> Response:
     if if_none_match == "*" and existing:
         return Response("Precondition Failed", status=412)
 
-    # If-Match: compare etag
     if if_match and existing:
         existing_etag = f'"{existing.get("etag", "")}"'
         if if_match != existing_etag:
             return Response("Precondition Failed", status=412)
 
-    # If-Match provided but resource doesn't exist
     if if_match and not existing:
         return Response("Precondition Failed", status=412)
 
-    # Parse vCard body
     vcard_str = request.get_data(as_text=True)
     if not vcard_str:
         return Response("Bad Request", status=400)
@@ -499,18 +432,11 @@ def put_resource(partie_id: str) -> Response:
     except Exception:
         return Response("Bad Request — invalid vCard", status=400)
 
-    # A card whose CATEGORIES names a role the address book never carries
-    # (« Fournisseur ») would leave the phone at the next sync: refused —
-    # a supplier is entered in Athena, never from the phone.
     if not in_address_book(data):
         return _refused(partie_id, [SUPPLIER_FROM_PHONE_REFUSED])
 
     if existing:
-        # Update. The parser hands over the card's UID: the model drops it
-        # (Rule 11 — a contact's UID never changes after creation).
-        # If the phone changed BDAY to a different yearless --MMDD than the
-        # stored birth_date, drop birth_date so the partial change takes effect;
-        # if --MMDD still matches the stored month/day, keep the stored year.
+        # Model drops UID on update (Rule 11); preserve birth_date year if yearless --MMDD matches.
         if "birth_date_mmdd" in data and "birth_date" not in data:
             existing_bday = existing.get("birth_date")
             if hasattr(existing_bday, "strftime"):
@@ -523,14 +449,11 @@ def put_resource(partie_id: str) -> Response:
         resp = Response("", status=204)
         resp.headers["ETag"] = f'"{updated.get("etag", "")}"'
     else:
-        # The URL names the new resource and the body carries its UID: the
-        # contact is stored under BOTH, or the phone's href 404s on every
-        # later GET/PUT and a duplicate with another UID syncs down.
+        # Store under both URL resource ID and body UID so subsequent GET/PUT and sync match.
         uid = data.pop("vcard_uid", None)
         created, errors = create_partie(data, dav_id=partie_id, dav_uid=uid)
         if errors == [DAV_ID_TAKEN]:
-            # create() found a contact our read did not see (a racing
-            # PUT): refused, never overwritten.
+            # Racing PUT created the contact first: refuse rather than overwrite.
             log_dav_operation("put", "addressbook", status_code=412,
                               reason="id_pris")
             return Response("Precondition Failed", status=412)
@@ -542,13 +465,10 @@ def put_resource(partie_id: str) -> Response:
             )
         if errors:
             return _refused(partie_id, errors)
-        # Resource (re)enters the collection — any stale tombstone dropped
-        # and the CTag bumped in one commit (services/carnet.py).
         apres_ecriture_contact(created)
         resp = Response("", status=201)
         resp.headers["ETag"] = f'"{created.get("etag", "")}"'
 
-    # Prefer: return=minimal
     if "return=minimal" in request.headers.get("Prefer", ""):
         resp.headers["Preference-Applied"] = "return=minimal"
 
@@ -556,19 +476,7 @@ def put_resource(partie_id: str) -> Response:
 
 
 def _refused(partie_id: str, errors: list[str]) -> Response:
-    """The answer to a vCard the model refused.
-
-    422 with the model's own French reasons in the body: « Données
-    invalides. » alone hid the cause from a ``curl`` and from any client
-    that surfaces the server's text — notably the refusal to change the
-    role or type of a contact that represents another one. The LOG carries
-    the count only: a refusal can name a contact (« Mandataire « … » »,
-    « mandataire de … »), and the redaction filter never scrubs names.
-
-    A reverse-reference check that could not RUN is not the vCard's fault:
-    503 + ``Retry-After``, so the client retries the same PUT later instead
-    of treating it as a permanent refusal.
-    """
+    """Return 422 with validation reasons (503 + Retry-After on unavailable checks); log count only (no PII)."""
     logger.warning(
         "CardDAV PUT refused for %s: %d validation error(s)",
         sanitize_log_value(partie_id), len(errors),
@@ -581,16 +489,13 @@ def _refused(partie_id: str, errors: list[str]) -> Response:
         resp.headers["Retry-After"] = "60"
         return resp
     if is_read_unavailable(errors):
-        # The model's own re-read failed (finitions, sync-3) — never the
-        # 422 a client treats as a permanent refusal of the card.
+        # Model re-read failed: return 503 so DavX5 retries instead of 422.
         return _unavailable("put", "resource")
     return Response(
         "Données invalides : " + " ".join(errors), status=422,
         content_type="text/plain; charset=utf-8",
     )
 
-
-# ── DELETE ─────────────────────────────────────────────────────────────────
 
 @carddav_bp.route("/dav/addressbook/<partie_id>.vcf", methods=["DELETE"])
 @dav_auth_required
@@ -602,7 +507,6 @@ def delete_resource(partie_id: str) -> Response:
     if not existing:
         return Response("Not Found", status=404)
 
-    # If-Match
     if_match = request.headers.get("If-Match")
     if if_match:
         existing_etag = f'"{existing.get("etag", "")}"'
@@ -614,8 +518,6 @@ def delete_resource(partie_id: str) -> Response:
         return _delete_refused(error)
 
     apres_suppression_contact(partie_id)
-    # Append-only deletion trail (PA-G06) — a phone-side contact delete
-    # must leave the same trace as a web one.
     record_deletion(
         "partie", partie_id,
         title=display_name(existing),
@@ -625,25 +527,7 @@ def delete_resource(partie_id: str) -> Response:
 
 
 def _delete_refused(error: str) -> Response:
-    """The answer to a DELETE the model refused.
-
-    Each refusal gets its own status, and the log line carries a machine
-    ``reason`` — never the text: a reference conflict NAMES the represented
-    contacts (« … mandataire de Sophie Gagnon »), and the redaction filter
-    never scrubs names. (Until the lot 0b review this path logged that text
-    at ERROR and answered 500 « Erreur serveur. » to a business refusal.)
-
-    * the contact vanished between the two reads → 404;
-    * the reference check could not RUN → 503 + ``Retry-After`` (not the
-      client's fault: the same DELETE succeeds later);
-    * the store refused the write, or its outcome could not be read back →
-      500 (``delete_partie`` already logged an ``unexpected`` ERROR with
-      the traceback);
-    * every other refusal is a CONFLICT with the contact's current state
-      (still linked to a dossier, the mandataire of another contact, or
-      holding a proof of identity) → 409 with the French reason in the
-      body.
-    """
+    """Map delete_partie refusal to 404/503/500/409; log reason code only (conflict text can name contacts)."""
     if error == PARTIE_NOT_FOUND:
         status, reason = 404, "introuvable"
     elif error == PARTIE_DELETE_CHECK_UNAVAILABLE:
@@ -661,14 +545,11 @@ def _delete_refused(error: str) -> Response:
     return resp
 
 
-# ── Helpers ────────────────────────────────────────────────────────────────
-
 def _extract_id_from_href(href: str) -> str | None:
     """Extract the resource ID from a CardDAV href like /dav/addressbook/<id>.vcf."""
     href = href.rstrip("/")
     if not href.endswith(".vcf"):
         return None
     segment = href.rsplit("/", 1)[-1]
-    # The trailing extension only: ``replace()`` removed EVERY occurrence,
-    # so a client-chosen name holding « .vcf » resolved to another id.
+    # Strip trailing extension only so client IDs containing ".vcf" are preserved.
     return segment.removesuffix(".vcf")

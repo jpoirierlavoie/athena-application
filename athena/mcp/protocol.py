@@ -1,20 +1,8 @@
-"""MCP Streamable HTTP 2026-07-28 protocol helpers & SEP-2127 server card.
+"""MCP Streamable HTTP modern protocol helpers & SEP-2127 server card.
 
-Python counterpart of ``@poirierlavoie/mcp-socle`` (#v0.7.0) for Pallas
-Athena's stateless JSON-response-mode ``/mcp`` endpoint:
-
-* Generic protocol version negotiation (``2026-07-28`` boundary, structured
-  ``-32022`` error carrying ``data.supported``);
-* Modern anti-smuggling header concordance (``MCP-Protocol-Version``,
-  ``Mcp-Method``, ``Mcp-Name`` with strict UTF-8 ``=?base64?…?=`` sentinel,
-  and ``params._meta`` version check) yielding ``-32020``;
-* Per-request ``_meta`` extraction, ``resultType: "complete"`` + cache hints
-  (``cacheScope: "private"`` on scope-filtered ``tools/list`` and
-  ``server/discover``), and ``server/discover`` payload assembly;
-* Public SEP-2127 discovery card builder (``/mcp/server-card``) carrying zero
-  secrets or client PII.
-
-Pure module: imports only stdlib and ``mcp.FIRST_MODERN_PROTOCOL_VERSION``.
+Handles version negotiation, anti-smuggling header concordance (``Mcp-Method``,
+``Mcp-Name``, ``MCP-Protocol-Version``), per-request ``_meta``/cache hints, and
+``server/discover`` / ``/mcp/server-card`` payloads. Pure module (stdlib + ``FIRST_MODERN_PROTOCOL_VERSION``).
 """
 
 from __future__ import annotations

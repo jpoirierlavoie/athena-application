@@ -1,32 +1,6 @@
-"""Routes for document templates ("gabarits") and docx generation — Phase H.
+"""Routes for document templates ("gabarits"), contract models ("modeles"), and docx generation.
 
-Lifecycle (list / upload / edit / replace / delete / download) plus the
-two-step HTMX generation popup:
-
-* ``GET /gabarits/generer`` — modal shell: template select (or fixed),
-  dossier picker (locked when launched from a dossier page), and — once a
-  template is known — the field form.
-* ``GET /gabarits/generer/champs`` — the field form partial, re-rendered
-  whenever a slot selection changes (server owns the selection state; the
-  ``set_*`` query params carry a NEW selection from a clicked search
-  result, plain params carry the current state via ``hx-include``).
-* ``POST /gabarits/generer`` — fill and either save into the dossier's
-  documents (HTMX partial response) or stream the .docx download.
-
-The guide (2026-11-11): ``GET /gabarits/aide`` shows the French guide to
-the fields, ``athena/GABARITS_PLACEHOLDERS.md`` — the one reference
-``tests/test_gabarits_placeholders_doc.py`` pins against the code —, rendered
-by the app's one Markdown pipeline; the Gabarits list opens it.
-
-Bibliothèque (2026-11-11): ``modeles_bp`` lists, at ``/modeles/``, the
-templates of kind « modele » — contract models the lawyer downloads and
-adapts by hand. Only that list lives under ``/modeles/``: a modèle is a
-``doc_templates`` record, so its page, edit, versions, download and delete
-are the ``/gabarits/<id>`` routes below. A modèle is never generated: the
-popup never offers one and its three views refuse one.
-
-Never log field values (client PII) — placeholder names, counts and IDs
-only (§11 of the Phase H spec).
+Never log field values (client PII) — placeholder names, counts, and IDs only.
 """
 
 import functools
@@ -95,29 +69,18 @@ from routes._helpers import dossier_search_fragment, is_htmx, redirect_after_pos
 from security import sanitize
 
 doc_templates_bp = Blueprint("doc_templates", __name__, url_prefix="/gabarits")
-# The Bibliothèque's « Modèles » tab — one GET list (see the module docstring).
 modeles_bp = Blueprint("modeles", __name__, url_prefix="/modeles")
 
-# A modèle is downloaded and adapted in Word, never filled: the popup's
-# three views refuse one (the connector's fill_gabarit refuses it too).
 MODELE_NOT_GENERATED = (
     "Un modèle ne se génère pas : téléchargez-le et adaptez-le dans Word."
 )
-
-# The generation logic (slots, values and their ceilings, fill, save into
-# « Projets ») lives in services/gabarits.py since lot 2A, step T4 — one
-# assembly for this popup and for the connector. What stays here is the
-# request adapter.
 
 
 _is_htmx = is_htmx
 
 
 def _champs_error(message: str) -> str:
-    """Error fragment that keeps the #gabarit-champs swap zone valid.
-
-    Returned with status 200: htmx 2.0.4's default responseHandling only
-    swaps 2xx responses, so a 422 fragment would silently never render."""
+    """Return 200 error fragment (htmx swaps 2xx only) preserving #gabarit-champs target."""
     return (
         '<div id="gabarit-champs">'
         f'<div class="text-red-600 text-sm p-3">{escape(message)}</div>'
@@ -125,9 +88,7 @@ def _champs_error(message: str) -> str:
     )
 
 
-# Where each special kind's own flow takes the fields it fills — the
-# gabarit page names them « Remplis depuis … » (lot 3d), never « à
-# compléter dans Word ». Keyed by SPECIAL_KINDS (pinned by test).
+# Flow label per SPECIAL_KINDS.
 FLOW_SOURCES_FR = {
     "note_honoraires": "la facture",
     "note_credit": "la radiation et sa facture",
@@ -147,17 +108,11 @@ def _template_context() -> dict:
 
 
 def _signer() -> str:
-    """Who acts: the signed-in lawyer's email (``auth.py`` sets
-    ``session["email"]``) — the same key the document routes read."""
     return str(session.get("email") or "")
 
 
 def _detail_redirect(template_id: str, *, message: str = "",
                      erreur: str = "") -> Response:
-    """Back to the template page with a banner. A refusal travels on a 2xx
-    page (the redirect target): htmx only swaps 2xx — it gets the 200
-    carrying ``HX-Redirect`` (``routes/_helpers.redirect_after_post``) —,
-    and every form here is a plain POST anyway."""
     params = {}
     if message:
         params["message"] = message
@@ -167,7 +122,6 @@ def _detail_redirect(template_id: str, *, message: str = "",
         "doc_templates.template_detail", template_id=template_id, **params))
 
 
-# The page a stale button was on no longer shows the template as it is.
 _ACTIVATE_STALE = (
     "Ce gabarit a été modifié depuis l'affichage de la page. Rien n'a été "
     "désigné : relisez-le ci-dessous, puis désignez-le de nouveau."
@@ -183,13 +137,7 @@ _RESTORE_STALE = (
 
 
 def _kind_from_form(form) -> str:
-    """Template kind from the upload/edit form.
-
-    Form control: a ``kind`` radio — one per ``VALID_KINDS`` value.
-    Legacy fallback: the pre-radio ``is_note_honoraires`` checkbox, so a
-    stale cached form still maps correctly. An unknown radio value falls
-    through the legacy path to « gabarit ».
-    """
+    """Read template kind radio, falling back to legacy ``is_note_honoraires`` checkbox."""
     kind = (form.get("kind") or "").strip()
     if kind in VALID_KINDS:
         return kind
@@ -217,15 +165,10 @@ def template_list() -> str:
     return render_template("gabarits/list.html", **ctx)
 
 
-# The guide ships with the service (athena/ is the deploy root); read and
-# rendered once per process — it only changes with a deploy.
 GUIDE_PATH = pathlib.Path(__file__).resolve().parent.parent / "GABARITS_PLACEHOLDERS.md"
 
 
-# A field name breaks after its dots and underscores, never mid-word, and a
-# table too wide for a phone scrolls sideways in its own box: applied to the
-# SANITIZED html, on markup this module writes (``<code>`` holds escaped
-# text only, so the pattern stays linear).
+# Linear patterns on already-sanitized ``<code>`` markup.
 _GUIDE_CODE = re.compile(r"<code>([^<]*)</code>")
 _GUIDE_BREAK = re.compile(r"([._])")
 
@@ -247,16 +190,13 @@ def _guide_html() -> str:
 @doc_templates_bp.route("/aide")
 @login_required
 def template_guide() -> str:
-    """The guide to the gabarit fields, opened from the Gabarits list."""
     return render_template("gabarits/aide.html", guide_html=_guide_html())
 
 
 @modeles_bp.route("/")
 @login_required
 def modele_list() -> str:
-    """The Bibliothèque's « Modèles » tab: the templates of kind « modele »,
-    on the Gabarits page's own template (``section``), with no category
-    filter — the gabarit categories do not sort contracts."""
+    """List contract models (``modele`` kind) without gabarit category filtering."""
     search = request.args.get("q", "").strip() or None
     templates = list_templates(search=search, kinds=(MODELE_KIND,))
     ctx = _template_context()
@@ -274,10 +214,7 @@ def modele_list() -> str:
 @doc_templates_bp.route("/new")
 @login_required
 def template_new() -> str:
-    """The upload form. ``?kind=`` preselects the type — the Modèles tab's
-    « Nouveau modèle » passes « modele », which also preselects the
-    category « Autre » (the gabarit categories do not sort contracts). An
-    unknown value is ignored: the form's own default, « Gabarit », stands."""
+    """Render upload form with optional ``?kind=`` preselection."""
     kind = request.args.get("kind", "").strip()
     prefill = None
     if kind == MODELE_KIND:
@@ -353,20 +290,12 @@ def template_create() -> Response | str:
         placeholder_count=len(template.get("placeholders", [])),
         warning_count=len(template.get("validation_warnings", [])),
     )
-    # The detail page IS the upload result: full field inventory +
-    # split-run warnings, verifiable before first use.
     return redirect_after_post(url_for(
         "doc_templates.template_detail", template_id=template["id"]))
 
 
 def _designation_context(template: dict) -> dict:
-    """What the page says about the « actif » designation (D11).
-
-    ``designated`` — this template is the one its kind uses; otherwise
-    ``designated_other`` is the template the kind uses now (``None`` when
-    none is designated) and ``designation_unreadable`` says the store
-    could not tell — never shown as « aucun n'est désigné ».
-    """
+    """Return active designation state for special template kinds."""
     kind = template.get("kind") or "gabarit"
     ctx = {
         "special": kind in SPECIAL_KINDS,
@@ -400,8 +329,7 @@ def template_detail(template_id: str) -> Response | str:
     template = get_template(template_id)
     if not template:
         return redirect(url_for("doc_templates.template_list"))
-    # Re-classify for display so the inventory is correct even for templates
-    # uploaded before this taxonomy (stored *_fields lists may be stale).
+    # Re-classify on display so stale stored field lists never mislead.
     kind = template.get("kind") or "gabarit"
     inv_fr = _classify_inventory(template.get("placeholders", []), kind)
     en_present = has_en(template)
@@ -464,9 +392,6 @@ def template_update(template_id: str) -> Response | str:
         filename = None
         file_size = None
 
-    # The version the form was rendered from (plan rule 11, D9): a save
-    # over a template another writer changed since is refused, never a
-    # silent overwrite. Absent (a page older than the field) → no check.
     submitted = edit_conflict.submitted_etag()
     update_kw = {}
     if en_stream is not None:
@@ -491,8 +416,7 @@ def template_update(template_id: str) -> Response | str:
             reread=lambda: get_template(template_id),
             compare_url=url_for(
                 "doc_templates.template_detail", template_id=template_id),
-            # A browser can never re-fill a file input: say so, rather than
-            # let « conservés ci-dessous » cover a file that is not.
+            # Browsers do not restore <input type="file"> on form re-render.
             note=("Le fichier choisi n'a pas été conservé : sélectionnez-le "
                   "de nouveau." if (file_stream is not None or en_stream is not None) else ""),
         )
@@ -519,8 +443,6 @@ def template_update(template_id: str) -> Response | str:
         )
     params = {}
     if (file_stream is not None and not file_replaced) or (en_stream is not None and not en_replaced):
-        # The same bytes as the file in force: no new version (lot 2A, T3).
-        # Said, so the lawyer does not look for a version that was not made.
         params["message"] = (
             "Le fichier envoyé est identique au fichier en vigueur : aucune "
             "nouvelle version n'a été créée."
@@ -544,19 +466,10 @@ def template_delete(template_id: str) -> Response | str:
         if is_modele(existing):
             return redirect_after_post(url_for("modeles.modele_list"))
         return redirect_after_post(url_for("doc_templates.template_list"))
-    # Failure: keep the user on the template (it still exists) rather than
-    # silently redirecting to the list as if the delete had worked. The
-    # detail page's delete is a plain POST form, which now CARRIES the
-    # refusal (T3 review): it used to redirect to the page with no word at
-    # all, so a failed delete read as a dialog that had merely closed.
-    # htmx too lands on the page and its banner (the refusals lot): the
-    # fragment it got was swapped into no target any page declares.
     return _detail_redirect(template_id, erreur=error)
 
 
-# No signed URL could be minted: the file is gone, OR the signing call
-# (IAM signBlob) failed. The two are indistinguishable here, so the message
-# names both rather than assert « introuvable » on a transient failure.
+# Signing failures and missing files are indistinguishable to the caller.
 _DOWNLOAD_FAILED = (
     "Le fichier n'a pas pu être téléchargé : il est introuvable, ou le lien "
     "de téléchargement n'a pas pu être créé. Réessayez dans un instant."
@@ -571,7 +484,6 @@ def template_download(template_id: str) -> Response | str:
         return _detail_redirect(template_id, erreur="Langue invalide.")
     url = get_signed_url(template_id, **({"lang": "en"} if lang == "en" else {}))
     if not url:
-        # Said on the page (T3 review) — it used to bounce back silently.
         return _detail_redirect(template_id, erreur=_DOWNLOAD_FAILED)
     return redirect(url)
 
@@ -579,25 +491,13 @@ def template_download(template_id: str) -> Response | str:
 @doc_templates_bp.route("/<template_id>/activer", methods=["POST"])
 @login_required
 def template_activate(template_id: str) -> Response:
-    """Désigne ce gabarit comme gabarit ACTIF de son type (D11).
-
-    Le SEUL chemin web vers ``set_active_template`` : seul le juriste
-    choisit la note d'honoraires et l'impression de note qu'impriment ses
-    documents — jamais le connecteur, jamais la récence. Le bouton porte
-    l'etag de la version affichée ; un refus voyage sur une redirection
-    vers la fiche, qui l'affiche.
-    """
+    """Designate this template as active for its special kind (lawyer-only web action)."""
     expected = edit_conflict.submitted_etag()
     template, errors = set_active_template(
         template_id, par=_signer(), expected_etag=expected
     )
     if errors:
         if concurrency.is_stale(errors):
-            # A double tap (a slow phone) sends the SAME etag twice: the
-            # first designates, the second is stale. Its answer must not
-            # tell the lawyer to designate again a template the page now
-            # shows « Actif » with no button (T3 review) — when the template
-            # IS the designation now, say that, and that nothing changed.
             current = get_template(template_id)
             if is_active(current):
                 return _detail_redirect(template_id, message=(
@@ -618,24 +518,11 @@ def template_activate(template_id: str) -> Response:
 @doc_templates_bp.route("/<template_id>/retirer-designation", methods=["POST"])
 @login_required
 def template_deactivate(template_id: str) -> Response:
-    """Retire la désignation « actif » de ce gabarit (D11, correctifs du
-    lot 2A).
-
-    Le geste inverse de « Désigner », et comme lui le SEUL chemin vers
-    ``clear_active_template`` : le connecteur ne l'atteint jamais. Avant lui,
-    un gabarit actif ne cessait de s'imprimer qu'en en désignant un autre ou
-    en le supprimant. Après lui, AUCUN gabarit du type n'est désigné et la
-    génération de ce type est refusée — la bannière le dit. Le bouton porte
-    l'etag de la version affichée ; un refus voyage sur une redirection vers
-    la fiche.
-    """
+    """Clear active designation for this template (lawyer-only web action)."""
     expected = edit_conflict.submitted_etag()
     template, errors = clear_active_template(template_id, expected_etag=expected)
     if errors:
         if concurrency.is_stale(errors):
-            # A double tap: the first withdrew, the second is stale. When
-            # the template no longer IS the designation, say that nothing
-            # changed rather than « recommencez ».
             current = get_template(template_id)
             if current and not is_active(current):
                 return _detail_redirect(template_id, message=(
@@ -660,8 +547,7 @@ def template_deactivate(template_id: str) -> Response:
 )
 @login_required
 def template_version_restore(template_id: str, version: int) -> Response:
-    """Rétablit une version antérieure du fichier — comme une NOUVELLE
-    version : l'historique ne fait que croître, rien n'est réécrit (D11)."""
+    """Restore an older version by appending a new version (history is append-only)."""
     lang = _read_lang(request.form.get("lang") or request.args.get("lang"))
     if lang is None:
         return _detail_redirect(template_id, erreur="Langue invalide.")
@@ -708,9 +594,6 @@ def template_version_download(template_id: str, version: int) -> Response:
 # ── Search endpoints (HTMX autocomplete) ────────────────────────────────
 
 def _modal_reload_url(dossier_id: str) -> str:
-    """URL a dossier result row loads: the whole modal, with the new
-    dossier applied (set_dossier_id) and the rest of the context carried
-    by hx-include of the .gabarit-ctx inputs."""
     return url_for("doc_templates.generate_modal", set_dossier_id=dossier_id)
 
 
@@ -746,10 +629,7 @@ def dossier_search() -> str:
 @doc_templates_bp.route("/partie-search")
 @login_required
 def partie_search() -> str:
-    """Autocomplete for a partie slot: rows re-render the field form.
-
-    ``?slot=`` selects which slot the clicked result fills (destinataire
-    by default; client is the spec §5 no-dossier fallback)."""
+    """Autocomplete for a partie slot (defaults to ``destinataire``)."""
     q = request.args.get("q", "").strip()
     role = request.args.get("role", "").strip() or None
     slot = request.args.get("slot", "destinataire").strip()
@@ -787,8 +667,6 @@ def partie_search() -> str:
 # ── Generation popup ────────────────────────────────────────────────────
 
 def _arg(name: str) -> str:
-    """Read a selection param: a fresh set_<name> (from a clicked search
-    result) wins over the current <name> carried by hx-include."""
     return (
         request.args.get(f"set_{name}", "").strip()
         or request.args.get(name, "").strip()
@@ -798,13 +676,7 @@ def _arg(name: str) -> str:
 def _fields_context(
     template: dict, destinataire_prefill: str = "", *, lang: str | None = None
 ) -> dict:
-    """Build the field-form context: slots, resolved values, defaults.
-
-    The popup RENDER resolves its slots LENIENTLY (``services.gabarits``):
-    the dossier picker carries the previous dossier's selection by
-    hx-include, and a selection that is not on the dossier is reset to its
-    first party — shown to the lawyer here, before anything is generated.
-    The generation POST resolves the same slots strictly and refuses."""
+    """Build field-form context with lenient slot resolution for modal display."""
     slots = gabarits.resolve_slots(
         _arg("dossier_id"),
         _arg("client_id"),
@@ -844,9 +716,6 @@ def _fields_context(
             display_name(slots.destinataire) if slots.destinataire else ""),
         "partie_role_labels": PARTIE_ROLE_LABELS,
         "slots_required": sorted(classification.slots_required),
-        # Only auto + manual fields become form inputs; passthrough
-        # placeholders (blocks, civilité, salutations, unknowns) are left in
-        # the .docx for the user to complete in Word, surfaced as a note.
         "fields": gabarits.form_fields(template, resolved, **lang_kw),
         "passthrough_fields": classification.passthrough,
         "generated": None,
@@ -859,10 +728,6 @@ def generate_modal() -> str:
     """Popup step 1 — modal shell (HTMX partial)."""
     template_id = _arg("template_id")
     template = get_template(template_id) if template_id else None
-    # A modèle (a stale « Générer », or a select rendered before its kind
-    # changed): the popup's OWN shell says why, with the gabarit select and
-    # the entry point's context kept — a bare fragment would land in the
-    # page, outside any popup, and wipe an open one.
     refusal = ""
     if is_modele(template):
         refusal, template = MODELE_NOT_GENERATED, None
@@ -878,19 +743,14 @@ def generate_modal() -> str:
         and request.args.get("switch_template") == "1"
         and not template_fixed
     ):
-        # Switching from an EN template to an FR-only template via the modal
-        # dropdown drops back to FR instead of trapping the user in a refusal.
         req_lang = "fr"
     elif template and req_lang == "en" and not has_en(template):
         refusal = "Ce gabarit n'a pas de version anglaise."
 
-    # Prefill from the entry points.
     partie_id = request.args.get("partie_id", "").strip()
     locked = request.args.get("locked", "") == "1" and bool(_arg("dossier_id"))
 
-    # The dossier context must survive template (re)selection — resolve
-    # it here too, not only inside the fields context, so the ctx hidden
-    # input keeps carrying it while no template is chosen yet.
+    # Keep dossier_id resolved before a template is selected so hx-include preserves it.
     dossier_id = _arg("dossier_id")
     dossier = get_dossier(dossier_id) if dossier_id else None
 
@@ -911,7 +771,6 @@ def generate_modal() -> str:
         "has_en": has_en(template),
     }
     if template and not refusal:
-        # A partie prefill lands in the destinataire slot (spec §9).
         explicit_lang = req_lang if request.args.get("lang") else None
         ctx.update(_fields_context(
             template, destinataire_prefill=partie_id, lang=explicit_lang
@@ -943,12 +802,7 @@ _SLOT_REASONS = frozenset({"slot_foreign", "slot_unknown", "slot_ambiguous"})
 
 def _generation_refused(template_id: str, exc: gabarits.GenerationRefused,
                         *, dossier_id: str = "") -> Response | str:
-    """Say a refused generation where the lawyer will read it.
-
-    htmx 2.0.4 only swaps 2xx, so the popup gets a 200 fragment (a 4xx
-    would never render and the button would look dead). The no-JS direct
-    download is a plain POST: it lands on the template's page with the
-    refusal in its banner — until lot 2A T4 it landed there with no word."""
+    """Return 200 error fragment for HTMX popup or banner redirect for plain POST."""
     fields = {"template_id": template_id, "reason": exc.reason}
     if dossier_id:
         fields["dossier_id"] = dossier_id
@@ -987,20 +841,13 @@ def generate() -> Response | str:
 
     dossier_id = request.form.get("dossier_id", "").strip()
     try:
-        # STRICT: a selection that is not on the dossier (a contact removed
-        # since the popup rendered, a crafted form) is refused — never
-        # swapped for the dossier's first party. A dossier that no longer
-        # resolves is refused too: an HTMX submit must never fall through to
-        # the download branch (it would swap raw .docx bytes into the page).
+        # Strict slot resolution prevents mismatched/unresolvable dossiers from falling through to download.
         slots = gabarits.resolve_slots(
             dossier_id,
             request.form.get("client_id", ""),
             request.form.get("adverse_id", ""),
             request.form.get("destinataire_id", ""),
         )
-        # The server's own auto values set each auto field's real ceiling;
-        # the values FILLED are still the submitted ones — the lawyer may
-        # have edited a prefilled value in the popup.
         resolved = gabarits.resolve_auto_values(template, slots, **lang_kw)
         submitted = {
             name: request.form.get(f"{gabarits.FIELD_PREFIX}{name}", "")
@@ -1051,7 +898,6 @@ def generate() -> Response | str:
             missing_count=missing,
         )
         if not _is_htmx():
-            # No-JS fallback: the saved document's page, not a fragment.
             return redirect(url_for("documents.document_detail", document_id=doc["id"]))
         return render_template("gabarits/_generate_fields.html", generated={
             "document_id": doc["id"],
@@ -1060,9 +906,7 @@ def generate() -> Response | str:
             "download_url": url_for("documents.document_download", document_id=doc["id"]),
         })
 
-    # No dossier: direct download. The form posts full-page in this state
-    # (target=_blank) — an HTMX submit landing here would swap raw .docx
-    # bytes into the modal, so refuse it explicitly.
+    # Refuse HTMX direct download so raw .docx bytes never swap into the modal.
     if _is_htmx():
         return _champs_error(
             "Aucun dossier sélectionné — utilisez le téléchargement direct."

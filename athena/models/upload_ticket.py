@@ -1,121 +1,25 @@
-"""Upload tickets — the connector's write-only door for external files
-(plan lot 2A, step T5; decision D4).
+"""Upload tickets — ``mcp_upload_tickets/{ticket_id}`` state machine.
 
-The lot 2 tools ``begin_upload`` / ``finalize_upload`` let Claude bring a file
-in from its code sandbox: ``begin`` opens a resumable GCS upload session (the
-one documented exception to « no signed URL in tool output »), the sandbox
-PUTs the bytes, ``finalize`` checks them and files them. This module is the
-RECORD of that exchange — ``mcp_upload_tickets/{ticket_id}`` — and its state
-machine. It holds everything bound at ``begin`` so ``finalize`` re-supplies
-nothing, and it NEVER holds the session URL: not here, not in
-``mcp_idempotency`` (``mcp.write_support``'s persist/rehydrate hooks).
+Handles resumable GCS uploads for MCP ``begin_upload`` / ``finalize_upload``
+without persisting or logging the write-only session URI.
 
-What a ticket binds at creation (never re-read from the caller afterwards):
-
-* the purpose — ``document`` (a file for a dossier) or ``gabarit`` (a
-  template file, created or replacing one);
-* the declared size and MD5 — ``finalize`` compares the uploaded object's
-  own size and MD5 against them (``hmac.compare_digest``), which is what
-  makes a leaked session URL useless for injection: any other bytes are
-  refused and deleted;
-* the metadata the document or template will carry, validated by the
-  handler at ``begin``;
-* a NEUTRAL staging object, ``staging/{uid}/mcp/{ticket_id}/upload{ext}``:
-  under the owner's uid (plan rule 8 — ``require_uid``, never an
-  « unknown » prefix), with no client file name in any path or URL, and
-  shaped so no web finalizer can file it — ``routes/documents.api_finaliser``
-  and ``routes/admin_ledger.api_recu`` (the receipt finalizer) both accept
-  only ``staging/{uid}/{uuid4}/{name}``, four segments, the third a canonical
-  UUIDv4, and ``mcp/{ticket_id}/upload{ext}`` is five; the proofs' and the
-  reconciliation statements' finalizers accept only their own literal third
-  segment (``identite``, ``releve``); swept by the
-  canonical bucket's ``staging/`` 7-day lifecycle rule if nothing does;
-* RESERVED ids, minted here: the document id (purpose ``document``) or the
-  template id (purpose ``gabarit``, mode create). They are what make a
-  stale claim safely RECLAIMABLE — a second finalizer files the bytes under
-  the same id, so a crash between the filing and the ticket's completion
-  can never produce a second document or template. A replacement has no id
-  to reserve; its finalizer records the staged bytes' SHA-256 first
-  (:func:`record_staged_digest`), so a reclaim can recognise a replacement
-  that already landed.
-
-The state machine::
-
-    en_attente ──claim──▶ en_cours ──complete──▶ versé
-        │   ▲                │   └──refuse────▶ refusé
-        │   └──release───────┘
-        └── past open_until, at the next claim ──▶ expiré
-
-* ``open_until`` = creation + 1 h: after it, a claim marks the ticket
-  ``expiré`` and refuses. Expiry is enforced HERE, in code, on every claim.
-* A claim is transactional (``en_attente`` → ``en_cours``, a fresh
-  ``claim_id`` and ``claimed_at``). An ``en_cours`` claim younger than
-  :data:`STALE_CLAIM_AFTER` refuses a second finalizer (« en cours ») ; an
-  older one is RECLAIMED — whatever the clock says about ``open_until``,
-  since the first claim was made in time — which is safe only because of
-  the reserved ids above. ``claim_id`` then changes, so the stale holder's
-  later ``complete``/``refuse``/``release`` can no longer touch it.
-* ``expire_at`` is the TTL field (the fieldOverride in
-  ``firestore.indexes.json``) — garbage collection ONLY, the
-  ``mcp_idempotency`` doctrine: an open ticket keeps ``open_until`` + 24 h
-  (one idempotency window, so a replayed ``begin_upload`` reads « fermé »
-  rather than « introuvable »); every claim moves it to the later of that
-  value and the claim + 24 h — never earlier —, so a HELD ticket lives one
-  idempotency window past its latest claim (the « incertain » lot,
-  2026-11-06: a finalization whose outcome is unknown KEEPS its claim,
-  reclaimed even past the hour, and a ticket collected meanwhile would
-  answer « introuvable : ouvrez-en un nouveau » over a document that may be
-  filed); and a ticket that reaches ``versé``, ``refusé`` or ``expiré`` is
-  kept :data:`FINAL_RETENTION` (7 days, the staging lifecycle) so a
-  ``finalize`` replayed without its key still finds the answer it gave.
-  Moving it is TTL bookkeeping, inside the claim's own transaction: no
-  commit is noted for it (below).
-
-Commit points (``models.provenance.note_commit``). :func:`create_ticket` and
-:func:`complete_ticket` note theirs: they are the tool's own writes. The
-claim, its release, the staged digest and a refusal deliberately do NOT —
-they are protocol bookkeeping, and ``finalize_upload`` refuses AFTER them
-(« not uploaded yet », « different bytes »): noted, those refusals would
-reach ``run_write`` as « ENREGISTRÉE — NE PAS RÉESSAYER », which is false.
-``tests/test_upload_ticket.py`` pins both halves.
-
-Rule 6 holds (UUIDv4 ids, server-minted). Rule 7 holds too: every write is
-stamped by ``models.provenance`` (``etag``, ``updated_via``…), though no
-caller compares the etag — the transitions are transactional. No composite
-index: keyed ``get()``s only. Not DAV-exposed: no CTag.
-
-Failure posture. A claim that cannot read or write the ticket RAISES
-:class:`TicketStoreUnavailable` (nothing may be filed on a claim that was
-not established); :func:`get_ticket` and :func:`get_open_ticket` raise too —
-« unreadable » is never « absent ». :func:`release_ticket` and
-:func:`refuse_ticket` are best-effort (``False`` and an ``unexpected`` line):
-a claim they fail to clear goes stale in five minutes and is reclaimed.
-
-The staging object (lot 2A, T9). The bytes of an upload live, until
-finalization, at the ticket's staging object — Storage bookkeeping of the
-exchange, never a filed record — and every Storage verb on it lives HERE,
-so the connector's handlers reach it only through this module:
-
-* :func:`open_ticket` validates, opens the resumable session, THEN writes
-  the ticket — a session that cannot be opened writes nothing (a ticket
-  without a session would be a commit the caller could not use), and a
-  ticket write that fails after the session opened leaves an orphan
-  session, harmless: nothing finalizes it, and the bucket's ``staging/``
-  lifecycle sweeps anything uploaded through it. :func:`open_session`
-  re-opens one for a still-open ticket (``begin_upload``'s replay). The
-  session URI is a CAPABILITY: returned to the caller, never stored,
-  logged or traced here. Its object is created only
-  (``if_generation_match=0``), capped by GCS at the declared size, and
-  carries the declared MD5 in its initiation metadata;
-* :func:`staged_blob` / :func:`staged_mismatch` — the uploaded object,
-  reloaded, and the comparison of its OWN size and MD5 with what the
-  ticket bound (``hmac.compare_digest``);
-* :func:`read_staged_bytes` — a template's bytes, read at the generation
-  that was checked and re-checked against the bound MD5;
-* :func:`discard_staging` — the object consumed once the ticket is
-  SETTLED (versé, refusé, expiré). A claim RELEASED for a later retry
-  (« not uploaded yet », a transient failure) keeps its object: the ticket
-  is still open, and the bytes are what the retry will file.
+Invariants:
+* Binds purpose (``document``, ``gabarit``, ``piece_justificative``), declared
+  size/MD5 (verified with ``hmac.compare_digest``), validated metadata, and a
+  neutral 5-segment staging path ``staging/{uid}/mcp/{ticket_id}/upload{ext}``
+  under ``require_uid`` so web finalizers reject it.
+* Reserves ``document_id`` / ``template_id`` at ticket creation (and records
+  staged SHA-256 via :func:`record_staged_digest` for template replacements) so
+  stale-claim reclaims remain idempotent across crashes.
+* State machine: ``en_attente`` -> ``en_cours`` (transactional claim, 5-min stale
+  reclaim window, 1h ``open_until`` expiry checked in code) -> ``versé`` /
+  ``refusé`` / ``expiré``. ``expire_at`` is TTL-only (held claims keep +24h from
+  latest claim; settled tickets live 7 days).
+* :func:`create_ticket` and :func:`complete_ticket` call ``provenance.note_commit``;
+  protocol bookkeeping (claim, release, staged digest, refusal) deliberately does not.
+* Rule 6 (UUIDv4) & Rule 7 provenance apply; no composite index (keyed reads only).
+* :func:`open_ticket` opens the GCS session (``if_generation_match=0``) inside
+  ``before_write`` so a failed session writes no ticket.
 """
 
 from __future__ import annotations
@@ -192,9 +96,7 @@ COLLECTION = "mcp_upload_tickets"
 
 PURPOSE_DOCUMENT = "document"
 PURPOSE_GABARIT = "gabarit"
-# 2026-11-10 (the lawyer's request): a pièce justificative attached to an
-# administration-ledger entry — or replacing the one it carries, the
-# replaced file KEPT (models/admin_ledger.attach_uploaded_receipt).
+# Attached or appended to an admin-ledger entry (previous receipt stays kept).
 PURPOSE_PIECE_JUSTIFICATIVE = "piece_justificative"
 VALID_PURPOSES = (PURPOSE_DOCUMENT, PURPOSE_GABARIT, PURPOSE_PIECE_JUSTIFICATIVE)
 
@@ -230,11 +132,8 @@ REFUSAL_REASONS = (
     "contenu_refuse",           # the ingestion, template write or receipt
                                 # door refused it
     "identifiants_residuels",   # the leak scan found unaccepted residues
-    "sans_dossier_source",      # a gabarit naming no source dossier and not
-                                # declaring none (a ticket stored before the
-                                # fixups of lot 2A — never filed unchecked)
-    "piece_modifiee",           # 2026-11-10: the entry's pièce justificative
-                                # changed since begin_upload bound it
+    "sans_dossier_source",      # gabarit without source dossier or explicit none
+    "piece_modifiee",           # entry receipt changed since begin_upload bound it
 )
 
 # What a claim answered.
@@ -248,8 +147,7 @@ REASON_EXPIRED = "expire"
 REASON_REFUSED = "refuse"
 REASON_BUSY = "en_cours"
 REASON_CLOSED = "ferme"
-# Already filed: the answer exists, finalize_upload returns it (review of
-# T9 — see _MESSAGES).
+# Already filed: finalize_upload returns the stored result.
 REASON_FILED = "verse"
 
 # « Ouvrez-en un nouveau » says WHICH key: the write protocol tells a caller
@@ -276,21 +174,15 @@ _MESSAGES = {
     REASON_CLOSED: (
         f"Ce ticket de téléversement est fermé : {_NEW_TICKET}."
     ),
-    # Review of T9: a ticket already FILED must never send its caller to a
-    # new ticket. A replayed begin_upload reaches it with the SAME key — the
-    # natural retry of a task re-run, a key derived from the file's own
-    # digest — and « ouvrez-en un nouveau » would have filed the same file a
-    # second time. finalize_upload answers a filed ticket's result again.
+    # Already filed: a replayed begin_upload must direct the caller to
+    # finalize_upload (never a new ticket, which would double-file).
     REASON_FILED: (
         "Ce ticket a déjà été versé : ne téléversez pas ce fichier de "
         "nouveau — appelez finalize_upload avec ce ticket_id, qui rend le "
         "résultat du versement sans rien verser une seconde fois."
     ),
 }
-# « par cet appel » (the « incertain » lot, 2026-11-06): during the same
-# outage this can directly follow an « incertain » finalization of the same
-# ticket, whose document may be filed — it speaks of THIS call, never of an
-# earlier one.
+# « par cet appel » reflects that an earlier uncertain finalization may still stand.
 _STORE_MESSAGE = (
     "Le registre des téléversements est illisible pour le moment : rien n'a "
     "été versé par cet appel. Réessayez dans un instant."
@@ -322,13 +214,10 @@ RETRYABLE_OPEN_ERRORS = (_SESSION_MESSAGE, _SAVE_MESSAGE)
 
 
 class UploadSessionUnavailable(Exception):
-    """A resumable session could not be opened. French message; never the
-    URL (there is none on failure) nor an exception's text.
+    """A resumable session could not be opened.
 
-    Its text is chosen by KIND, never passed in (2026-09-30): the default
-    « could not open, retry », or — ``already_received=True`` — the ticket
-    already holds its bytes. Callers show it through
-    :func:`session_error_message`, never ``str(exc)``.
+    French message selected strictly by ``already_received`` (never exception
+    text or a URL); callers format through :func:`session_error_message`.
     """
 
     def __init__(self, *, already_received: bool = False) -> None:
@@ -370,9 +259,7 @@ _TEMPLATE_KEYS = frozenset({
 })
 @dataclass(frozen=True)
 class _PurposeRule:
-    """What a purpose accepts — ONE table, so no purpose falls into another's
-    branch (2026-11-10: a third purpose joined the « document, else
-    gabarit » splits)."""
+    """Per-purpose validation and upload rules table."""
 
     extensions: frozenset
     max_bytes: int
@@ -443,7 +330,7 @@ class TicketClaim:
         return message_for(self.reason) if self.reason else ""
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────
+# Helpers
 
 
 def _now() -> datetime:
@@ -634,9 +521,7 @@ def _clean_template_params(value: Any, errors: list[str]) -> dict:
         errors.append("« scrub_properties » est vrai ou faux.")
         scrub = False
     out["scrub_properties"] = scrub
-    # Fixups of lot 2A: a gabarit either names the dossier its file comes
-    # from (the leak scan runs against it) or DECLARES it comes from none —
-    # never a silent skip. Judged against the dossier in create_ticket.
+    # Require explicit dossier provenance for gabarits (never skip leak check silently).
     no_source = value.get("aucun_dossier_source", False)
     if not isinstance(no_source, bool):
         errors.append("« aucun_dossier_source » est vrai ou faux.")
@@ -654,31 +539,18 @@ def _transaction():
     return db.transaction()
 
 
-# ── Create / read ────────────────────────────────────────────────────────
+# Create / read
 
 
 def create_ticket(
     data: dict, *, user_id: str, now: Optional[datetime] = None,
     before_write: Optional[Callable[[dict], None]] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Open a ticket: validate and BIND everything ``finalize`` will use.
+    """Open a ticket: validate and bind everything ``finalize`` needs.
 
-    *data* keys (a whitelist — any other key is refused): ``purpose``,
-    ``dossier_id`` (required for a document), ``filename``,
-    ``declared_size``, ``declared_md5_b64``, ``bound_metadata`` (document
-    only), ``template_params`` (gabarit only). *user_id* is the owner uid
-    the staging object is keyed under, re-checked by ``require_uid``.
-
-    The ids are minted here, never supplied: the ticket id, and the
-    reserved document or template id. Written with ``create()`` — a ticket
-    is never overwritten. Returns ``(ticket, [])`` or ``(None, errors)``;
-    nothing is written on a refusal.
-
-    *before_write* (keyword, lot 2A T9) runs on the validated ticket AFTER
-    every check and BEFORE the write — :func:`open_ticket` opens the
-    resumable session there, so a session that cannot be opened writes no
-    ticket. An :class:`UploadSessionUnavailable` it raises is this call's
-    refusal; anything else propagates.
+    Mints ticket and reserved document/template IDs via ``create()``.
+    *before_write* runs after validation and before persisting (used by
+    :func:`open_ticket` to open the GCS session first). Returns ``(ticket, errors)``.
     """
     errors: list[str] = []
     if not isinstance(data, dict):
@@ -845,7 +717,7 @@ def open_ticket(
     return ticket, opened["url"], []
 
 
-# ── The staging object (GCS) ─────────────────────────────────────────────
+# The staging object (GCS)
 
 
 def content_type_for(ticket: dict) -> str:
@@ -986,19 +858,7 @@ def staged_mismatch(ticket: dict, blob) -> Optional[str]:
 
 
 def staged_after_window(ticket: dict, blob) -> bool:
-    """True when a claim taken PAST the ticket's window found bytes that
-    were themselves created after it — a late upload, never filed.
-
-    A fresh claim is taken before ``open_until`` (else the claim itself
-    expires the ticket), so its bytes are in time by construction. A stale
-    claim is RECLAIMED whatever the clock (module docstring) — right when
-    the first finalizer died holding bytes that arrived in time, wrong when
-    it died holding NOTHING (its release failed) and the PUT came after the
-    hour: without this check that late upload would be filed, where the
-    ticket, the consent screen and every refusal say it never is (review
-    of T9). Judged on the object's OWN creation instant (``timeCreated``,
-    loaded by ``reload()``); an object whose instant is unknown is not
-    called late."""
+    """True when a stale reclaim past ``open_until`` finds bytes uploaded after expiry."""
     ticket = ticket or {}
     open_until = _as_datetime(ticket.get("open_until"))
     claimed_at = _as_datetime(ticket.get("claimed_at"))
@@ -1103,7 +963,7 @@ def get_open_ticket(
     return ticket, ""
 
 
-# ── Transitions ──────────────────────────────────────────────────────────
+# Transitions
 
 
 def claim_ticket(

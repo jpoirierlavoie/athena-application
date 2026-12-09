@@ -1,13 +1,7 @@
-"""Émission et renvoi des invitations du portail client (spec L1 §6.2).
+"""Émission et renvoi des invitations du portail client (MAIN SERVICE ONLY).
 
-MAIN SERVICE ONLY — composes Firebase Auth (user + custom claim), the
-« portail » invitation model, the Firebase email-link generation, and the
-Graph outbound email. The portal service never imports this module.
-
-Return convention: ``lien_manuel`` is non-empty when the sign-in link could
-NOT be emailed (Graph unconfigured, or a send failure) — the invitation
-exists and the juriste hands the link over manually. This keeps the feature
-usable before the Entra registration (§12.7) is done.
+La valeur de retour ``lien_manuel`` est non vide lorsque Graph n'est pas
+configuré ou échoue, afin que le juriste puisse remettre le lien manuellement.
 """
 
 from datetime import datetime
@@ -41,11 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 def _generer_lien(email: str, inv_id: str, *, langue: str = "fr") -> str:
-    """Firebase email-link (oobCode) — single-use, bound to the email.
-
-    Raises on failure (e.g. the « email link » provider not enabled in the
-    Firebase console, ops checklist §12.8).
-    """
+    """Generate a single-use Firebase email sign-in link bound to *email*."""
     lang_q = "en" if langue == "en" else "fr"
     acs = fb_auth.ActionCodeSettings(
         url=f"https://{PORTAIL_HOST}/entree?i={inv_id}&lang={lang_q}",
@@ -86,8 +76,6 @@ def preparer_utilisateur_portail(email_n: str) -> list[str]:
     return []
 
 
-# Objet + gabarit, par type d'invitation. Les objets se terminent par la
-# désignation vue du client (décision 2026-07-29, symétrie assumée).
 _COURRIELS = {
     "documents": (
         "Transmission de documents",
@@ -320,10 +308,9 @@ def emettre_invitation(
     ordre_du_jour: Optional[str] = None,
     langue: str = "fr",
 ) -> tuple[Optional[dict], list[str], str]:
-    """Create + send an invitation. Returns (invitation, errors, lien_manuel).
+    """Create + send an invitation; returns ``(invitation, errors, lien_manuel)``.
 
-    ``prefill`` (L3, type « intake » seulement) doit venir de
-    ``inv_model.prefill_depuis_partie`` — jamais d'un document de partie brut.
+    For ``intake``, *prefill* must come from ``inv_model.prefill_depuis_partie``.
     """
     email_n = normalize_email(email or "")
     if not email_n:
@@ -456,20 +443,10 @@ def emettre_invitation(
 
 
 def renvoyer_invitation(inv_id: str) -> tuple[bool, str, str]:
-    """Regenerate + resend the link (§6.2 steps 4-5).
-
-    Allowed while the invitation may still receive files — statut
-    envoyée/ouverte/**soumise** (D-2: a submitted lot stays open until the
-    lawyer processes it, so a forgotten page is recoverable), not expired, and
-    under the per-invitation resend cap (D-4). MUST agree with the portal's
-    ``peut_relancer`` or a renvoi the portal enqueues gets dropped here with a
-    200 while the client is told a link was sent. Returns (ok, message,
-    lien_manuel).
-    """
+    """Regenerate and resend an invitation link (aligned with portal ``peut_relancer``)."""
     invitation = inv_model.lire_invitation(inv_id)
     if invitation is None or not inv_model.peut_relancer(invitation):
-        # Generic wording — this path also serves the portal-initiated
-        # anti-enumeration flow, which must not learn why.
+        # Generic refusal for portal anti-enumeration parity.
         return False, "Invitation invalide ou expirée.", ""
 
     lang = inv_model.langue_de(invitation)

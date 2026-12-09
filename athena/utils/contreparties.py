@@ -1,30 +1,14 @@
-"""Counterparty suggestions: where they come from, and the fixed names.
+"""Counterparty suggestion sources and fixed names (pure stdlib).
 
-The two registers' declared tables of entry types
-(``models/admin_ledger.ENTRY_TYPES``, ``models/trust.PURPOSE_TYPES``) name,
-for each type, the SOURCES its counterparty field suggests from, in the
-order the suggestions list them, and the PRE-FILL a new entry of that type
-starts with. The lawyer's decisions of 2026-11-11:
-
-* a payment to a third party, or a supplier's refund of an expense: the
-  suppliers and the professionals (``utils/contact_roles.PAYEE_ROLES``);
-* a client's money: the clients, the dossier's first;
-* the lawyer's own money (a drawing, a contribution): pre-filled with the
-  lawyer's name;
-* the TPS/TVQ: the tax authorities, pre-filled with the first.
-
-A suggestion is only a suggestion: the field stays free text, and a typed
-name is stored as typed.
-
-Pure (stdlib only, pinned by tests/test_entry_types.py): both models import
-it, and the routes and the connector may.
+Ledger entry types declare counterparty suggestion sources (payees/professionals,
+clients with dossier clients first, lawyer name, or tax authorities) and pre-fill
+values while keeping the underlying field free-text.
 """
 
 import re
 import unicodedata
 
-#: The trust account, as a virement interne names it — the exact string
-#: ``scripts/reclassify_admin_ledger.TRUST_COUNTERPARTY`` matches (pinned).
+#: Trust account name used for internal transfers (pinned).
 TRUST_ACCOUNT_NAME = "Compte en fidéicommis"
 #: The tax authorities a TPS/TVQ remittance or refund names. The first is
 #: the pre-fill: Revenu Québec administers the TPS as well as the TVQ for
@@ -77,7 +61,7 @@ PREFILLS = (
 )
 
 
-# ── The suggestions (lot 6 of 2026-11-11) ──────────────────────────────────
+# ── Suggestions ────────────────────────────────────────────────────────────
 #: Contacts are searched from this many typed characters on; the names the
 #: entry points to and the fixed names show as soon as the field is focused.
 MIN_TYPED = 2

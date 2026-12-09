@@ -1,18 +1,4 @@
-{# Confirmation de réception du formulaire d'ouverture (portail L3, gabarit
-   A.3) — corps du courriel. Rendu côté service principal par
-   routes/taches_portail._corps_confirmation_intake et expédié par Graph.
-   STYLES EN LIGNE seulement : les clients courriel ignorent les classes CSS
-   et les blocs <style>.
-
-   Volontairement SANS bordereau et SANS aucune donnée du formulaire : ce
-   courriel atteste une réception, il ne fait pas circuler dans la boîte du
-   client les noms qu'il vient de déclarer. C'est ce qui le distingue de
-   l'accusé « documents », dont l'objet même est d'attester des empreintes.
-
-   Contexte attendu :
-     quand   : chaîne « 25 juillet 2026 à 13 h 09 » (date de RÉCEPTION)
-     cabinet : {nom, organisation, adresse_lignes[], telephone, telecopieur}
-#}
+{# Confirmation de réception d'ouverture — courriel Graph sans bordereau ni données du formulaire (styles en ligne ; attendu : quand, cabinet). #}
 {% extends "reception/_courriel_cadre.html" %}
 {% set _en = (lang is defined and lang == 'en') %}
 {% block email_kicker %}{{ 'Confirmation of receipt — File opening' if _en else 'Confirmation de réception — Ouverture de dossier' }}{% endblock %}
@@ -75,8 +61,7 @@
     suite.
   </p>
 
-  {# Mention juridiquement chargée — ne pas adoucir. Accuser réception d'un
-     formulaire ne forme aucun mandat et n'ouvre aucun dossier. #}
+  {# Mention légale : réception sans formation de mandat ni ouverture de dossier. #}
   <p style="margin: 0 0 15px 0;">
     La présente confirmation atteste uniquement de la
     <strong>réception</strong> du formulaire ; elle ne constitue ni

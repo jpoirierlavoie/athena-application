@@ -1,13 +1,12 @@
-"""Microsoft Graph calendar reads for the Bookings sync (spec L2).
+"""Microsoft Graph calendar reads for the Bookings sync.
 
-Pure Graph glue over ``utils/graph`` (token + paginated GET/POST from L1) — no
-Firestore, fully unit-testable. Reads « Bookings with me » reservations from
-the juriste's mailbox via ``calendarView`` and, on a refusal, cancels the
-underlying Outlook event (decision 2026-07-25: Calendars.ReadWrite).
+Pure Graph glue over ``utils/graph`` (no Firestore, unit-testable). Reads
+« Bookings with me » reservations from the juriste's mailbox via
+``calendarView`` and, on refusal, cancels the Outlook event
+(``Calendars.ReadWrite``).
 
-``calendarView`` returns start/end in **UTC by default** (no ``Prefer``
-header needed), so the conversion to the model's UTC storage is a plain parse.
-MAIN SERVICE ONLY — a call from the portal process raises GraphNotConfigured.
+``calendarView`` returns start/end in UTC by default (no ``Prefer`` header
+needed). Main service only — portal calls raise ``GraphNotConfigured``.
 """
 
 import logging
@@ -22,8 +21,7 @@ from utils import graph
 
 logger = logging.getLogger(__name__)
 
-# The fields the reconciliation needs; nothing more (spec §4.3).
-# « categories » feeds porte_marqueur_miroir — half of the mirror loop guard.
+# Projected fields needed for reconciliation (``categories`` feeds porte_marqueur_miroir).
 _SELECT = (
     "id,iCalUId,subject,start,end,location,isOnlineMeeting,onlineMeeting,"
     "attendees,organizer,isCancelled,lastModifiedDateTime,categories"
@@ -87,27 +85,9 @@ def _parse_graph_dt(obj: Optional[dict]) -> Optional[datetime]:
     return dt.astimezone(timezone.utc)
 
 
-# HISSÉ vers ``utils/integrations_defaults`` (module PUR, stdlib seule) le
-# 2026-09-08, et RÉ-EXPORTÉ sous son ancien nom : ``routes/taches_bookings``
-# l'atteint par ``graph_calendrier._plier``, et le garder évite de renommer un
-# appelant pour un déplacement.
-#
-# Pourquoi le déplacement : la carte « mot-clé → type » devient modifiable en
-# « Paramètres → Intégrations », et le modèle doit plier ses CLÉS avec la même
-# fonction que ce prédicat plie le sujet. Une seconde implémentation
-# reproduirait exactement le piège ci-dessous, mais sur la page bâtie pour le
-# corriger : une clé pliée d'une façon et consultée d'une autre ne mord
-# jamais, en silence.
-#
-# Il est LOAD-BEARING, pas cosmétique — « é » précomposé (NFC, U+00E9) et
-# « é » décomposé (NFD, e + U+0301) sont des chaînes différentes pour Python,
-# et rien ne garantit la forme que Bookings a stockée. Sans ce pliage, un
-# mot-clé accentué peut ne jamais mordre, sans le moindre message.
-# « Consultation » n'avait pas d'accent — le risque naît avec « Réunion ».
-#
-# ⚠ CE N'EST PAS le pliage de ``utils/rapprochement._plier``, qui réduit en
-# outre la ponctuation à des espaces : celui-là tokenise des NOMS pour l'aide
-# au contrôle des conflits. Ne pas les fusionner.
+# Re-export de ``utils/integrations_defaults.plier`` (pliage NFC/NFD essentiel pour
+# les accents dans Bookings ; distinct de ``utils/rapprochement._plier`` qui
+# tokenise la ponctuation pour le contrôle des conflits).
 _plier = plier
 
 
@@ -130,32 +110,15 @@ def porte_marqueur_miroir(ev: dict) -> bool:
 def mot_cle_correspondant(
     ev: dict, *, mots_cles: Optional[tuple] = None
 ) -> str:
-    """Le mot-clé Bookings détecté dans *ev*, ou « » (spec §4.4).
+    """Le mot-clé Bookings détecté dans *ev*, ou « ».
 
-    *mots_cles* est le jeu de « Paramètres → Intégrations ». ``None``
-    signifie « lire ``Config`` », soit octet pour octet le comportement
-    historique — et c'est ce qui garde ce module PUR : il n'importe
-    jamais ``models``, donc ``tests/test_graph_calendrier.py`` (dont la
-    fixture autouse gèle les mots-clés, et qui ne simule PAS
-    ``firestore.Client``) reste la seule autorité pour ses propres
-    appels. Aucune valeur Firestore ne peut y arriver : rien dans ce
-    fichier ne passe l'argument.
+    *mots_cles* vient de « Paramètres → Intégrations » (``None`` lit ``Config``,
+    gardant ce module pur sans import de ``models``).
 
-    Prédicat déterministe : le juriste est l'organisateur ET le sujet SE
-    TERMINE par « {séparateur} {mot-clé} ». Bookings nomme l'événement
-    « {Client} - {Service} », donc le nom du service est un SUFFIXE.
-
-    L'ancrage n'est pas un détail. Le prédicat ne peut PAS distinguer une
-    réservation Bookings d'un événement que le juriste crée lui-même : dans
-    les deux cas il est l'organisateur. Le mot-clé est donc le seul
-    discriminant, et une simple sous-chaîne capturerait « Réunion d'équipe »
-    ou « Préparation réunion CA » — importés comme des rendez-vous clients,
-    avec les conséquences que l'on sait (un refus annule la vraie réunion
-    Outlook). Le séparateur est exigé pour qu'un événement intitulé
-    simplement « Réunion » ne morde pas non plus.
-
-    Rend le mot-clé plutôt qu'un booléen : l'appelant en dérive le type
-    d'audience (``Config.BOOKINGS_TYPE_PAR_MOT_CLE``).
+    Prédicat ancré : le juriste est l'organisateur ET le sujet se termine par
+    « {séparateur} {mot-clé} » (Bookings nomme « {Client} - {Service} »). L'ancrage
+    avec séparateur évite d'importer des réunions internes contenant le mot-clé.
+    Retourne le mot-clé pour en dériver le type d'audience.
     """
     # Un événement miroir (écrit par Athéna elle-même) n'est JAMAIS une
     # réservation — évalué avant tout le reste, ce refus couvre d'un coup
@@ -183,7 +146,7 @@ def mot_cle_correspondant(
 
 
 def est_reservation(ev: dict, *, mots_cles: Optional[tuple] = None) -> bool:
-    """True when *ev* is a « Bookings with me » reservation (spec §4.4)."""
+    """True when *ev* is a « Bookings with me » reservation."""
     return bool(mot_cle_correspondant(ev, mots_cles=mots_cles))
 
 
@@ -216,14 +179,8 @@ def extraire(ev: dict, *, mots_cles: Optional[tuple] = None) -> dict:
         "client_nom": client_nom,
         "graph_last_modified": ev.get("lastModifiedDateTime") or "",
         "is_cancelled": bool(ev.get("isCancelled")),
-        # Le service Bookings détecté — l'appelant en dérive le hearing_type.
-        # Recalculé plutôt que passé en argument : extraire reste appelable
-        # seule, et le mot-clé ne peut pas diverger du prédicat qui l'a admis.
-        # ⚠ Cet invariant est passé d'un GLOBAL de module à une forme de code
-        # le 2026-09-11 : `mots_cles` doit être LE MÊME objet que celui remis à
-        # `est_reservation`, sans quoi un événement admis par un jeu pourrait
-        # être retypé par un autre. `_synchroniser` le résout une seule fois
-        # par exécution et un test épingle l'identité des deux arguments.
+        # Recalculé pour garder ``extraire`` autonome ; ``mots_cles`` doit être le
+        # même objet que celui passé à ``est_reservation`` (résolu une fois par passe).
         "mot_cle": mot_cle_correspondant(ev, mots_cles=mots_cles),
     }
 

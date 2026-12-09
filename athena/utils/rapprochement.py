@@ -1,4 +1,4 @@
-"""Rapprochement de noms — aide VISUELLE au contrôle des conflits (L3 §5.2).
+"""Rapprochement de noms — aide VISUELLE au contrôle des conflits.
 
 Pur : ni Firestore, ni Flask, ni dépendance de *fuzzy matching* (mêmes règles
 que ``utils/recours.py`` — le module doit rester unitairement testable).
@@ -53,10 +53,9 @@ def _plier(texte: str) -> str:
 
 
 def plier_contrepartie(texte: str) -> str:
-    """Le pli de :func:`_plier` (minuscules, sans accents, ponctuation en
-    espaces), public pour comparer un nom ailleurs : le rapport des
-    bénéficiaires passés (``scripts/rapport_contreparties.py``). Distinct
-    de ``utils/integrations_defaults.plier``, un autre pli."""
+    """Pli de :func:`_plier` (minuscules, sans accents, ponctuation en espaces)
+    exposé pour la comparaison de noms de contreparties. Distinct de
+    ``utils/integrations_defaults.plier``."""
     return _plier(texte)
 
 

@@ -1,37 +1,6 @@
-"""Constater l'état de provisionnement d'un déploiement, et rendre le plan.
+"""Sonde de provisionnement GCP en lecture seule (aucune mutation; --project requis).
 
-    python -m scripts.provision --project VOTRE-PROJET
-    python -m scripts.provision --project VOTRE-PROJET --json
-    python -m scripts.provision --project VOTRE-PROJET --plan-seulement
-
-**Ce script ne mute RIEN, et ce n'est pas une promesse.** Chaque commande qu'il
-exécute vient de ``utils/deployment_inventory.RESOURCES``, dont un balayage de
-``tests/test_deployment_inventory.py`` refuse — par liste BLANCHE — tout verbe
-qui n'est pas ``describe`` / ``list`` / ``get-iam-policy``. Il n'existe pas
-d'``--apply`` : la moitié qui mute ne peut pas être éprouvée sans dépenser un
-projet jetable, et la leçon du 2026-09-11, payée quatre fois en une journée,
-est qu'une commande écrite mais jamais exécutée est confiante et fausse.
-
-``--project`` est OBLIGATOIRE et n'est jamais hérité de ``gcloud config``. Un
-projet actif périmé est la façon dont on inspecte — ou provisionne — chez
-quelqu'un d'autre.
-
-La région n'est pas demandée : elle est LUE de l'application App Engine, qui
-fait autorité parce que sa région est définitive. ``--region`` existe pour un
-projet où l'application n'existe pas encore, et sert alors de repli.
-
-Codes de sortie — et le 2 distingué compte, parce qu'un CI qui confond
-« va cliquer dans une console » avec « quelque chose est cassé » finit par
-ignorer les deux :
-
-    0  tout ce qui est constatable est en place
-    1  DÉRIVE — une ressource existe et contredit ce que le code attend
-    2  du travail reste (à poser, à faire à la main, ou non constaté)
-
-Un échec de sonde — ``gcloud`` absent, identifiants périmés, API désactivée —
-rend ``inconnu``, JAMAIS « absent ». Un rapport ne doit pas fabriquer un
-manquement à partir d'une lecture ratée : ce serait envoyer l'exploitant
-provisionner ce qui existe déjà.
+Codes de sortie : 0 tout en place, 1 dérive, 2 travail restant ou état inconnu.
 """
 
 import argparse

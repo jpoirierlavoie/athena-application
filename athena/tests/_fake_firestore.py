@@ -1,128 +1,6 @@
-"""A realistic in-memory Firestore for the test suite — the SERVER is fake,
-the CLIENT is the real one.
-
-Why this shape, and not another hand-written stand-in
------------------------------------------------------
-The suite already carries several ad-hoc fakes (``test_trust.py``,
-``test_admin_ledger.py``, ``test_mcp_write_support.py``…). Each of them
-re-implements a few client methods by hand, and each of them ACCEPTS what
-the real store refuses: a write staged inside a transaction lands at once,
-``create()`` overwrites, a precondition is ignored, a nested array is
-stored. That costs something — « un faux Firestore qui accepte ce que le
-vrai magasin refuse ne prouve rien » — and the defect that proved it
-surfaced only on the first real call, after the paid model call.
-
-So this module keeps the REAL ``google.cloud.firestore_v1`` client — real
-``DocumentReference``, ``Query``, ``WriteBatch``, ``Transaction``,
-``DocumentSnapshot``, real ``firestore.transactional`` — and replaces only
-the GAPIC transport it talks to (``Client._firestore_api``) with an
-in-memory server. Everything the client does before a request leaves the
-process is therefore the production code path, verbatim:
-
-* value encoding (a ``datetime.date`` or a ``Decimal`` raises ``TypeError``
-  at staging, exactly as in production);
-* sentinel handling (``DELETE_FIELD`` in a plain ``set()`` is refused;
-  ``update({})`` is refused);
-* ``ReadAfterWriteError`` on a transactional read after a staged write, and
-  ``ValueError`` on a read through a transaction that is not in progress;
-* the ``transactional`` decorator's retry-on-``Aborted`` loop and its
-  rollback on any exception;
-* cursor normalisation, ``FieldFilter`` handling, ``== None`` becoming an
-  ``IS_NULL`` unary filter.
-
-What the fake SERVER implements (the documented Firestore contract):
-
-* documents keyed by full path, subcollections independent of their parent
-  (deleting a parent leaves its subcollections, as in production);
-* ``Write`` application: full replace, ``update_mask`` merges (dotted paths,
-  ``set(merge=True)``, ``DELETE_FIELD``), the field transforms
-  (``SERVER_TIMESTAMP``, ``Increment``, ``Maximum``/``Minimum``,
-  ``ArrayUnion``/``ArrayRemove``);
-* preconditions: ``create()`` on an existing document →
-  ``google.api_core.exceptions.AlreadyExists`` (a ``Conflict`` subclass);
-  ``update()`` on a missing one → ``NotFound``;
-  ``write_option(last_update_time=…)`` mismatch → ``FailedPrecondition``;
-  ``write_option(exists=True)`` on a missing document → ``NotFound``;
-* atomic commits: every write of a batch or a transaction applies, or none
-  does; every write that CHANGES its document takes the commit's one
-  ``update_time``, and a write that changes nothing keeps the document's
-  previous ``update_time`` (the documented ``WriteResult`` contract: « If the
-  write did not actually change the document, this will be the previous
-  update_time ») — so a ``last_update_time`` precondition captured before a
-  no-op write still matches, as it does in production;
-* transactions that BUFFER their writes until commit (the real client does
-  the buffering; the server applies them atomically) and that ABORT at
-  commit when a document they read — or the result set of a query they
-  ran — changed in the meantime. ``Aborted`` is what the real
-  ``transactional`` decorator retries, so a stale read-modify-write is
-  re-run on fresh data instead of committing a lost update;
-* refusal of nested arrays (``InvalidArgument``) — Firestore rejects an
-  array that directly contains an array; an array of maps holding arrays is
-  legal;
-* refusal of invalid document ids at RPC time (``""``, ``.``, ``..``,
-  ``__reserved__``) — the client builds such a reference without complaint;
-* an OPTIONAL per-commit write-count cap, off by default. Firestore has had
-  none since 2023-03-29 (release notes: « Firestore no longer limits the
-  number of writes that can be passed to a Commit operation or performed in
-  a transaction. Previously, the limit was 500. »). The « 500 » that
-  ``dav/sync.py`` and ``models/folder.py`` cite is that retired limit; a test
-  that wants to prove chunking against an enforced ceiling passes
-  ``max_writes_per_commit=``;
-* queries: ``==``/``!=``/range/``in``/``not-in``/``array_contains``/
-  ``array_contains_any``, ``IS_NULL``/``IS_NOT_NULL``/``IS_NAN``/
-  ``IS_NOT_NAN``, AND/OR composites, ``order_by`` (a document missing an
-  ordered or filtered field is excluded), the implicit ``__name__``
-  tie-break, cursors, ``offset``, ``limit``, projections, collection
-  groups, and COUNT/SUM/AVG aggregations. Range filters only match values of
-  the operand's type, as in production. Values order by Firestore's type
-  order (null < bool < number < timestamp < string < bytes < reference <
-  geopoint < array < map).
-
-What it deliberately does NOT model — each would need knowledge the fake
-does not have, and silently pretending would be worse than saying so:
-
-* composite INDEXES. A query the production server would refuse for want of
-  an index succeeds here. CLAUDE.md item 7 remains a deploy-time check;
-* document-size and field-depth limits, the 10 MiB request-size limit, the
-  transaction time limit, and the multi-inequality ordering rules of the
-  server;
-* real lock contention: a concurrent writer is modelled by
-  :meth:`FakeFirestore.external_write` (or a commit hook), and a
-  transaction that read the affected document aborts at commit — the
-  serializable outcome the real server guarantees by locking.
-
-``get_all`` answers in REVERSE request order. The real service documents no
-order at all, so any order is faithful; a fixed non-request order makes a
-caller that zips results against its request list fail here rather than in
-production.
-
-Usage::
-
-    from tests._fake_firestore import FakeFirestore, install
-
-    def test_something(monkeypatch):
-        fake = install(monkeypatch, dav_sync)      # patches dav_sync.db
-        fake.seed("dav_sync/general", {"ctag": "c0", "sync_token": "c0"})
-        ...
-        assert fake.peek("dav_sync/general")["ctag"] == "c0"
-
-The client is a real ``google.cloud.firestore_v1.client.Client`` subclass,
-so ``isinstance(fake, firestore.Client)`` holds and model code needs no
-patching beyond its ``db`` attribute. ``firestore.transactional`` is used
-UNPATCHED: :data:`transactional` is re-exported only for tests that swap a
-module's ``firestore`` namespace.
-
-This file is test support: it lives under ``tests/`` (never deployed —
-``.gcloudignore``) and its name does not match ``test_*.py``, so pytest
-imports it without collecting it. It leans on documented-private helpers of
-``google.cloud.firestore_v1`` (``_helpers.encode_dict``/``decode_dict``);
-the exact pin in ``requirements.in`` holds them still, and
-``tests/test_fake_firestore.py`` fails loudly if a Dependabot bump changes
-what they do to a value this suite stores. A change confined to other
-values passes unseen: since 2.33.0 ``decode_dict`` reads a one-key map such
-as ``{"__int__": 5}`` back as a BSON object — a field name production
-refuses (none may match ``__.*__``) and this fake does not.
-"""
+"""In-memory Firestore GAPIC server wired under the real google.cloud.firestore_v1 client.
+Enforces real codec, preconditions, transaction aborts, and query rules; composite
+indexes, size/depth limits, and lock contention are outside scope."""
 
 from __future__ import annotations
 
@@ -160,16 +38,11 @@ __all__ = [
 
 _UTC = timezone.utc
 _EPOCH = datetime(1970, 1, 1, tzinfo=_UTC)
-# The fake clock starts here and advances 1 ms per RPC: deterministic,
-# strictly increasing, and far from any date a test is likely to freeze.
+# Deterministic monotonic fake clock starting away from test fixture dates.
 _CLOCK_START_US = int((datetime(2026, 1, 1, tzinfo=_UTC) - _EPOCH).total_seconds()) * 1_000_000
 _TICK_US = 1_000
 
-# No write-count cap by default: production has none since 2023-03-29 (see
-# the module docstring). dav/sync.py and models/folder.py still chunk at 450
-# « because Firestore caps a batch at 500 operations » — that comment
-# predates the change. A fake that refused 501 writes would make a test
-# assert a refusal production never gives.
+# No per-commit write cap by default; tests testing chunking pass max_writes_per_commit.
 DEFAULT_MAX_WRITES_PER_COMMIT: Optional[int] = None
 
 _Op = _query_types.StructuredQuery.FieldFilter.Operator
@@ -181,7 +54,6 @@ _RANGE_OPS = frozenset({
     _Op.LESS_THAN, _Op.LESS_THAN_OR_EQUAL,
     _Op.GREATER_THAN, _Op.GREATER_THAN_OR_EQUAL,
 })
-# Fields filtered by these operators are implicitly ordered by the server.
 _INEQUALITY_OPS = _RANGE_OPS | {_Op.NOT_EQUAL, _Op.NOT_IN}
 _DISJUNCTION_CAP = {_Op.IN: 30, _Op.ARRAY_CONTAINS_ANY: 30, _Op.NOT_IN: 10}
 
@@ -189,27 +61,13 @@ _ONE_US = timedelta(microseconds=1)
 
 
 class UnmodelledRPC(NotImplementedError, AttributeError):
-    """An RPC the fake server does not implement.
+    """Raise NotImplementedError on call while acting as AttributeError for hasattr probes."""
 
-    Loud on a direct call (``NotImplementedError``), yet still an
-    ``AttributeError`` so ``hasattr``/``getattr(…, default)`` probes read it
-    as « absent » rather than crashing.
-    """
-
-
-# ── Records exposed to tests ───────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class ReadRecord:
-    """One read RPC, as the server received it.
-
-    ``paths`` are RELATIVE document paths (``"dossiers/d1"``): the documents
-    looked up (``get``/``get_all``, found or not) or returned (queries,
-    aggregations). ``transaction`` is the transaction id the client sent —
-    ``None`` for a read made outside any transaction, which is exactly what
-    a « read inside the transaction » assertion needs to see.
-    """
+    """Recorded read RPC with relative document paths and optional transaction id."""
 
     rpc: str
     paths: tuple[str, ...]
@@ -222,12 +80,7 @@ class ReadRecord:
 
 @dataclass(frozen=True)
 class CommitInfo:
-    """What a commit hook sees BEFORE the server validates or applies it.
-
-    ``index`` counts commit ATTEMPTS from 0 (a transaction retried after
-    ``Aborted`` makes several). ``ops`` is ``((kind, relative_path), …)``
-    with ``kind`` ∈ create | set | merge | update | delete | transform.
-    """
+    """Pre-commit hook payload with attempt index and (kind, relative_path) operations."""
 
     index: int
     transaction: Optional[bytes]
@@ -236,8 +89,6 @@ class CommitInfo:
 
 @dataclass(frozen=True)
 class CommitRecord:
-    """A commit that SUCCEEDED (refused or aborted attempts are not here)."""
-
     index: int
     transaction: Optional[bytes]
     ops: tuple[tuple[str, str], ...]
@@ -254,13 +105,9 @@ class _StoredDoc:
 @dataclass
 class _TxnState:
     read_only: bool
-    # First-read version of every document read (None = read as missing).
     reads: dict[str, Optional[int]] = field(default_factory=dict)
-    # (parent, serialized StructuredQuery, result fingerprint) per query.
     queries: list[tuple[str, bytes, tuple]] = field(default_factory=list)
 
-
-# ── Small value helpers ────────────────────────────────────────────────────
 
 
 def _us_to_pb(us: int) -> timestamp_pb2.Timestamp:
@@ -268,8 +115,7 @@ def _us_to_pb(us: int) -> timestamp_pb2.Timestamp:
 
 
 def _pb_to_us(ts: timestamp_pb2.Timestamp) -> tuple[int, int]:
-    # Compared as (seconds, nanos) so a sub-microsecond precondition from a
-    # foreign clock never matches by rounding.
+    # Compare (seconds, nanos) so sub-microsecond timestamps never match by rounding.
     return ts.seconds, ts.nanos
 
 
@@ -283,8 +129,6 @@ def _datetime_us(value: datetime) -> int:
 
 
 class _Name:
-    """The ``__name__`` pseudo-field: a document's own path."""
-
     __slots__ = ("segments",)
 
     def __init__(self, rel: str) -> None:
@@ -292,11 +136,7 @@ class _Name:
 
 
 def _sort_key(value: Any) -> tuple:
-    """Firestore's total order over values, as a Python-comparable key.
-
-    Equal keys ⇔ Firestore-equal values (so ``1 == 1.0``, but ``True != 1``,
-    which Python's own ``==`` gets wrong).
-    """
+    """Return Firestore total-order sort key distinguishing bool from int."""
     if value is None:
         return (0,)
     if isinstance(value, bool):
@@ -373,12 +213,7 @@ def _project(data: dict, paths: Iterable[str]) -> dict:
 
 
 def _same_fields(a: dict, b: dict) -> bool:
-    """True when two documents hold the same Firestore VALUES.
-
-    Compared as encoded protobufs, never as Python dicts: Python's ``==``
-    calls ``True == 1`` equal and would hide a bool → int change, while the
-    stored values are typed. Map entries compare order-insensitively.
-    """
+    """Compare encoded protobufs rather than Python dicts so bool vs int differences hold."""
     return (
         _document_types.MapValue(fields=_helpers.encode_dict(a))._pb
         == _document_types.MapValue(fields=_helpers.encode_dict(b))._pb
@@ -386,7 +221,6 @@ def _same_fields(a: dict, b: dict) -> bool:
 
 
 def _reject_nested_arrays(value_pb, where: str) -> None:
-    """Firestore refuses an array that DIRECTLY contains an array."""
     kind = value_pb.WhichOneof("value_type")
     if kind == "array_value":
         for element in value_pb.array_value.values:
@@ -413,16 +247,9 @@ def _check_doc_rel(rel: str, full_name: str) -> None:
             )
 
 
-# ── The fake server (the transport the real client talks to) ─────────────
-
 
 class _FakeServer:
-    """In-memory stand-in for the Firestore GAPIC client.
-
-    Only the RPCs the application uses are implemented; any other attribute
-    access raises ``NotImplementedError`` naming it, so an unmodelled RPC
-    fails loudly instead of returning a MagicMock-shaped nothing.
-    """
+    """In-memory GAPIC transport stand-in failing loudly on unmodelled RPCs."""
 
     _IMPLEMENTED = frozenset({
         "commit", "begin_transaction", "rollback",
@@ -442,15 +269,13 @@ class _FakeServer:
         self._txn_seq = 0
         self._commit_attempts = 0
 
-    def __getattr__(self, name: str):  # only reached for unknown attributes
+    def __getattr__(self, name: str):
         if name.startswith("__"):
             raise AttributeError(name)
         raise UnmodelledRPC(
             f"fake Firestore does not model the {name!r} RPC; add it to "
             "tests/_fake_firestore.py deliberately rather than stubbing it."
         )
-
-    # ── paths & clock ──────────────────────────────────────────────────
 
     def tick(self) -> int:
         self.clock_us += _TICK_US
@@ -479,8 +304,6 @@ class _FakeServer:
             raise gexc.InvalidArgument(f"Transaction {txn_id!r} is invalid or has expired.")
         return state
 
-    # ── documents as protobufs ─────────────────────────────────────────
-
     def document_pb(self, rel: str, doc: _StoredDoc, mask: Optional[Iterable[str]]):
         data = _project(doc.data, mask) if mask is not None else doc.data
         return _document_types.Document(
@@ -496,8 +319,6 @@ class _FakeServer:
     def decode_value(self, value_pb) -> Any:
         return _helpers.decode_value(value_pb, self._client)
 
-    # ── transactions ───────────────────────────────────────────────────
-
     def begin_transaction(self, request, metadata=None, **_kwargs):
         options = request.get("options") if isinstance(request, dict) else None
         options_pb = getattr(options, "_pb", options)
@@ -508,12 +329,9 @@ class _FakeServer:
         return _firestore_types.BeginTransactionResponse(transaction=txn_id)
 
     def rollback(self, request, metadata=None, **_kwargs):
-        # Lenient on purpose: the real decorator rolls back after a failed
-        # commit, and a rollback error would MASK the original exception.
+        # Lenient rollback so a teardown error never masks the original exception.
         self._txns.pop(request.get("transaction"), None)
         return None
-
-    # ── reads ──────────────────────────────────────────────────────────
 
     def batch_get_documents(self, request, metadata=None, **kwargs):
         self._refuse_read_time(request)
@@ -623,8 +441,6 @@ class _FakeServer:
             return (sum(nums) / len(nums)) if nums else None
         raise NotImplementedError(f"fake Firestore does not model aggregation {kind!r}")
 
-    # ── query execution ────────────────────────────────────────────────
-
     def execute(self, parent: str, sq) -> list[tuple[str, _StoredDoc]]:
         if len(sq.from_) != 1:
             raise NotImplementedError("fake Firestore models single-collection queries only")
@@ -656,7 +472,7 @@ class _FakeServer:
             for parts, _desc in orders:
                 present, value = self._value_at(rel, doc, parts)
                 if not present:
-                    ok = False  # an ordered field must exist on the document
+                    ok = False
                     break
                 keys.append(_sort_key(value))
             if ok:
@@ -792,7 +608,7 @@ class _FakeServer:
             if op in _RANGE_OPS:
                 ok_ = _sort_key(operand)
                 if vk[0] != ok_[0] or vk == (2, 0) or ok_ == (2, 0):
-                    return False  # range filters match only the operand's type; NaN never
+                    return False
                 c = _cmp(vk, ok_)
                 return {
                     _Op.LESS_THAN: c < 0, _Op.LESS_THAN_OR_EQUAL: c <= 0,
@@ -810,8 +626,6 @@ class _FakeServer:
             raise NotImplementedError(f"field operator {op}")
         raise NotImplementedError(f"filter type {kind!r}")
 
-    # ── commits ────────────────────────────────────────────────────────
-
     def commit(self, request, metadata=None, **kwargs):
         txn_id = request.get("transaction") or None
         writes = [getattr(w, "_pb", w) for w in request.get("writes") or []]
@@ -820,7 +634,7 @@ class _FakeServer:
         ops = tuple((self._op_kind(w), self.rel(self._write_name(w))) for w in writes)
         info = CommitInfo(index=index, transaction=txn_id, ops=ops)
         for hook in list(self.commit_hooks):
-            hook(info)  # may raise: the commit then applies nothing
+            hook(info)
 
         if self.max_writes_per_commit is not None and len(writes) > self.max_writes_per_commit:
             raise gexc.InvalidArgument(
@@ -846,7 +660,7 @@ class _FakeServer:
 
         commit_us = self.tick()
         working = dict(self.docs)
-        results = [self._apply(working, w, commit_us) for w in writes]  # may raise
+        results = [self._apply(working, w, commit_us) for w in writes]
         self.docs = working
         if txn_id is not None:
             self._txns.pop(txn_id, None)
@@ -870,8 +684,6 @@ class _FakeServer:
                     stale.append(f"(query on {parent or '/'})")
                     break
         if stale:
-            # The server ends an aborted transaction; the real decorator
-            # then begins a new one and re-runs the function.
             self._txns.pop(txn_id, None)
             raise gexc.Aborted(
                 "Transaction aborted: data read by the transaction changed "
@@ -903,12 +715,7 @@ class _FakeServer:
 
     @staticmethod
     def _transform_operands(t) -> list:
-        """The operand VALUES of a transform, as the field would hold them.
-
-        The array transforms are wrapped back into one array value: the
-        elements land INSIDE the field's array, so an element that is itself
-        an array is a nested array even though no single operand nests.
-        """
+        """Extract transform operand values (wrapping array transforms to catch nested arrays)."""
         kind = t.WhichOneof("transform_type")
         if kind in ("increment", "maximum", "minimum"):
             return [getattr(t, kind)]
@@ -956,20 +763,18 @@ class _FakeServer:
                     if present:
                         _set_path(data, parts, copy.deepcopy(value))
                     else:
-                        _delete_path(data, parts)  # DELETE_FIELD: in the mask, not in the fields
+                        _delete_path(data, parts)
             else:
                 data = fields
             transforms = list(w.update_transforms)
-        else:  # legacy stand-alone transform write
+        else:
             data = copy.deepcopy(current.data) if current is not None else {}
             transforms = list(w.transform.field_transforms)
         transform_results = [
             _helpers.encode_value(self._apply_transform(data, t, commit_us)) for t in transforms
         ]
         if current is not None and _same_fields(current.data, data):
-            # « If the write did not actually change the document, this will
-            # be the previous update_time » (WriteResult). The document is
-            # left exactly as it was — update_time included.
+            # No-op writes keep the previous update_time per Firestore WriteResult contract.
             return _write_types.WriteResult(
                 update_time=_us_to_pb(current.update_us), transform_results=transform_results,
             )
@@ -1012,15 +817,8 @@ class _FakeServer:
         _set_path(data, parts, result)
         return result
 
-    # ── direct access (setup, assertions, concurrent writers) ──────────
-
     def normalize(self, data: dict, where: str) -> dict:
-        """Round-trip *data* through the REAL codec, as the store would.
-
-        A value the client cannot encode raises ``TypeError`` (as it would at
-        staging); a nested array raises ``InvalidArgument`` (as the server
-        would at commit); naive datetimes come back aware UTC.
-        """
+        """Round-trip data through the real Firestore codec and reject nested arrays."""
         if not isinstance(data, dict):
             raise TypeError(f"a document must be a dict, not {type(data).__name__}")
         encoded = _helpers.encode_dict(data)
@@ -1036,7 +834,7 @@ class _FakeServer:
         now = self.tick()
         current = self.docs.get(rel)
         if current is not None and _same_fields(current.data, normalized):
-            return  # a write that changes nothing keeps its update_time
+            return
         created = current.create_us if current is not None else now
         self.docs[rel] = _StoredDoc(data=normalized, create_us=created, update_us=now)
 
@@ -1046,20 +844,13 @@ class _FakeServer:
         self.docs.pop(rel, None)
 
 
-# ── The client ─────────────────────────────────────────────────────────────
-
 
 def _clean_rel(path: str) -> str:
     return str(path).strip("/")
 
 
 class FakeFirestore(_RealClient):
-    """A REAL ``firestore.Client`` wired to the in-memory server above.
-
-    Monkeypatch it in wherever a module holds ``db`` (see :func:`install`).
-    The helper methods below are for test SETUP and ASSERTIONS; the code
-    under test should only ever use the ordinary client API.
-    """
+    """Real firestore.Client subclass backed by _FakeServer; patch onto module.db via install()."""
 
     def __init__(
         self,
@@ -1071,14 +862,8 @@ class FakeFirestore(_RealClient):
         self._fake_server = _FakeServer(self, max_writes_per_commit)
         self._firestore_api_internal = self._fake_server
 
-    # ── setup ──────────────────────────────────────────────────────────
-
     def seed(self, path: str, data: dict) -> None:
-        """Store *data* at document *path* directly (no RPC is logged).
-
-        Goes through the real codec, so what a test seeds is exactly what
-        the store could hold.
-        """
+        """Seed normalized data at path directly without logging an RPC."""
         self._fake_server.direct_write(_clean_rel(path), data)
 
     def seed_collection(self, collection_path: str, docs: dict[str, dict]) -> None:
@@ -1087,29 +872,17 @@ class FakeFirestore(_RealClient):
             self.seed(f"{base}/{doc_id}", data)
 
     def external_write(self, path: str, data: dict) -> None:
-        """Simulate ANOTHER process writing *path* (outside any transaction).
-
-        Advances the document's ``update_time`` — so a transaction that read
-        it aborts at commit and a ``last_update_time`` precondition taken
-        before it no longer matches — PROVIDED *data* differs from what is
-        stored. Writing identical data changes nothing, exactly as a real
-        no-op write does: to model a concurrent writer, write a new value.
-        """
+        """Write data outside transactions; advances update_time only when stored values change."""
         self._fake_server.direct_write(_clean_rel(path), data)
 
     def external_delete(self, path: str) -> None:
-        """Simulate another process deleting *path*."""
         self._fake_server.direct_delete(_clean_rel(path))
 
-    # ── assertions ─────────────────────────────────────────────────────
-
     def peek(self, path: str) -> Optional[dict]:
-        """Deep copy of the stored document at *path*, or ``None``. No RPC."""
         doc = self._fake_server.docs.get(_clean_rel(path))
         return copy.deepcopy(doc.data) if doc is not None else None
 
     def peek_collection(self, collection_path: str) -> dict[str, dict]:
-        """``{doc_id: data}`` of one collection (not its subcollections)."""
         base = _clean_rel(collection_path)
         out = {}
         for rel, doc in self._fake_server.docs.items():
@@ -1142,12 +915,7 @@ class FakeFirestore(_RealClient):
         self._fake_server.commits.clear()
 
     def add_commit_hook(self, hook: Callable[[CommitInfo], None]) -> Callable[[], None]:
-        """Run *hook* at the start of every commit attempt; returns a remover.
-
-        A hook that RAISES models a server-side failure of that commit —
-        nothing of it is applied. A hook that calls :meth:`external_write`
-        models a concurrent writer racing the commit.
-        """
+        """Register a pre-commit hook(CommitInfo) and return a remover callback."""
         self._fake_server.commit_hooks.append(hook)
 
         def _remove() -> None:
@@ -1158,11 +926,7 @@ class FakeFirestore(_RealClient):
 
 
 def install(monkeypatch, *modules, fake: Optional[FakeFirestore] = None) -> FakeFirestore:
-    """Patch ``module.db`` on every module given; return the fake.
-
-    ``monkeypatch.setattr`` raises on a module without a ``db`` attribute, so
-    a typo cannot silently patch nothing.
-    """
+    """Monkeypatch module.db on each given module to a shared FakeFirestore."""
     fake = fake if fake is not None else FakeFirestore()
     for module in modules:
         monkeypatch.setattr(module, "db", fake)

@@ -1,21 +1,4 @@
-{# Invitation à transmettre des documents (portail L1, annexe A.1) — corps du
-   courriel. Rendu par services/portail_emission._corps_invitation et expédié
-   par Graph. AUTOESCAPÉ (display_label est saisi par le juriste).
-
-   Volontairement SANS bordereau ni styles en ligne, contrairement à l'accusé
-   de réception : une invitation est une lettre courte, pas une pièce
-   probante. Ce registre est le même dans les deux invitations.
-
-   Le paragraphe propre à cette file est le deuxième — tout ce qui suit
-   l'include est commun aux deux courriels.
-
-   Contexte attendu :
-     display_label        : la SEULE désignation que le client voit
-     display_label_phrase : le même, sans son éventuel préfixe « Dossier »
-     lien                 : lien de connexion Firebase (usage unique)
-     max_file_mb          : taille maximale par fichier
-     + le contexte de _invitation_pied.html
-#}
+{# Invitation à transmettre des documents — courriel autoescapé (display_label, display_label_phrase, lien, max_file_mb). #}
 {% extends "reception/_courriel_cadre.html" %}
 {% set _en = (lang is defined and lang == 'en') %}
 {% block email_kicker %}{{ 'Document transmission' if _en else 'Transmission de documents' }}{% endblock %}
@@ -36,9 +19,7 @@ text, emails (EML, MSG), ZIP archives, audio, and video; maximum size of
 {% else %}
 <p style="margin: 0 0 12px 0;">Bonjour,</p>
 
-{# display_label_phrase = le libellé SANS son éventuel préfixe « Dossier »,
-   dérivé par le Python : le libellé par défaut est « Dossier {n°} », et la
-   phrase disait « du dossier Dossier 2026-001 ». #}
+{# display_label_phrase retire un éventuel préfixe « Dossier » dérivé côté serveur. #}
 <p style="margin: 0 0 14px 0;">Dans le cadre du dossier {{ display_label_phrase }}, vous êtes invité(e) à
 transmettre vos documents de façon sécurisée&nbsp;:</p>
 
@@ -46,9 +27,7 @@ transmettre vos documents de façon sécurisée&nbsp;:</p>
   <a href="{{ lien }}" style="display: inline-block; background-color: #111827; color: #FFFFFF; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-weight: 600; font-size: 14px;">transmettre mes documents</a>
 </p>
 
-{# Même énumération, mot pour mot, que la page du portail et son erreur 422
-   (client/templates/documents.html, client/routes.py) — l'omission
-   audio/vidéo réparée le 2026-08-11 en ajoutant courriels + ZIP. #}
+{# Liste alignée mot pour mot avec client/templates/documents.html et l'erreur 422. #}
 <p style="margin: 0 0 12px 0; padding: 10px 12px; background-color: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 6px; font-size: 13px; color: #374151;">Formats admis : PDF, images (JPEG, PNG, HEIC, TIFF), documents Office,
 texte, courriels (EML, MSG), archives ZIP, audio et vidéo ; taille maximale
 de {{ max_file_mb }} Mo par fichier.</p>

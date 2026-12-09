@@ -57,14 +57,7 @@ ALLOWED_ATTRS = {
 
 
 def markdown_to_safe_html(text: str) -> str:
-    """Markdown → bleach-sanitized HTML, the ONE composed pipeline.
-
-    The constants above were already shared, but the two-call composition
-    itself had been copied verbatim three times (the screen's Jinja filter
-    in main.py and this module's .docx conversion)
-    — audit 2026-08-26. Screen, paper and mail render through this exact
-    function so they can never drift.
-    """
+    """Single Markdown -> bleach-sanitized HTML pipeline shared across screen, paper, and mail."""
     html = _markdown_lib.markdown(
         text,
         extensions=MD_EXTENSIONS,
@@ -290,31 +283,13 @@ _HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 _LIST_INDENT_STEP = 720   # twips per level
 _LIST_HANGING = 360
 
-# The host's Word numbering is the one thing of its pPr NO produced block may
-# inherit (SPEC H.4 §13 L1, lot 2A T4): this path numbers its own lists with
-# literal glyphs, so a host seeded with ``numPr`` numbered every heading,
-# item, quotation, rule and table-cell paragraph a SECOND time — Word's
-# number in front of the computed one. Unreachable while ``{{note.contenu}}``
-# sat in an ordinary paragraph; a block placed in a numbered list paragraph
-# made it the whole document.
-#
-# The host's ``numPr`` is REPLACED by the explicit « numbering removed » —
-# ``numId`` 0, which ECMA-376 §17.9.18 reserves for exactly that and which
-# Word writes itself when numbering is switched off — never merely DROPPED.
-# A ``numPr`` is also how Word switches OFF the numbering a paragraph STYLE
-# carries (« List Number » + ``numId`` 0), and over a numbered style it is how
-# a restarted list is written: dropped, either one hands the produced
-# paragraphs back to the STYLE's numbering — the double numbering again, and
-# in the first case on a host that was not numbered at all (review of T4,
-# which had stripped it). The replacement happens ONCE, on the seed
-# (:func:`_seed_without_numbering`), so every site that merges it — body
-# paragraph, heading, list item, quote, code block, rule, table cell, the
-# empty-input paragraph — inherits it. A host with no ``numPr`` is untouched
-# byte for byte (``tests/test_fill_engine_golden.py``).
-#
-# Out of reach, knowingly: numbering carried by the host's STYLE alone
-# (``pStyle`` « List Number », no direct ``numPr``) lives in styles.xml, which
-# this converter never reads — such a host still numbers every block.
+# Replace host ``numPr`` with ECMA-376 §17.9.18 explicit "numbering removed"
+# (``numId`` 0), never simply drop it. Because markdown_docx numbers lists with
+# literal glyphs, inheriting a host ``numPr`` would double-number every generated
+# paragraph; conversely, dropping ``numPr`` outright would re-activate numbering
+# inherited from a paragraph style (e.g. "List Number"). Applied once on the seed
+# via :func:`_seed_without_numbering`; untouched if host has no ``numPr``.
+# Style-only numbering in ``styles.xml`` is not read here.
 _NUMBERING_REMOVED = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr>'
 
 

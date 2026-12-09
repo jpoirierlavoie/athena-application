@@ -1,26 +1,11 @@
-"""The metadata block a DAV serializer appends to DESCRIPTION — taken back
-off what the phone sends (pure: no Firestore, no Flask).
+"""Strip DAV-appended DESCRIPTION metadata blocks returned by phone clients.
 
-``hearing_to_vevent`` appends « Dossier:/Type:/Modalité:/… » lines to a
-hearing's notes, ``task_to_vtodo`` a « Dossier: … » line to a task's
-description: display for the phone, never part of the record. The phone
-sends the text back as it was served, so each model strips its own block
-before storing (``models.hearing`` / ``models.task``
-``strip_dav_description_suffix``).
-
-Until the finitions (sync-7) only the block that was the exact TAIL of the
-incoming text was removed. Two ordinary phone gestures defeated that: the
-lawyer typing at the END of the description — where the phone shows the
-block, so the natural place — which leaves the block in the middle; and a
-calendar app moving an event between collections, which re-uploads it
-under a new name (the create branch, where nothing was stripped at all). The
-block then landed in the stored text for good, and was served again with a
-fresh block after it.
-
-:func:`remove_served_block` removes the block wherever it stands as a run
-of WHOLE lines — the serializer's exact output, never a line the lawyer
-retouched (a single changed character keeps the whole run). Linear: one
-pass over the lines, no regex.
+Pure (no Firestore, no Flask). Serializers append display lines (e.g.
+``Dossier:/Type:/Modalité:``) that clients echo back in ``PUT`` bodies—sometimes
+in the middle of the text if the user types after them, or on create when moving
+between collections. :func:`remove_served_block` performs a linear, no-regex
+line scan removing exact contiguous whole-line matches while preserving any
+lawyer-edited lines intact.
 """
 
 from __future__ import annotations

@@ -1,10 +1,7 @@
-"""DAV protocol endpoints — CardDAV, CalDAV, RFC-5545.
+"""DAV protocol endpoints — CardDAV, CalDAV, RFC 5545.
 
-This module registers a top-level ``dav_bp`` blueprint that:
-1. Provides ``/.well-known/carddav`` and ``/.well-known/caldav`` redirects.
-2. Handles PROPFIND on the DAV root (``/dav/``) for principal/collection
-   discovery so DavX5 can locate all four sub-collections.
-3. Imports and registers the sub-blueprints for each protocol.
+Registers ``/.well-known/*`` redirects, ``/dav/`` principal/collection discovery,
+and the CardDAV/CalDAV sub-blueprints.
 """
 
 import xml.etree.ElementTree as ET
@@ -30,29 +27,10 @@ dav_bp = Blueprint("dav", __name__)
 
 
 def _root_read_unavailable(check: str) -> Response:
-    """503 — the root could not read what discovery must list.
+    """Return 503 + Retry-After when root discovery cannot read dossiers or CTags.
 
-    The answer the dossier collections give on a failed strict read since
-    lot 1a (``dav.dossier_collections._read_unavailable``): 503 +
-    ``Retry-After``. Never a 207 listing fewer collections than exist (fixes
-    of lot 4: the fail-open ``list_dossiers`` turned a Firestore blip into a
-    207 advertising zero dossier collections — a false statement about the
-    firm).
-
-    What this 503 does NOT do by itself is keep the phone's collections
-    (review of the fixes, davx5-ose read 2026-09-29): DavX5's
-    ``HomeSetRefresher`` swallows any home-set error but 403/404/410, marks
-    every collection it did not rediscover « without home-set » — all of
-    them here —, and ``CollectionsWithoutHomeSetRefresher`` then PROPFINDs
-    each at Depth:0 and deletes it locally on a 403/404/410. What keeps them
-    through an outage is each collection's OWN answer, a 503 on a failed
-    read too (``dav.dossier_collections._resolve_scope``,
-    ``models.dossier.get_dossier_for_dav``): any other error aborts the
-    refresh, which DavX5 retries later, and deletes nothing.
-
-    Called from inside the ``except``, so the ERROR line carries the
-    traceback. *check* is ``dossiers`` (the per-status queries) or
-    ``ctags`` (the batched CTag read). Never a name or a title.
+    Never return a partial 207; each collection's own 503 keeps DavX5 from
+    deleting collections during an outage. *check* is ``dossiers`` or ``ctags``.
     """
     log_unexpected("dav root propfind read failed", check=check)
     log_dav_operation("propfind", "root", status_code=503,
@@ -61,8 +39,6 @@ def _root_read_unavailable(check: str) -> Response:
     resp.headers["Retry-After"] = "30"
     return resp
 
-
-# ── Well-known redirects (DavX5 discovery) ────────────────────────────────
 
 @dav_bp.route("/.well-known/carddav", methods=["GET", "PROPFIND"])
 def well_known_carddav() -> Response:
@@ -73,8 +49,6 @@ def well_known_carddav() -> Response:
 def well_known_caldav() -> Response:
     return redirect("/dav/", code=301)
 
-
-# ── DAV root (principal discovery) ────────────────────────────────────────
 
 @dav_bp.route("/dav/", methods=["OPTIONS"])
 @dav_auth_required
@@ -88,11 +62,7 @@ def dav_root_options() -> Response:
 @dav_bp.route("/dav/", methods=["PROPFIND"])
 @dav_auth_required
 def dav_root_propfind() -> Response:
-    """Return the principal resource and advertise available collections.
-
-    DavX5 issues PROPFIND on /dav/ to discover which collections exist.
-    We respond with the root plus child collection hrefs.
-    """
+    """Return the principal resource and advertise CardDAV/CalDAV collections."""
     depth = request.headers.get("Depth", "0")
     add_attributes(
         **{
@@ -107,7 +77,6 @@ def dav_root_propfind() -> Response:
         return Response("Corps de requête trop volumineux.", status=413)
     multistatus = make_multistatus()
 
-    # Root resource
     root_resp = add_response(multistatus, "/dav/")
     prop = add_propstat(root_resp)
 
@@ -122,7 +91,6 @@ def dav_root_propfind() -> Response:
         cup = ET.SubElement(prop, dav_tag("current-user-principal"))
         ET.SubElement(cup, dav_tag("href")).text = "/dav/"
 
-    # Tell DavX5 where to find address book and calendars
     if propfind_requests_prop(body, dav_tag("addressbook-home-set")) or propfind_requests_prop(body, "{urn:ietf:params:xml:ns:carddav}addressbook-home-set"):
         from dav.xml_utils import carddav_tag
         ahs = ET.SubElement(prop, carddav_tag("addressbook-home-set"))
@@ -132,7 +100,6 @@ def dav_root_propfind() -> Response:
         chs = ET.SubElement(prop, caldav_tag("calendar-home-set"))
         ET.SubElement(chs, dav_tag("href")).text = "/dav/"
 
-    # Depth:1 — include child collections with proper resource types
     if depth == "1":
         from dav.xml_utils import carddav_tag
         from dav.carddav import ADDRESSBOOK_DISPLAY_NAME
@@ -149,11 +116,7 @@ def dav_root_propfind() -> Response:
         )
         from models import dossier as dossier_model
 
-        # -- Static collections (addressbook + \u00ab G\u00e9n\u00e9ral \u00bb) ----------------
-        # \u00ab G\u00e9n\u00e9ral \u00bb carries every item belonging to no dossier \u2014 hearings,
-        # tasks AND notes \u2014 with exactly the shape of a dossier collection.
-        # It replaced the split /dav/calendar/ + /dav/tasks/ pair in July
-        # 2026; both of those URLs are gone.
+        # « Général » carries unattached hearings, tasks, and notes with dossier-collection shape.
         static_collections = [
             ("/dav/addressbook/", ADDRESSBOOK_DISPLAY_NAME, "addressbook", None),
             (GENERAL_PATH, GENERAL_DISPLAY_NAME, "calendar", None),
@@ -163,26 +126,8 @@ def dav_root_propfind() -> Response:
             GENERAL_PATH: GENERAL_COLLECTION,
         }
 
-        # Resolve active dossiers first so every collection's CTag can be
-        # fetched in a single batched read instead of one get per dossier.
-        # ONE query per status of dav.sync.ACTIVE_DOSSIER_STATUSES — the list
-        # the collection's own handlers and the drain (services/dossier_dav)
-        # read too, so discovery can never advertise a collection the drain
-        # treats as closed, nor hide one it treats as open (lot 4a: this
-        # listing used to hard-code its two statuses).
-        #
-        # STRICT on the query, TOLERANT per document (fixes of lot 4). A
-        # failed read answers 503 + Retry-After and lists NOTHING — never a
-        # 207 missing collections that exist (DavX5 then re-probes each one
-        # at its own URL, whose 503 on the same outage is what keeps it:
-        # see _root_read_unavailable). One document the
-        # listing cannot read is skipped (logged by id) and the others are
-        # listed: models.dossier.list_dossiers_by_status_strict skips what
-        # the migration cannot read, the loop below what this listing cannot
-        # render (a display name built from a non-string field). Everything
-        # a collection's <D:response> needs is computed HERE, before any of
-        # them is written, so a skipped dossier never leaves a half-built
-        # response in the multistatus.
+        # Strict queries on ACTIVE_DOSSIER_STATUSES (503 on error, never partial 207);
+        # skip unreadable individual docs before building multistatus responses.
         active_dossiers: list[dict] = []
         try:
             for status in ACTIVE_DOSSIER_STATUSES:
@@ -203,10 +148,7 @@ def dav_root_propfind() -> Response:
                     raise ValueError("dossier without a usable id")
                 if did in seen_ids:
                     continue
-                # Shared with the collection's own PROPFIND: the two used to
-                # build this string separately and had drifted (one prefixed
-                # the product name, the other did not), so the label a
-                # client showed depended on which response it had last read.
+                # Shared with collection PROPFIND so labels cannot drift.
                 display_name = collection_display_name(dossier)
             except Exception:
                 did = dossier.get("id") if isinstance(dossier, dict) else None
@@ -238,16 +180,11 @@ def dav_root_propfind() -> Response:
             elif coll_type == "calendar":
                 ET.SubElement(rt, caldav_tag("calendar"))
 
-            # No product prefix: DavX5 already shows the account name above
-            # the collection list, so "Pallas Athena \u2014 " was repeated on
-            # every row and ate the width the actual label needs.
+            # Omit product prefix because DavX5 shows the account name above rows.
             ET.SubElement(child_prop, dav_tag("displayname")).text = coll_name
 
             if coll_type == "calendar":
-                # « Général » is mixed-component like every dossier
-                # collection, and reads the SAME constant — discovery and the
-                # collection's own PROPFIND cannot promise different
-                # capabilities.
+                # Share DOSSIER_COMPONENTS so discovery and collection PROPFIND match.
                 sccs = ET.SubElement(
                     child_prop,
                     caldav_tag("supported-calendar-component-set"),
@@ -262,7 +199,6 @@ def dav_root_propfind() -> Response:
                     ctags.get(sync_name, "")
                 )
 
-        # -- Dynamic per-dossier collections -------------------------------
         for did, display_name in dossier_entries:
             coll_path = f"/dav/dossier-{did}/"
             sync_name = f"dossier:{did}"
@@ -276,9 +212,7 @@ def dav_root_propfind() -> Response:
 
             ET.SubElement(child_prop, dav_tag("displayname")).text = display_name
 
-            # Imported, never re-listed: discovery here and the collection's
-            # own PROPFIND must advertise the identical component set, or the
-            # client is promised a capability the collection then denies.
+            # Share DOSSIER_COMPONENTS so discovery and collection PROPFIND match.
             sccs = ET.SubElement(
                 child_prop,
                 caldav_tag("supported-calendar-component-set"),

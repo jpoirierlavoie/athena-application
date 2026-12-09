@@ -1,16 +1,8 @@
 """Client-chosen DAV identifiers: the resource name and the object UID.
 
-A CalDAV/CardDAV client names a NEW resource in its URL
-(``PUT /dav/…/<name>.ics|.vcf``) and carries its own UID in the body. The
-server must store the object under BOTH, or the client's href 404s on every
-later GET/PUT and a copy with another UID syncs back down — a duplicate on
-the device. Four creators honour them through an explicit ``dav_id`` /
-``dav_uid`` keyword (``models.task.create_task``, lot 0b B3,
-``models.partie.create_partie``, lot 0b B7, ``models.hearing.create_hearing``
-and ``models.note.create_note``, lot 1a), so the rule of what a client may
-choose lives HERE, once: a second copy per model would drift.
-
-No Firestore here — pure, importable without the client.
+CalDAV/CardDAV clients name a new resource in the URL and carry a UID in the
+body. Creators honour both via ``dav_id`` and ``dav_uid`` so hrefs do not 404
+or sync back as duplicates. Kept pure (no Firestore import).
 """
 
 from typing import Optional

@@ -108,21 +108,10 @@ def _attach_computed_fields(documents: list[dict]) -> None:
 
 
 def _attach_folder_counts(folders: list[dict], dossier_id: str) -> None:
-    """Attach the row count AND the subtree counts the delete dialog needs.
-
-    ONE pass over two queries (``subtree_index``) instead of one query per
-    folder — the N+1 the July 2026 note removed from the dossier tab still
-    lived here. The subtree figures are what the destructive confirmation
-    announces, so they must count the whole tree, not the top level. Fails
-    to zeros rather than breaking the listing; the dialog then offers no
-    « tout supprimer » (see the template's guard on ``_subtree_documents``),
-    and since lot 2A (T2) it POSTS those zeros back — so the model refuses
-    a folder that is not really empty instead of emptying it unseen.
-    """
+    """Attach direct and subtree folder counts in one pass (degrades to 0 on error)."""
     from models.folder import is_system_folder, subtree_index
 
-    # EVERY folder of the dossier, from the same read as the counts: the
-    # « dossier de l'application » judgement needs the whole tree (below).
+    # Whole-tree read needed for system-folder detection below.
     all_folders: list[dict] = []
     try:
         index = subtree_index(dossier_id, folders_out=all_folders)
@@ -130,28 +119,16 @@ def _attach_folder_counts(folders: list[dict], dossier_id: str) -> None:
         logger.warning("folder counts unavailable for the browser")
         index = {}
         all_folders = []
-    # When the read failed, the current level is all there is. That errs on
-    # the safe side: a leftover root « Projets » whose stamped successor
-    # sits under « Travaux » then reads as the legacy holder, so « Renommer »
-    # is hidden — refusing a rename by mistake costs a click.
+    # Fail safe to current-level folders when subtree read fails.
     context = all_folders or folders
     for f in folders:
         counts = index.get(f["id"]) or {}
         f["_item_count"] = counts.get("direct", 0)
         f["_subtree_documents"] = counts.get("documents", 0)
         f["_subtree_folders"] = counts.get("folders", 0)
-        # WHICH records the dialog announces, not only how many (review of
-        # T2): posted back, it refuses a swap the counts cannot see. Absent
-        # when the index failed — the zero counts already refuse then.
+        # Subtree fingerprint catches concurrent moves into folder before delete.
         f["_subtree_fingerprint"] = counts.get("fingerprint", "")
-        # The seven folders of the application (Mandat, Factures, Déboursés,
-        # Correspondance, Reçus du portail, Travaux, Projets) do not rename — the
-        # menu hides the action; the model refuses it anyway. Judged over
-        # EVERY folder of the dossier, as rename_folder judges it: since the
-        # default tree the stamped « Projets » sits under « Travaux », and
-        # judged over the root listing alone, a leftover unstamped root
-        # « Projets » would read as the legacy holder (models.folder
-        # .is_system_folder) while the model lets it be renamed.
+        # System folders cannot rename (judged across full dossier tree).
         f["_system"] = is_system_folder(f, context)
 
 
@@ -168,15 +145,11 @@ def document_list() -> str:
     search = request.args.get("q", "").strip()
     sort_by = request.args.get("sort", "created_at")
     page = request.args.get("page", 1, type=int)
-    # The landing's own states (2026-11-12): its page read failed, and how
-    # many documents its date order cannot list (no created_at).
     lecture_impossible = False
     sans_date = 0
     pagination = None
 
-    # No dossier, no search, the default date sort: the landing, read one
-    # page at a time. The search box and the name / size sorts keep the
-    # whole read below (Python-side filter and sort; rare).
+    # Default browse path uses cursor pagination; search/custom sorts use full read.
     landing = not dossier_id and not search and sort_by not in ("name", "size")
 
     if landing:
@@ -185,7 +158,6 @@ def document_list() -> str:
         folders_list = []
         breadcrumb = []
     elif dossier_id and not search:
-        # When a dossier is selected and not searching, filter by folder
         documents = list_documents(
             dossier_id=dossier_id,
             folder_id=folder_id,
@@ -196,7 +168,6 @@ def document_list() -> str:
         _attach_folder_counts(folders_list, dossier_id)
         breadcrumb = get_folder_breadcrumb(dossier_id, folder_id)
     elif dossier_id and search:
-        # Search across all folders
         documents = list_documents(
             dossier_id=dossier_id,
             category=category_filter or None,
@@ -206,8 +177,6 @@ def document_list() -> str:
         folders_list = []
         breadcrumb = []
     else:
-        # No dossier selected, searching or sorted by name / size — every
-        # document, flat (the whole read).
         documents = list_documents(
             dossier_id=None,
             category=category_filter or None,
@@ -238,15 +207,10 @@ def document_list() -> str:
         "category_labels": CATEGORY_LABELS,
         "valid_categories": VALID_CATEGORIES,
         "pagination": pagination,
-        # Rebond des routes qui redirigent vers le navigateur avec un
-        # message d'erreur (archive zip…) — motif reception.
         "erreur": sanitize(request.args.get("erreur", ""), max_length=300),
-        # …et son pendant affirmatif : une suppression destructive dit ce
-        # qui a disparu, sans quoi elle ne laisse aucune trace à l'écran.
         "message": sanitize(request.args.get("message", ""), max_length=300),
         "lecture_impossible": lecture_impossible,
         "sans_date": sans_date,
-        # « Réessayer » reloads the same list (url_for drops a None).
         "retry_url": url_for("documents.document_list",
                              category=category_filter or None),
     }
@@ -254,9 +218,7 @@ def document_list() -> str:
     if _is_htmx():
         return render_template("documents/_browser.html", **ctx)
 
-    # The dossier <select>: four fields per dossier instead of every dossier
-    # whole (D3). Display-only, so a failed read says « indisponible »
-    # rather than offering an empty list as if the firm had no dossier.
+    # Fail-open dossier selector (displays unavailable instead of empty on read error).
     try:
         ctx["dossiers"] = list_dossiers_for_picker()
     except Exception:
@@ -266,15 +228,7 @@ def document_list() -> str:
 
 
 def _landing_page(category: Optional[str]) -> tuple:
-    """The landing's page: ``(documents, pagination, lecture_impossible,
-    sans_date)`` — the dossiers list's cursor discipline over
-    :func:`models.document.list_documents_page`.
-
-    The page read is STRICT; its failure (an outage, an index missing or
-    still building) is answered at 200 — htmx swaps only 2xx — with the
-    French « could not be read », never the empty state. The totals fail
-    open: a lost count hides the leap controls, nothing more.
-    """
+    """Fetch cursor-paginated landing page (strict page read, fail-open totals)."""
     cursor = request.args.get("cursor", "") or None
     trail = parse_trail(request.args.get("trail", ""))
     total = document_model.count_documents_page(category)
@@ -284,8 +238,7 @@ def _landing_page(category: Optional[str]) -> tuple:
         has_cursor=bool(cursor),
     )
     if page_offset:
-        # A leap has no path back through the trail; the page number
-        # carries the position from here on.
+        # Reset cursor trail on direct page leap.
         cursor, trail = None, []
     try:
         documents, next_cursor = document_model.list_documents_page(
@@ -294,9 +247,7 @@ def _landing_page(category: Optional[str]) -> tuple:
     except Exception:
         log_unexpected("document_list: landing page read failed")
         return [], None, True, 0
-    # Completeness: the date order cannot list a document without
-    # created_at (models.document.count_documents_unordered). Shown only
-    # when both counts are known.
+    # Count unordered documents (missing created_at) when both counts exist.
     everything = document_model.count_documents_unordered(category)
     sans_date = (everything - total
                  if total is not None and everything is not None
@@ -322,10 +273,7 @@ def document_detail(document_id: str) -> str:
     """Render the document detail/viewer page."""
     doc = get_document(document_id)
     if not doc:
-        # A refusal sent to this page (?erreur=, document_delete's) whose
-        # document cannot be shown — gone, or its read still failing — goes
-        # on to the browser, which prints it: it is never dropped on the
-        # way, which would leave the lawyer on a list with no word of it.
+        # Forward ?erreur= to browser list when detail cannot display the document.
         erreur = sanitize(request.args.get("erreur", ""), max_length=300)
         return redirect(url_for("documents.document_list",
                                 erreur=erreur or None))
@@ -345,8 +293,7 @@ def document_detail(document_id: str) -> str:
     # Folder tree for the move modal
     folder_tree = get_folder_tree(dossier_id) if dossier_id else []
 
-    # Le journal des analyses (SPEC Phase K §8.2). Échoue OUVERT — c'est
-    # un historique d'affichage, jamais une garde.
+    # Fail-open analysis audit log (display history only).
     analyses = document_model.list_analyses(document_id)
 
     linked_hearing = None
@@ -365,12 +312,8 @@ def document_detail(document_id: str) -> str:
         analyses=analyses,
         document=doc,
         linked_hearing=linked_hearing,
-        # D25 : la catégorie que l'analyse dérive, quand la catégorie du
-        # juriste — gardée — en diffère ; "" sinon (la note ambre).
+        # Derived analysis category shown as hint when differing from lawyer choice.
         categorie_suggeree=document_model.analysis_category_divergence(doc),
-        # Le refus de « Confirmer » voyage sur une redirection 2xx
-        # (?erreur=) ; la page ne le lisait pas, si bien qu'un refus — y
-        # compris « Aucune analyse à confirmer. » — ne paraissait jamais.
         erreur=sanitize(request.args.get("erreur", ""), max_length=300),
         signed_url=signed_url,
         category_labels=CATEGORY_LABELS,
@@ -421,29 +364,14 @@ def folder_zip():
 
 # ── Upload ────────────────────────────────────────────────────────────────
 
-# What the upload page says of a file whose filing could not be confirmed —
-# its single source. api_finaliser answers it (503, ``incertain``) when the
-# ingestion's outcome is UNKNOWN (the model's
-# ``concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR``: the record could not be
-# read back — the staging object is then KEPT for the page's re-post) and
-# when a replayed finalization cannot read the reserved id; the page
-# receives it through its JSON config for an answer lost on the way. It
-# names the page's real way to send that file again — its row's « Retirer
-# le fichier » (×), then the file added anew — since « Téléverser » never
-# re-sends a file left « incertain ».
+# Single message config key for uncertain upload finalizations.
 UPLOAD_UNCERTAIN = (
     "Le versement n'a pas pu être confirmé : vérifiez la liste des "
     "documents du dossier ; s'il n'y figure pas, retirez-le de cette "
     "liste (×) et ajoutez-le de nouveau."
 )
-# A staging reload that failed for another reason than its absence: this
-# call filed nothing, and the object may well be there — a failed read is
-# never « introuvable ».
+# Read failures fail closed (503) rather than pretending absence.
 STAGED_READ_FAILED = "Lecture du fichier téléversé impossible. Réessayez."
-# The dossier a finalization names could not be read: nothing was filed,
-# the staging object is untouched — never « Veuillez sélectionner un
-# dossier », which the lawyer did. Réception's « Verser » says the same
-# (routes/reception.verser imports it).
 DOSSIER_READ_FAILED = "Lecture du dossier impossible. Réessayez."
 
 
@@ -464,22 +392,16 @@ def document_upload_form() -> str:
         "documents/upload.html",
         dossier=dossier,
         dossiers=list_dossiers(),
-        # CHOICES, not LABELS: this is an INPUT form, and the legacy
-        # « procès_verbal » is no longer offered at creation. The edit form
-        # and the list filter keep the complete map — see the constant.
+        # CHOICES omits legacy procès_verbal at upload while keeping existing labels.
         category_choices=CATEGORY_CHOICES,
         folder_id=folder_id,
         folder_breadcrumb=folder_breadcrumb,
         errors=[],
-        # return_to est rejoué par le JS dans window.location à la fin du
-        # téléversement : validé DÈS LE RENDU — le POST multipart supprimé
-        # le passait par safe_internal_redirect, et sa disparition ne doit
-        # pas rouvrir la redirection ouverte (revue 2026-08-12).
+        # Validate return_to at render time before JS assigns window.location.
         return_to=safe_internal_redirect(
             request.args.get("return_to", ""), ""
         ),
-        # What the page's script reads from the server, in a <script
-        # type="application/json"> (CSP: no server value in the script).
+        # CSP: pass server config as JSON script tag.
         televersement_config={"incertain": UPLOAD_UNCERTAIN},
     )
 
@@ -527,14 +449,7 @@ def _check_upload_hearing(hearing_id: Optional[str], dossier_id: str) -> Optiona
 @documents_bp.route("/api/televersement", methods=["POST"])
 @login_required
 def api_televersement():
-    """Ouvre une session GCS reprenable pour un téléversement DIRECT.
-
-    Les octets vont du navigateur à GCS sans transiter par l'application —
-    App Engine Standard plafonne toute requête à 32 Mo, et le plafond
-    documents est à 200 Mo (décision 2026-08-12). L'objet naît sous
-    staging/{uid}/ ; api_finaliser le vérifie (sniff des octets) puis
-    l'ingère par copie côté serveur et consomme le staging.
-    """
+    """Open resumable GCS upload session under staging/{uid}/ (200 MB limit; bypasses 32 MB App Engine cap)."""
     donnees = request.get_json(silent=True) or {}
     nom = str(donnees.get("name") or "")
     try:
@@ -552,13 +467,7 @@ def api_televersement():
         return jsonify({
             "erreur": "Chaque fichier doit faire entre 1 octet et 200 Mo."
         }), 422
-    # Les métadonnées du formulaire sont jugées ICI, avant qu'un octet ne
-    # parte (lot 2A, revue de T1). Le modèle refuse désormais un nom
-    # d'affichage ou des étiquettes que `sanitize` retoucherait ; refusés
-    # seulement à la finalisation, ils coûtaient le téléversement entier
-    # (jusqu'à 200 Mo), le staging étant consommé sur refus. Une page
-    # d'avant ce contrôle n'envoie pas ces clés : leurs défauts passent, et
-    # la finalisation, qui refait le même jugement, reste l'autorité.
+    # Pre-validate submitted form metadata before starting upload when present.
     erreurs_meta = document_model.record_metadata_errors(
         _upload_metadata(donnees)
     )
@@ -573,8 +482,7 @@ def api_televersement():
         payload, code = hearing_err
         return jsonify(payload), code
 
-    # Type déclaré par le navigateur — indicatif seulement (l'ingestion
-    # re-sniffe les octets) ; réduit à l'ASCII imprimable.
+    # Browser MIME is untrusted; bytes are sniffed on finalization.
     ct = "".join(
         c for c in str(donnees.get("content_type") or "")
         if 32 <= ord(c) < 127
@@ -586,16 +494,11 @@ def api_televersement():
     printable = "".join(ch for ch in nom if ch.isprintable())
     safe = secure_filename(printable) or "document"
     objet = f"staging/{user_id}/{uuid.uuid4()}/{safe}"
-    # Origine CORS de la session = l'origine de la PAGE. En production le
-    # TLS se termine en amont de gunicorn et il n'y a pas de ProxyFix —
-    # request.scheme lirait « http » et le navigateur refuserait les PUT ;
-    # https est donc FORCÉ (le motif du portail : origin=f"https://{HOST}").
+    # Force https CORS origin in prod (upstream TLS terminates without ProxyFix).
     scheme = "https" if Config.ENV == "production" else (request.scheme or "http")
     try:
         blob = storage.bucket().blob(objet)
-        # size= : GCS refuse tout octet au-delà du déclaré (le vrai plafond,
-        # non contournable) ; origin= : la politique CORS vit sur la
-        # SESSION reprenable, pas sur le bucket.
+        # Enforce size ceiling and CORS origin on the resumable upload session.
         url = blob.create_resumable_upload_session(
             content_type=ct, size=size, origin=f"{scheme}://{request.host}",
         )
@@ -610,28 +513,7 @@ def api_televersement():
 @documents_bp.route("/api/finaliser", methods=["POST"])
 @login_required
 def api_finaliser():
-    """Ingère un objet staging téléversé en direct → document du dossier.
-
-    Le staging est CONSOMMÉ quand l'issue est CONNUE : copié au chemin
-    canonique (réussite) ou supprimé (refus — des octets non conformes
-    n'ont rien à faire en staging non plus). Il est GARDÉ quand elle ne
-    l'est pas (lot « incertain », 2026-11-06 — renversant le « consommé
-    dans les deux issues » du lot des documents) : le modèle n'a pu relire
-    si le document a été versé — 503 ``incertain``. La page reprend alors
-    cette finalisation une fois, ~2 s plus tard : si le magasin répond, la
-    reprise tranche (le document déjà versé, ou ces octets versés une
-    fois) ; s'il ne répond toujours pas, la reprise ne verse rien : la
-    lecture stricte du dossier la refuse d'abord (503, le staging gardé,
-    que la règle staging/ balaie en 7 jours) ou, le dossier lisible, la
-    pré-lecture de l'identifiant réservé (le refus « réessayez » du modèle,
-    qui consomme le staging) ; la page garde « incertain » dans les deux
-    cas — la copie canonique, elle, reste. Une lecture ratée du dossier ou du
-    staging lui-même répond 503 sans y toucher (rien n'est versé), jamais
-    « sélectionnez un dossier » ni « introuvable ». Un staging jamais
-    finalisé (navigateur fermé en plein transfert) est un orphelin inerte
-    que la règle de cycle de vie du bucket balaie (préfixe staging/,
-    7 jours).
-    """
+    """Verify staged bytes, ingest to canonical storage, and consume staging except on uncertain 503."""
     donnees = request.get_json(silent=True) or {}
     objet = str(donnees.get("objet") or "")
     nom = str(donnees.get("name") or "").strip() or "document"
@@ -642,25 +524,15 @@ def api_finaliser():
     except storage_identity.StorageIdentityUnavailable as exc:
         return jsonify({"erreur": storage_identity.public_message(exc)}), 503
     if not objet.startswith(f"staging/{user_id}/"):
-        # Le client ne nomme jamais que SES objets staging — tout autre
-        # chemin est une charge forgée.
+        # Restrict to caller's staging/{uid}/{uuid4}/{name}; UUIDv4 reserves document id.
         return jsonify({"erreur": "Requête invalide."}), 400
-    # staging/{uid}/{uuid4}/{nom} — le segment uuid4, frappé par
-    # api_televersement, devient l'identifiant RÉSERVÉ du document : deux
-    # finalisations du même téléversement (double clic, requête rejouée
-    # dont la réponse s'est perdue) aboutissent à UN document, jamais deux
-    # (lot 2A, T1). Tout autre segment — `exports/` des archives zip, une
-    # charge forgée — est refusé ici, avant de toucher l'objet.
+    # Validate staging/{uid}/{uuid4}/{name}; UUIDv4 reserves document id for idempotency.
     segments = objet.split("/")
     if (len(segments) != 4 or not segments[3]
             or not document_model.is_canonical_uuid4(segments[2])):
         return jsonify({"erreur": "Requête invalide."}), 400
     document_id = segments[2]
-    # STRICT: the dossier decides what is filed and where. A blank id, or
-    # one no record can bear, is an absence; a failed read is not — it
-    # answers 503 with the staging object untouched (the fail-open reader
-    # turned a blip into « Veuillez sélectionner un dossier », about a
-    # dossier the form had named).
+    # Strict dossier read avoids mistaking outages for missing selection.
     if not document_model.is_addressable_id(dossier_id):
         return jsonify({"erreur": "Veuillez sélectionner un dossier."}), 422
     try:
@@ -685,13 +557,7 @@ def api_finaliser():
         blob = storage.bucket().blob(objet)
         blob.reload()
     except NotFound as exc:
-        # The same finalization, arriving AGAIN after the first one
-        # consumed the staging object (a request replayed by the network,
-        # or the upload page's one re-post of a finalization whose answer
-        # it lost). The reserved id says whether the upload landed: answer
-        # with its document rather than « introuvable », which would invite
-        # the lawyer to upload the file a second time. Read STRICTLY, for
-        # the same reason: a failed read is not « no document ».
+        # Strict check on reserved id makes replayed finalizations idempotent.
         try:
             deja = get_document_strict(document_id)
         except Exception as read_exc:
@@ -699,26 +565,18 @@ def api_finaliser():
                            exc_info=False,
                            document_id=sanitize_log_value(document_id),
                            error_type=type(read_exc).__name__)
-            # The outcome is UNKNOWN — this may be the replay of a
-            # finalization that filed the document —, never « Rien n'a été
-            # enregistré » (READ_UNAVAILABLE_ERROR), which the page would
-            # take for a refusal and re-send through a NEW upload: a second
-            # document. ``incertain``: the page re-posts once, and keeps
-            # this sentence unless the re-post settles it.
+            # Uncertain outcome returns 503 so upload page retries once idempotently.
             return jsonify({"erreur": UPLOAD_UNCERTAIN, "incertain": True}), 503
         if deja and deja.get("dossier_id") == dossier_id:
             return jsonify({"ok": True, "document_id": deja["id"]})
-        # The class only, never the traceback: a Storage error's text names
-        # the staging object, whose last segment is the client's file name.
+        # Log exception class only (error text contains staging filename).
         logger.error("documents: staging blob reload failed: %s",
                      type(exc).__name__)
         return jsonify({
             "erreur": "Fichier téléversé introuvable. Réessayez."
         }), 422
     except Exception as exc:
-        # A failed read, not an absence: this call filed nothing and the
-        # object may well be there — 503, the staging untouched. The class
-        # only, never the traceback (the error's text names the object).
+        # Read failure leaves staging object untouched (503, error class only).
         logger.error("documents: staging blob reload failed: %s",
                      type(exc).__name__)
         return jsonify({"erreur": STAGED_READ_FAILED}), 503
@@ -735,26 +593,12 @@ def api_finaliser():
         metadata,
         user_id,
         document_id=document_id,
-        # D18: a category the lawyer moved OFF the form's pre-selected
-        # default is his choice — the connector never replaces it.
+        # Preserve lawyer choice when category differs from upload default.
         lawyer_set_category=(
             metadata.get("category") != UPLOAD_DEFAULT_CATEGORY),
     )
     if document is None and concurrency.is_outcome_uncertain(errors):
-        # UNKNOWN — the model could not read back whether the record landed
-        # (this call's commit, or a concurrent finalization's): never a 422,
-        # which the page shows « rejeté » and re-sends through a NEW upload,
-        # a second document. The staging object is KEPT for the page's one
-        # re-post (``incertain``), which the reserved id, the create-only
-        # copy and the adoption of identical bytes make idempotent: when the
-        # store answers, it answers the landed record or files these bytes
-        # once. When it still does not, the re-post files nothing: the strict
-        # dossier read refuses it first (503, the staging kept for the
-        # staging/ 7-day rule) or, the dossier readable, the reserved
-        # pre-read does (the model's retryable refusal, which consumes the
-        # staging below); either way the page keeps « incertain » (the
-        # canonical copy stays). A page that never re-posts leaves the
-        # staging to the bucket's staging/ 7-day rule.
+        # Keep staging object on uncertain 503 commit so one retry settles idempotently.
         return jsonify({"erreur": UPLOAD_UNCERTAIN, "incertain": True}), 503
     if document is None and concurrency.READ_UNAVAILABLE_ERROR in errors:
         return jsonify({"erreur": concurrency.READ_UNAVAILABLE_ERROR}), 503
@@ -805,9 +649,6 @@ def _analyse_form_context() -> dict:
         "analyse_niveaux": [
             (n, tax.NIVEAU_LABELS.get(n, str(n))) for n in (0, 1, 2, 3)
         ],
-        # Annexe C : deux vocabulaires FERMÉS que le formulaire offrait en
-        # texte libre — donc invérifiables, et de toute façon vides parce
-        # que l'outil ne pouvait pas les fournir.
         "analyse_moyens_preuve": [
             (code, libelle, ancrage)
             for code, (libelle, ancrage) in tax.MOYENS_PREUVE.items()
@@ -927,17 +768,7 @@ def _form_text(key: str, value: object) -> str:
 
 
 def _analyse_changes(stored: dict, champs: dict) -> dict:
-    """The submitted analysis fields that DIFFER from the stored analysis.
-
-    The form posts all 25 fields every time; a field the lawyer did not
-    touch comes back as the form rendered it. Each is compared in THAT
-    shape — a list against its ``", "``-joined rendering (a comma inside an
-    item, like the non-downgrade motif, must not read as an edit), the level
-    against the stored int, a checkbox against the stored flag — so that
-    only a real edit reaches ``update_analyse``, which confirms and journals
-    whatever it receives. Pure; the returned values are the SUBMITTED ones,
-    for ``update_analyse`` to parse.
-    """
+    """Return submitted analysis fields that differ from stored values (pure)."""
     from models.document import _ANALYSE_BOOLEENS, _ANALYSE_LISTES
 
     changes: dict = {}
@@ -965,26 +796,7 @@ def _analyse_changes(stored: dict, champs: dict) -> dict:
 @documents_bp.route("/<document_id>/edit", methods=["POST"])
 @login_required
 def document_update(document_id: str) -> str:
-    """Handle metadata edit form submission.
-
-    Two model writes, ONE etag. The form was rendered from one version of
-    the document and carries its etag once. ``update_metadata`` commits
-    against that etag; ``update_analyse`` then commits against the etag the
-    metadata write just produced — never against the form's, which the
-    first write has replaced (the second write would refuse every save),
-    and never against nothing (a write landing between the two — the
-    connector's ``record_document_analysis`` — would be overwritten under
-    the lawyer's name, through the one path that can LOWER a protection
-    level). A stale form is therefore refused before anything is written;
-    the rare race between the two writes is refused at the second, and the
-    banner says the first was saved — only when it was: a metadata write
-    that changed nothing writes nothing (lot 2A, T1).
-
-    The second write happens only when an analysis value was actually
-    edited (``_analyse_changes``), and receives only those values: the
-    section posts every field on every save, and ``update_analyse``
-    confirms and journals what it gets.
-    """
+    """Handle metadata and analysis edits via chained etags; write analysis only on changes."""
     f = request.form
     tags_raw = f.get("tags", "").strip()
     return_to = safe_internal_redirect(f.get("return_to"), "")
@@ -994,17 +806,11 @@ def document_update(document_id: str) -> str:
         "display_name": f.get("display_name", "").strip(),
         "category": f.get("category", "autre").strip(),
         "tags": [t.strip() for t in tags_raw.split(",") if t.strip()] if tags_raw else [],
-        # Le champ du juriste. Toujours porté, comme la date : un champ vidé
-        # l'efface, sans quoi une note ne pourrait jamais être retirée.
+        # Carried by presence so an emptied input clears the stored field.
         "notes_internes": f.get("notes_internes", "").strip(),
-        # Always carried by this form — an emptied input clears the date.
         "document_date": f.get("document_date", "").strip(),
     }
-    # L'analyse, si le formulaire la porte. Le drapeau `analyse_presente`
-    # distingue « le juriste n'a pas ouvert la section » de « il l'a vidée » :
-    # sans lui, tout enregistrement des seules métadonnées de base
-    # effacerait l'analyse entière, puisque le contrat de `update_analyse`
-    # est qu'une clé présente et vide efface.
+    # analyse_presente distinguishes closed section from explicitly cleared fields.
     champs = (
         _analyse_from_form(f) if f.get("analyse_presente") == "1" else None
     )
@@ -1012,21 +818,13 @@ def document_update(document_id: str) -> str:
     saved, errors, metadata_written = update_metadata(
         document_id, data, expected_etag=expected
     )
-    # The etag the form stands for from here on: the one the metadata
-    # write produced, once it committed (None stays None — a page that
-    # carried no etag keeps the legacy, unchecked path on both writes).
+    # Chain analysis write onto the etag returned by the metadata write.
     form_etag = (
         concurrency.etag_of(saved)
         if saved is not None and expected is not None else expected
     )
 
-    # The analysis is written ONLY when the lawyer changed one of its
-    # values (lot 2A, T1). The section always posts every field, and
-    # `update_analyse` confirms what it writes (« éditer, c'est
-    # confirmer ») and re-derives the category: called on every save, it
-    # turned a tag edit into the confirmation of an analysis the lawyer
-    # never touched, and — on a document never analysed — refused the empty
-    # sub-nature AFTER the metadata was saved.
+    # Write analysis only when edited (update_analyse confirms and logs whatever it saves).
     analyse_refused = False
     if saved is not None and champs is not None:
         stored = saved.get("analyse") or {}
@@ -1097,21 +895,7 @@ _MOVE_STALE = (
 @documents_bp.route("/<document_id>/move", methods=["POST"])
 @login_required
 def document_move(document_id: str) -> str:
-    """Move a document to a different folder.
-
-    The modal carries the version the page showed (plan rule 11, lot 2A):
-    since the connector refiles documents (update_document, move_documents),
-    a detail page left open must not send one back, unseen, to where it
-    was. A stale move is refused on the page's 2xx-bound bounce.
-
-    Every outcome is a redirect, htmx's included (Rule 8 — it answered a
-    404 or 422 fragment htmx never swaps). The document is read STRICTLY
-    (the refusals lot, 2026-11-06): a read that fails refuses on the
-    document's page — which forwards the banner to the browser when it
-    cannot show the document either — where the fail-open read sent the
-    lawyer to the browser without a word (the failed read is logged, the
-    ids only). A document the store says is gone goes to the browser,
-    SAYING so: unlike a deletion, the move did not do what was asked."""
+    """Move a document to a different folder with strict read and etag check (Rule 8 redirects)."""
     try:
         doc = get_document_strict(document_id)
     except Exception as exc:
@@ -1135,10 +919,7 @@ def document_move(document_id: str) -> str:
     if concurrency.is_stale(errors):
         errors = [_MOVE_STALE]
 
-    # The move modal is a plain form: its refusal travels on the redirect
-    # (the detail page prints ?erreur=). It used to be dropped — a move to
-    # a folder deleted meanwhile answered with the page, unchanged, and no
-    # word of why.
+    # Rule 8: redirect refusal back to document detail banner.
     return redirect_after_post(url_for(
         "documents.document_detail", document_id=document_id,
         **({"erreur": errors[0]} if errors else {}),
@@ -1151,17 +932,7 @@ _BULK_PARAMS_MISSING = "Paramètres manquants."
 @documents_bp.route("/move-bulk", methods=["POST"])
 @login_required
 def document_move_bulk() -> str:
-    """Move multiple documents to a folder.
-
-    No page calls it today (``tests/test_document_moves.py`` keeps it on
-    purpose; the connector's ``move_documents`` does the same). Its answer
-    is the document browser's — a 302 htmx's XHR follows to the browser
-    fragment (``follow=True``) — carrying the first refusal (``?erreur=``)
-    and how many moved (``?message=``): every refusal used to be dropped on
-    the plain branch, and htmx got a 422 fragment it never swaps. It opens
-    the target folder only when something moved there; when nothing did,
-    the dossier's root — never a folder the documents are not in (an absent
-    target among them)."""
+    """Bulk-move documents to a target folder via 302 redirect (Rule 8)."""
     dossier_id = request.form.get("dossier_id", "").strip()
     target_folder_id = request.form.get("target_folder_id", "").strip() or None
     doc_ids = request.form.getlist("document_ids")
@@ -1171,9 +942,7 @@ def document_move_bulk() -> str:
             "documents.document_list", dossier_id=dossier_id or None,
             erreur=_BULK_PARAMS_MISSING), follow=True)
 
-    # The model refuses an id named twice (a batch naming a row twice has no
-    # single outcome to report); a form that posts a checkbox twice means it
-    # once — deduplicated here, in order.
+    # Deduplicate repeated checkbox IDs before calling model.
     rows, errors = move_documents_bulk(
         dossier_id, list(dict.fromkeys(doc_ids)), target_folder_id)
     moved = sum(1 for r in rows if r["outcome"] == "moved")
@@ -1193,23 +962,8 @@ def document_move_bulk() -> str:
 @documents_bp.route("/<document_id>/delete", methods=["POST"])
 @login_required
 def document_delete(document_id: str) -> str:
-    """Delete a document and redirect (caller-supplied URL or document browser).
-
-    Every outcome lands on a page that says it — always a redirect, since
-    htmx swaps 2xx only (Rule 8): a deletion, or a document already gone
-    (« Document introuvable. »), goes to the browser (``return_to`` when
-    safe); any other refusal goes back to the document's own page, its
-    French reason in the banner (``?erreur=``). A refusal used to redirect
-    to the browser as if the document were gone — it was still there — and
-    answered htmx a 422 fragment no page ever showed.
-
-    The ONE audit row comes from the record the model deleted
-    (``deleted_out``), on success only: two concurrent deletions journal
-    once, and a blip of the fail-open read below no longer journals a
-    deletion with no dossier and no title.
-    """
-    # The navigation target only — where the browser was, for a document
-    # already gone. Never the audit row: fail-open, it reads a blip as {}.
+    """Delete a document and redirect (Rule 8); record deletion trail from deleted_out."""
+    # Fail-open target lookup only; never use for the audit trail.
     seen = get_document(document_id) or {}
     # Validated ONCE, here — both branches below take this value.
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
@@ -1218,8 +972,7 @@ def document_delete(document_id: str) -> str:
     success, error = delete_document(document_id, deleted_out=deleted)
 
     if success:
-        # Append-only deletion trail (PA-G06) — the Storage blob is gone
-        # with the delete; the trail records only that it existed.
+        # Append-only deletion trail (Storage blob is deleted with the document).
         record_deletion(
             "document", document_id,
             dossier_id=deleted.get("dossier_id") or "",
@@ -1237,24 +990,20 @@ def document_delete(document_id: str) -> str:
             fallback = url_for("documents.document_list")
         target = return_to or fallback
     else:
-        # Back on the document, its « Retour » unchanged: the return_to the
-        # page carried, proven internal where it was read.
+        # Redirect refusal back to detail preserving return_to.
         target = url_for(
             "documents.document_detail", document_id=document_id,
             erreur=error, return_to=return_to or None,
         )
 
-    # htmx gets a 200 + HX-Redirect (the refusals lot): the 302 it got
-    # carried a header the browser's XHR never let htmx see.
+    # Rule 8: HTMX receives 200 + HX-Redirect.
     return redirect_after_post(target)
 
 
 # ── Folder CRUD routes ───────────────────────────────────────────────────
 
 
-# The four folder forms post without a dossier only when forged (or from a
-# page rendered without one): said in the browser's banner, htmx included —
-# it used to be a 422 fragment htmx never swaps, and a silent redirect.
+# Redirect missing-dossier folder errors to browser banner (Rule 8).
 _DOSSIER_REQUIRED = "Dossier juridique requis."
 
 
@@ -1272,18 +1021,7 @@ def folder_create() -> str:
 
     folder, errors = create_folder(dossier_id, name, parent_folder_id)
 
-    # Succès comme échec : une redirection 302 vers le navigateur, qui relit
-    # ?erreur= dans sa bannière (_browser.html) — jamais un fragment 4xx,
-    # htmx 2.0.4 n'échange que les 2xx (la règle de folder_delete_route
-    # ci-dessous). Si un appelant htmx poste ce formulaire — aujourd'hui
-    # rendu par un <template x-if> que htmx ne traite pas, il est posté
-    # SANS htmx et la page se recharge —, son XHR SUIT la 302 avec son
-    # en-tête HX-Request, et document_list rend le fragment _browser.html
-    # que la cible #browser-content attend : un échange sur place
-    # (follow=True), jamais un rechargement par HX-Redirect. Un « / » dans
-    # le nom ou un doublon de nom — les refus ORDINAIRES de create_folder —
-    # mourait à l'écran : bouton ✓ mort, l'utilisateur re-clique (audit
-    # 2026-08-26, catégorie b).
+    # Rule 8: 302 redirect preserves HTMX fragment swap (follow=True) and carries ?erreur=.
     return redirect_after_post(url_for(
         "documents.document_list", dossier_id=dossier_id,
         folder_id=parent_folder_id or "",
@@ -1302,21 +1040,14 @@ def folder_rename(folder_id: str) -> str:
         return redirect_after_post(url_for(
             "documents.document_list", erreur=_DOSSIER_REQUIRED), follow=True)
 
-    # Parent lu AVANT la mutation : sur un refus, rename_folder rend
-    # folder=None et le navigateur doit revenir au MÊME niveau.
+    # Read parent before rename so refusals return to the current folder level.
     existing = get_folder(dossier_id, folder_id)
-    # La version affichée voyage avec le formulaire (lot 2A, T2 — le
-    # connecteur pourra renommer ou déplacer un dossier) : un renommage
-    # posé sur une page périmée est refusé, et le refus paraît dans la
-    # bannière comme les autres.
+    # Concurrency etag check (Rule 7).
     folder, errors, _changed = rename_folder(
         dossier_id, folder_id, new_name,
         expected_etag=edit_conflict.submitted_etag(),
     )
 
-    # Même discipline que folder_create ci-dessus (302 suivie, ?erreur=) :
-    # renommer vers un nom déjà pris — l'erreur la plus banale — mourait en
-    # 422 silencieux (audit 2026-08-26, catégorie b).
     parent_id = (folder or existing or {}).get("parent_folder_id")
     return redirect_after_post(url_for(
         "documents.document_list", dossier_id=dossier_id,
@@ -1328,14 +1059,7 @@ def folder_rename(folder_id: str) -> str:
 @documents_bp.route("/folders/<folder_id>/move", methods=["POST"])
 @login_required
 def folder_move(folder_id: str) -> str:
-    """Move a folder to a new parent.
-
-    No page calls it today (the connector's ``manage_folder`` does the
-    same). Answered like the browser's other folder forms (``follow=True``):
-    a refusal at the folder's CURRENT level with ``?erreur=`` (folder_rename's
-    rule — its parent read before the move), a move at the new parent. Every
-    refusal used to be dropped on the plain branch (the dossier's root,
-    without a word), and htmx got a 422 fragment it never swaps."""
+    """Move folder to new parent; redirect refusals to current level (Rule 8)."""
     dossier_id = request.form.get("dossier_id", "").strip()
     new_parent_folder_id = request.form.get("new_parent_folder_id", "").strip() or None
 
@@ -1343,8 +1067,7 @@ def folder_move(folder_id: str) -> str:
         return redirect_after_post(url_for(
             "documents.document_list", erreur=_DOSSIER_REQUIRED), follow=True)
 
-    # Parent read BEFORE the move: a refusal goes back to the level the
-    # folder still sits at (display only — fail-open, the root on a blip).
+    # Display-only parent lookup before move.
     existing = get_folder(dossier_id, folder_id)
     folder, errors, _changed = move_folder(
         dossier_id, folder_id, new_parent_folder_id,
@@ -1364,13 +1087,7 @@ def folder_move(folder_id: str) -> str:
 @documents_bp.route("/folders/<folder_id>/delete", methods=["POST"])
 @login_required
 def folder_delete_route(folder_id: str) -> str:
-    """Delete a folder — moving its files out, or deleting them with it.
-
-    ``contents`` comes from the confirmation dialog's two distinct forms.
-    Anything other than « delete » (a missing field, a stale page, a forged
-    post) is treated as « move » by the model — the destructive branch is
-    opt-in, never a default.
-    """
+    """Delete a folder, moving files out or deleting subtree per opt-in form."""
     dossier_id = request.form.get("dossier_id", "").strip()
     contents = request.form.get("contents", "").strip()
 
@@ -1382,15 +1099,7 @@ def folder_delete_route(folder_id: str) -> str:
     folder_data = get_folder(dossier_id, folder_id)
     parent_id = folder_data.get("parent_folder_id") if folder_data else None
 
-    # Le décompte que le dialogue a ANNONCÉ (lot 2A, T2), et l'empreinte
-    # des éléments annoncés (revue de T2 : un fichier sorti et un autre
-    # entré laissent le décompte intact). Le modèle refuse si le sous-arbre
-    # ne les porte plus : le connecteur peut désormais déplacer des
-    # fichiers et des dossiers, et « Tout supprimer » ne doit jamais
-    # détruire ce qui a été glissé dedans depuis l'affichage. Absent
-    # = une page rendue avant ce lot : aucune vérification (la règle de
-    # routes/edit_conflict). Présent mais illisible = un POST fabriqué :
-    # refus, rien n'est touché — en 2xx, la bannière du navigateur.
+    # Verify announced subtree counts and fingerprint to catch concurrent moves.
     expected, malformed = _submitted_subtree_counts()
     if malformed:
         success, error, rapport = False, _COUNTS_MALFORMED, {
@@ -1401,18 +1110,7 @@ def folder_delete_route(folder_id: str) -> str:
             dossier_id, folder_id, contents=contents, **expected,
         )
 
-    # ONE deletion event per entity — the house invariant (14 call sites).
-    # Until now a single event was minted for the top folder and the
-    # sub-folders vanished from the trail entirely.
-    #
-    # Journalled OUTSIDE the success test on purpose: two of delete_folder's
-    # failure returns are NOT atomic and carry what they already destroyed
-    # (a blob delete that fails on file 13 of 40 leaves 12 files gone from
-    # GCS and from Firestore, irreversibly). Gating on success dropped that
-    # report on the floor, so `list_deletions` — whose whole purpose is
-    # « qu'est-ce qui a disparu ? » — answered that nothing had. The report
-    # only ever lists COMMITTED deletes, so a run that destroyed nothing
-    # still journals nothing.
+    # Log one deletion row per entity outside success check (blob deletes are non-atomic).
     for doc in rapport.get("documents", []):
         record_deletion(
             "document", doc.get("id", ""),
@@ -1430,23 +1128,10 @@ def folder_delete_route(folder_id: str) -> str:
 
     message = _folder_delete_message(rapport) if success else ""
     if not success and error and _orphan_phrase(rapport):
-        # A refusal AFTER the files phase (the folder records' transaction
-        # saw a change) still owes what the store could not erase.
+        # Include orphan count if folder transaction failed after blob deletion.
         error = f"{error} {_orphan_phrase(rapport)}"
 
-    # Succès comme échec : une redirection 302 vers le navigateur, qui relit
-    # ?message= / ?erreur= dans sa bannière. Si un appelant htmx poste ce
-    # formulaire — aujourd'hui rendu par un <template x-if> que htmx ne
-    # traite pas, il est posté SANS htmx et la page se recharge —, son XHR
-    # la SUIT avec son en-tête HX-Request et document_list rend le fragment
-    # _browser.html que la cible #browser-content attend (follow=True : un
-    # échange sur place). Surtout PAS un fragment 422 — htmx 2.0.4
-    # n'échange que les 2xx (la règle que doc_templates.py:88 documente
-    # déjà), si bien qu'un refus (« 342 fichiers, au-delà de la limite »)
-    # ou un aveu de destruction partielle mourait à l'écran : bouton mort,
-    # rien qui bouge, et l'utilisateur re-clique. La branche sans JS
-    # laissait tomber l'erreur en silence — elle rebondit désormais sur le
-    # navigateur avec ?erreur=, comme l'archive zip.
+    # Rule 8: 302 redirect carries ?message=/?erreur= so HTMX swaps browser fragment.
     return redirect_after_post(url_for(
         "documents.document_list", dossier_id=dossier_id,
         folder_id=parent_id or "",
@@ -1508,15 +1193,7 @@ def _folder_delete_message(rapport: dict) -> str:
 
 
 def _orphan_phrase(rapport: dict) -> str:
-    """« Le stockage n'a pas pu effacer N fichier(s)… » — ``""`` sans
-    orphelin.
-
-    Correctifs du lot 2A : les ENREGISTREMENTS partent d'abord, dans la
-    transaction qui relit le sous-arbre ; un fichier que le stockage a
-    refusé d'effacer ensuite n'est plus référencé par rien — dit, pour
-    qu'une suppression voulue complète ne se lise pas comme telle. Sur le
-    succès comme sur un refus survenu APRÈS la phase des fichiers (revue
-    des correctifs : la bannière d'erreur le taisait)."""
+    """Format warning phrase when storage failed to delete already-unlinked files."""
     orphelins = int(rapport.get("orphaned_files", 0) or 0)
     if not orphelins:
         return ""
@@ -1560,28 +1237,16 @@ _CONFIRM_STALE = (
 @documents_bp.route("/<document_id>/analyse/confirmer", methods=["POST"])
 @login_required
 def analyse_confirmer(document_id: str):
-    """Confirme la classification présumée (SPEC Phase K §7).
-
-    Le SEUL chemin levant `confirme`. Aucun automatisme, jamais : une
-    qualification de « public » ou d'« acte authentique » a des
-    conséquences, et une supposition de modèle ne doit pas se présenter
-    avec l'autorité d'une détermination de l'avocat.
-    """
-    # La version que la page affichait (plan, règle 11) : confirmer une
-    # analyse qu'un autre écrivain — le connecteur qui réanalyse, un autre
-    # onglet — a remplacée depuis, ce serait signer ce qu'on n'a pas lu.
-    # Absent (page d'avant) → aucun contrôle ; illisible → 400 français.
+    """Confirm presumed analysis classification as the lawyer (sole path setting `confirme`)."""
+    # Confirm against displayed etag so concurrent re-analysis rejects stale confirmation.
     expected = edit_conflict.submitted_etag()
-    # `session["email"]` — the key auth.py sets. The route read another
-    # key, one nothing ever writes, so every confirmation was recorded
-    # under an empty name (revue du lot 2, 2026-09-27).
+    # auth.py stores user email in session["email"].
     _, erreurs = document_model.confirmer_analyse(
         document_id, _signer(), expected_etag=expected
     )
     if concurrency.is_stale(erreurs):
         erreurs = [_CONFIRM_STALE]
-    # Un refus voyage sur une redirection 2xx : htmx n'échange que les 2xx,
-    # et un fragment rendu en 4xx ne paraîtrait jamais.
+    # Rule 8: redirect refusals at 2xx for HTMX.
     return redirect(url_for(
         "documents.document_detail", document_id=document_id,
         **({"erreur": erreurs[0]} if erreurs else {}),
@@ -1603,15 +1268,7 @@ _CATEGORY_CONFIRM_STALE = (
 @documents_bp.route("/<document_id>/categorie/confirmer", methods=["POST"])
 @login_required
 def categorie_confirmer(document_id: str):
-    """Confirme une catégorie posée par Claude (D15, lot 2A).
-
-    Une catégorie que le connecteur a posée HORS analyse est PRÉSUMÉE
-    (``category_source == "mcp"``) : elle paraît « présumée » partout
-    jusqu'à ce que le juriste la confirme ici — ou la change au formulaire,
-    ce qui en fait aussi sa détermination. Le bouton porte l'etag de la
-    version affichée (confirmer, c'est dire « j'ai vu CETTE version ») ; un
-    refus voyage sur une redirection vers la fiche, qui l'affiche.
-    """
+    """Confirm connector-assigned category (`category_source == 'mcp'`) as the lawyer."""
     expected = edit_conflict.submitted_etag()
     _, erreurs = document_model.confirmer_categorie(
         document_id, _signer(), expected_etag=expected

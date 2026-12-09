@@ -1,46 +1,16 @@
-/*
- * Tailwind v4 input for the precompiled application stylesheet.
- *
- * Build (from the repo root; output filename carries a content hash — see
- * CLAUDE.md "Regenerating the stylesheet"):
- *
- *   npx @tailwindcss/cli@4.3.0 -i athena/static/src/app.input.css -o athena/static/vendor/app.css --minify
- *
- * `source(none)` disables Tailwind's automatic repo-wide content detection;
- * the explicit @source directives below define the complete scan set. Class
- * names live in three places in this codebase:
- *   - templates/**.html      (markup + `{% set *_colors = {...} %}` dicts)
- *   - routes/**.py           (hand-built HTMX autocomplete fragments)
- *   - models/**.py           (STEP_STATUS_COLORS in protocol.py)
- */
+/* Tailwind v4 input (source(none) disables auto-scan; rebuild via CLAUDE.md/DEPLOYMENT.md). */
 @import "tailwindcss" source(none);
 
 @source "../../templates";
 @source "../../routes";
 @source "../../models";
-/* Portail client (spec L1) — the portal's templates live outside the main
-   template tree; without this line their classes silently never compile. */
+/* Portal templates live outside the main template tree. */
 @source "../../client/templates";
 
-/* Never generate these. The icon size classes (.ms-N, hand-written below)
-   share their names with Tailwind's margin-inline-start utilities, and a
-   size written anywhere in the scan set — a comment is enough — compiles
-   `margin-inline-start: N/4 rem` onto every icon of that size (2026-11-07:
-   one pagination comment pushed every 20-px icon 80 px right). The list is
-   utils/icons._SIZES; tests/test_icons.py pins the two together. This line
-   only removes candidates: the @source paths above stay the scan set. */
+/* Exclude Tailwind margin-inline-start utilities colliding with hand-written .ms-N icon classes. */
 @source not inline("ms-{10,12,14,16,20,24,28,40,48,64}");
 
-/* ── Fonts — Noto Sans (UI) + Noto Serif (note content; the PDF reports use
-   the static TTFs in utils/fonts/), vendored (SIL OFL; the *-OFL.txt files in
-   static/vendor/; provenance + sha256 pins in utils/fonts/README.md) ─────────
-   Variable-weight latin subsets, gstatic v42 (Sans) / v33 (Serif). The
-   relative url() resolves against the compiled CSS's own directory
-   (/static/vendor/), so it works on both services and survives future
-   stylesheet re-hashes unedited. The unicode-range is copied VERBATIM from
-   the Google Fonts CSS responses (latin block — covers French incl. œ/Œ,
-   « », ’, —; identical for both families). A @font-face only downloads when
-   text actually uses it, so the Serif pair costs nothing outside note pages. */
+/* Vendored Noto Sans/Serif latin variable fonts (SIL OFL; relative url() resolves in /static/vendor/). */
 @font-face {
   font-family: "Noto Sans";
   font-style: normal;
@@ -82,16 +52,7 @@
     U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
-/* ── Material Symbols Outlined — icônes (ligatures), sous-ensemble vendu ───
-   Apache-2.0 (fichier licence sœur *-Apache-2.0.txt — PAS OFL comme les
-   Noto). Liste canonique des glyphes : utils/icons.py (MATERIAL_ICONS),
-   épinglée par tests/test_icons.py — le woff2 contient EXACTEMENT ces
-   ligatures ; ajouter une icône = régénérer le sous-ensemble = NOUVEAU nom
-   de fichier + fan-out complet (procédure : utils/fonts/README.md).
-   font-display: block — le « texte de repli » d'une icône est le NOM de sa
-   ligature (« delete ») : swap l'afficherait brut pendant le chargement ;
-   block masque le glyphe (≤3 s), atténué par le preload Early Hints + le
-   precache du service worker. */
+/* Vendored Material Symbols Outlined subset (Apache-2.0; font-display: block hides ligature fallback). */
 @font-face {
   font-family: "Material Symbols Outlined";
   font-style: normal;
@@ -100,13 +61,7 @@
   src: url("material-symbols-outlined-v387-3a6b1e1d.woff2") format("woff2");
 }
 
-/* Règles MANUELLES (jamais purgées). wght 350 : les Heroicons remplacés
-   traçaient stroke-width 1.5 (≈6 % de l'em) — 300 en était l'équivalent
-   exact, relevé à 350 après revue visuelle (décision utilisateur
-   2026-08-10 : « un poil plus épais »). opsz suit font-size (auto), borné
-   à l'axe 20..48 : sous 20 px le dessin opsz-20 est réduit
-   homothétiquement (traits relativement plus épais — souhaitable en
-   petit). */
+/* Manual .ms base rules (wght 350, opsz auto; never purged). */
 .ms {
   font-family: "Material Symbols Outlined";
   font-weight: 350;
@@ -126,11 +81,7 @@
   user-select: none;
 }
 
-/* Tailles — projection des w-N/h-N que portaient les svg (w-2.5→10 …
-   w-16→64), relevées de +1 px (+2 sur les grandes) après revue visuelle
-   (même décision 2026-08-10 : « un poil plus grand »). Les très petits
-   corps regagnent en graisse l'équivalent des stroke-width 2/3 qu'ils
-   portaient. */
+/* Icon sizes mapped from former w-N/h-N classes (small sizes boost weight for legibility). */
 .ms-10 { font-size: 11px; font-weight: 500; }
 .ms-12 { font-size: 13px; font-weight: 450; }
 .ms-14 { font-size: 15px; font-weight: 450; }
@@ -142,16 +93,10 @@
 .ms-48 { font-size: 50px; }
 .ms-64 { font-size: 66px; }
 
-/* Axe FILL (épinglé/signet actifs) — ne fixe QUE FILL ; font-weight et
-   opsz (propriétés haut niveau) continuent de s'appliquer. */
+/* FILL axis only; keeps font-weight and opsz rules above. */
 .ms-fill { font-variation-settings: "FILL" 1; }
 
-/* Override Tailwind's stock --font-sans (which had silently diverged from the
-   body stack — an element carrying the `font-sans` utility resolved to
-   ui-sans-serif, not the body font) and define --font-serif. The
-   `font-sans`/`font-serif` utilities remain the per-element escape hatch —
-   note a first use still needs a recompile (normal Tailwind rule: a class
-   absent from the scan set never compiles). */
+/* Override Tailwind's --font-sans/--font-serif stacks and define canvas token. */
 @theme {
   --font-sans: "Noto Sans", -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-serif: "Noto Serif", Georgia, 'Times New Roman', serif;
@@ -159,38 +104,12 @@
   --color-canvas: #FAFAFA;
 }
 
-/* `bg-paper`: a sheet that stays white in every theme (the document image
-   preview). `inline` compiles the literal into the utility, so no remap of
-   the --color-* variables can reach it. */
+/* bg-paper stays white in every theme (@theme inline prevents --color-* remapping). */
 @theme inline {
   --color-paper: #fff;
 }
 
-/* ── Dark mode (Architecture Rule 10) ──────────────────────────────────────
-   A palette remap, not per-element dark: pairs. Every colour utility, every
-   Jinja and Python colour map and every route-built fragment reads its
-   colour through var(--color-*), so redefining those variables once flips
-   them all.
-
-   Scope: only a document whose <html> carries data-theme can go dark. The
-   main service's base.html and auth/login.html render it from the
-   per-device « Affichage » cookie (utils/theme.py). The client portal loads
-   this same stylesheet but never renders the attribute, so it stays light,
-   and every dark branch is screen-only, so print stays light. Sombre is
-   always dark, Auto only while the device prefers dark (live), Clair never.
-   The theme keys in the selectors are stored keys: tests/test_theme_palette
-   derives them from utils/theme.py.
-
-   Values are hand-tuned literal oklch, a cool charcoal ramp rather than a
-   mirror of the light one: a mirror leaves text-gray-500 near 3:1 and folds
-   the red, orange and amber status tints into one brown. Literals, never
-   var(): inside this block a var() would resolve against the remapped
-   tokens (chains, cycles) and would pull unused shades into the light layer.
-   The 400/500 signal shades (dots, bars, icons) keep their light values and
-   are absent below, except indigo-500, which hover text needs lighter;
-   black never changes (the bg-black/40 scrims). A shade newly used anywhere
-   needs its dark value here: tests/test_theme_palette.py fails until it has
-   one, and holds every colour pair's dark contrast to its light contrast. */
+/* Dark mode palette remap (Rule 10; screen-only via <html data-theme>; use literal oklch, never var()). */
 @custom-variant dark {
   @media screen {
     &:where([data-theme="sombre"], [data-theme="sombre"] *) { @slot; }
@@ -200,10 +119,7 @@
   }
 }
 
-/* Light is explicit wherever no dark branch applies: Clair, Auto on a light
-   device, and print (the color-scheme meta is not media-scoped). `only`
-   opts Clair out of Chrome's forced dark. Specificity (0,1,0) on purpose:
-   written :root[data-theme], it would outrank the dark branches below. */
+/* Explicit light color-scheme whenever no dark branch applies (specificity 0,1,0). */
 :root:where([data-theme]) { color-scheme: only light; }
 
 :root {
@@ -269,12 +185,7 @@
   }
 }
 
-/* Floating surfaces: exactly the bg-white + shadow-lg/xl elements (modals,
-   menus, popovers). A 10%-black shadow vanishes on dark, so dark gives them
-   an inset hairline (on the bordered menus it lands on their own border: no
-   doubled edge) and a deeper shadow. --tw-shadow-color is registered
-   inherits:false, so it can only be set here, on the element whose
-   shadow-lg/xl reads it. */
+/* Floating surfaces (bg-white + shadow-lg/xl) get an inset hairline and deeper shadow in dark mode. */
 .bg-white:is(.shadow-lg, .shadow-xl) {
   @variant dark {
     outline: 1px solid var(--color-gray-200);
@@ -283,13 +194,9 @@
   }
 }
 
-/* ── Hand-written styles formerly inlined in base.html ─────────────────── */
+/* Hand-written application utilities and transitions. */
 
-/* FONT RULE (user decision 2026-08-07): the entire UI — chrome, tables,
-   cards, forms, both services — is Noto Sans, inherited from body. Noto
-   Serif is reserved for DOCUMENT-reading surfaces: the rendered note
-   content below (.note-content — note detail + the Analyse tab) and the
-   reportlab PDF exports (utils/export_pdf.py). Nothing else. */
+/* Noto Sans for all UI; Noto Serif is reserved for .note-content and PDF exports. */
 body {
   font-family: var(--font-sans);
   line-height: 1.6;
@@ -328,10 +235,7 @@ body {
 @keyframes spin { to { transform: rotate(360deg); } }
 .spinner { animation: spin 0.7s linear infinite; }
 
-/* Dossier detail two-level tab sub-navigation (scrollable strip).
-   Hidden scrollbar + scroll-snap; the -wrap adds a right-edge fade over the
-   gray-50 sub-row so off-screen leaves are discoverable. Referenced in
-   templates/dossiers/_tab_nav.html. */
+/* Scrollable dossier sub-navigation strip with right-edge fade (dossiers/_tab_nav.html). */
 .dossier-subnav {
   display: flex;
   flex-wrap: nowrap;
@@ -352,10 +256,7 @@ body {
   pointer-events: none;
 }
 
-/* Markdown note content — the ONE serif surface on screen (see FONT RULE
-   above): a note reads like a document, the chrome around it stays sans.
-   Its colours are palette tokens so the note follows the dark theme too
-   (bleach strips style=, so note HTML brings no colour of its own). */
+/* Markdown note content (serif reading surface; uses palette tokens for dark mode). */
 .note-content { font-family: var(--font-serif); }
 .note-content h1 { font-size: 1.25rem; font-weight: 700; margin: 0.75rem 0 0.5rem; }
 .note-content h2 { font-size: 1.125rem; font-weight: 600; margin: 0.75rem 0 0.5rem; }

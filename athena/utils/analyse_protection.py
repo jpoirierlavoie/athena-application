@@ -1,27 +1,10 @@
-"""Dérivations de l'analyse documentaire (pures) — §5.4, §6.3, §6.4, §6.5.
+"""Dérivations déterministes de l'analyse documentaire (pure : ``typing`` seul).
 
-Le modèle OBSERVE (nature, sous-nature, champs extraits, codes de privilège
-observés) ; **le code QUALIFIE**. Tout ce que ce module calcule —
-``champs_attendus_absents``, ``niveau_protection``, le régime retenu, les
-alertes — est une règle de droit déterministe, et n'a donc rien à faire
-dans le jugement d'un modèle.
-
-**Le principe cardinal : échouer vers le haut** (§6.3). Une erreur vers le
-bas — marquer publique une pièce privilégiée — peut mener à une divulgation
-par inadvertance, c'est-à-dire à un manquement sous l'art. 9 de la Charte et
-l'art. 60.4 du Code des professions. Une erreur vers le haut est une gêne.
-Les deux ne se valent pas, et ce module est asymétrique en conséquence :
-
-1. Un doute retient le régime le plus protecteur plausible, jamais le moins.
-2. Aucun déclassement automatique (la règle vit dans la transaction
-   d'écriture, pas ici — mais rien ici ne doit la contredire).
-3. L'étiquette n'autorise rien : elle aide au triage, la décision de
-   communiquer reste celle de l'avocat.
-4. **Le module échoue fermé** : l'absence d'étiquette ne vaut PAS
-   ``PUBLIC``, elle vaut « non déterminé » — d'où ``niveau_protection``
-   qui rend ``None`` et jamais ``0`` sur une liste vide.
-
-PUR : ``typing`` seulement. Ne jamais importer ``models``.
+Le modèle observe ; le code qualifie. Principe cardinal : échouer vers le haut
+(mieux vaut un faux positif qu'une divulgation sous art. 9 Charte / art. 60.4
+Code des professions). Retient le régime le plus protecteur plausible, échoue
+fermé (``niveau_protection([])`` rend ``None``, jamais ``0`` / ``PUBLIC``), ne
+déclasse jamais automatiquement et laisse la décision finale à l'avocat.
 """
 
 from __future__ import annotations
@@ -94,17 +77,11 @@ def champs_penalisants(
     *,
     contient_dispositif: Optional[bool] = None,
 ) -> tuple[str, ...]:
-    """Parmi les champs absents, ceux qui doivent peser sur la confiance.
+    """Filtre les champs absents devant peser sur la confiance.
 
-    Sans cette fonction, l'étiquette « usage — non vérifié » de l'annexe B
-    n'aurait aucun effet mécanique : un procès-verbal d'audience sans
-    district judiciaire — qu'AUCUNE disposition n'exige — dégraderait la
-    confiance d'une analyse pourtant juste. Deux retraits :
-
-    * une ligne non ancrée ne pénalise rien (l'usage n'est pas le texte) ;
-    * ``champs_sans_penalite`` retire une attente sur une ligne par
-      ailleurs ancrée — le cas de l'art. 107, où une demande introductive
-      NE PEUT PAS porter de numéro de cour avant son dépôt.
+    Une sous-nature non ancrée (usage non exigé par un texte) et
+    ``champs_sans_penalite`` (ex. numéro de cour absent d'une demande
+    introductive non encore déposée, art. 107 C.p.c.) sont exclus.
     """
     _attendus, _possibles, ancres = matrice_champs(
         sous_nature, contient_dispositif=contient_dispositif
@@ -120,13 +97,9 @@ def champs_penalisants(
 
 
 def niveau_protection(privileges) -> Optional[int]:
-    """Le maximum des niveaux retenus — ``None`` sur une liste vide.
+    """Retourne le niveau maximal parmi les codes reconnus, ou ``None`` si vide.
 
-    **``None``, jamais ``0``.** Rendre 0 pour « le modèle n'a rien dit »
-    EST le défaut du §6.3 règle 4 : ``PUBLIC`` n'est atteignable que depuis
-    un code explicite, dans la taxonomie, que le modèle a affirmé. Un code
-    inconnu est ignoré ici (l'appelant l'a déjà refusé en validation) : ce
-    n'est pas à cette fonction de normaliser en silence.
+    ``PUBLIC`` (niveau 0) exige un code explicite — jamais atteint par défaut.
     """
     niveaux = [
         PRIVILEGES[c].niveau for c in (privileges or []) if c in PRIVILEGES
@@ -142,17 +115,11 @@ def _acces_restreint(
     domaine_dossier: str,
     numeros: tuple[str, ...],
 ) -> Optional[str]:
-    """Le document relève-t-il d'un dossier à accès restreint (art. 16) ?
+    """Détecte si le document relève d'un accès restreint (art. 16 C.p.c.).
 
-    Rend le motif, ou ``None``. **Trois signaux, et le deuxième referme un
-    trou qui échoue OUVERT** : ``models/dossier._MATTER_TYPE_TO_DOMAINE``
-    mappe délibérément « familial » → « " " » (le dossier hérité s'affiche
-    « — » jusqu'à sa prochaine classification), si bien qu'un prédicat
-    lisant seulement ``domaine == "FAM"`` ne se déclenche PAS sur
-    exactement la population que la règle protège. Le segment de
-    juridiction du numéro de cour, lui, vient du DOCUMENT et du dossier :
-    il fonctionne sans aucun domaine, et c'est d'ailleurs la matière — non
-    la classification — que l'art. 16 vise.
+    Vérifie d'abord le domaine, puis le segment de juridiction du numéro de
+    cour (un dossier hérité « familial » sans domaine ``FAM`` classifié reste
+    protégé via le numéro extrait).
     """
     if domaine_dossier in DOMAINES_ACCES_RESTREINT:
         return MOTIF_ACCES_RESTREINT_DOMAINE
@@ -197,18 +164,8 @@ def appliquer_regime(
     entry = SOUS_NATURES.get(sous_nature)
     defauts = set(entry.protection_defaut) if entry else set()
 
-    # 1. Semer depuis la taxonomie — en UNION, jamais en remplacement : le
-    #    cumul est le principe (§6.1), et une union ne peut que monter.
-    #
-    #    Exception présomptive : un défaut PUBLIC (pièce cotée, jugement,
-    #    procès-verbal) ne s'applique QUE si rien de protégé n'a été
-    #    observé sur CE document. §5.6 conclut de la cotation à la
-    #    publicité ; §6.5 existe parce que la même cotation peut être une
-    #    erreur de classement ou une renonciation par inadvertance. Les
-    #    deux ne peuvent pas être vrais à plat : la cotation rend la pièce
-    #    PRÉSOMPTIVEMENT publique, et la présomption cède devant un indice
-    #    contraire — sinon l'étiquette et l'alerte se contrediraient sur le
-    #    même document.
+    # 1. Cumul avec la protection par défaut, sauf défaut PUBLIC contredit par
+    #    un indice protégé déjà observé (évite contradiction sur pièce cotée).
     if defauts == {"PUBLIC"} and _a_du_protege(retenus):
         motifs.append(MOTIF_PRESOMPTION_PUBLIQUE_ECARTEE)
     else:
@@ -218,13 +175,7 @@ def appliquer_regime(
     for code in list(retenus):
         retenus |= set(PRIVILEGES[code].implique)
 
-    # 3. Un acte de procédure sans numéro de cour n'a jamais accédé au
-    #    caractère public de l'art. 11 : c'est un projet, donc du travail
-    #    préparatoire. Le test porte sur les champs ABSENTS, pas sur le
-    #    numéro : `champs_absents` encode déjà « cette nature était censée
-    #    en porter un ». PUBLIC est ÉCARTÉ — le seul endroit où le code
-    #    contredit le modèle vers le bas sur un code, et c'est sûr parce
-    #    que l'effet net ne peut que monter le niveau.
+    # 3. Acte de procédure sans numéro de cour (art. 11 C.p.c.) = projet préparatoire (LITIGE).
     if nature == "procédure" and "numero_dossier_cour" in champs_absents:
         retenus.discard("PUBLIC")
         retenus.add("LITIGE")
@@ -271,16 +222,10 @@ def _a_du_protege(codes) -> bool:
 def alerte_dispositif_detecte(
     sous_nature: str, contient_dispositif: Optional[bool]
 ) -> bool:
-    """Un procès-verbal d'audience porte-t-il le jugement ? (§5.4)
+    """True si le procès-verbal d'audience porte (ou pourrait porter : ``None``) un dispositif.
 
-    ``None`` compte comme vrai — l'asymétrie, ici aussi.
-
-    Ce que cette fonction ne fait PAS, et ne doit jamais faire : calculer
-    un délai. Un jugement rendu à l'audience fait courir les délais
-    d'appel, et c'est précisément pour ça qu'on le SIGNALE — mais fonder un
-    délai de rigueur sur une lecture automatique demanderait une fiabilité
-    que rien n'a encore établie. Aucun appel vers ``utils/deadlines`` ni
-    ``models/protocol`` n'a sa place ici (§17).
+    Signale uniquement ; ne doit jamais calculer ou déclencher de délai d'appel
+    automatiquement (aucun import de ``utils/deadlines`` ni ``models/protocol``).
     """
     if sous_nature == "PV_AUDIENCE_JUGEMENT":
         return True
@@ -290,26 +235,10 @@ def alerte_dispositif_detecte(
 
 
 def alerte_renonciation_possible(nature: str, privileges) -> bool:
-    """Une pièce cotée porte-t-elle les marques d'un régime protégé ? (§6.5)
+    """Détecte une pièce cotée (présumée publique) portant des indices de niveau ≥ 2.
 
-    C'est probablement la fonction à plus forte valeur de la phase, et il
-    faut la nommer honnêtement : ce n'est pas une conclusion juridique,
-    c'est un **détecteur de désaccord** entre ce que le modèle a observé et
-    la règle par défaut du code (une pièce cotée est présumée publique).
-    Elle SIGNALE — une erreur de classement, ou une renonciation au
-    privilège dont l'avocat devrait être averti — et ne modifie aucune
-    classification.
-
-    Le seuil est le NIVEAU ≥ 2, pas « autre chose que public » :
-    « confidentiel » sur une pièce déposée est du bruit (toute pièce l'était
-    avant son dépôt), tandis que le secret professionnel, le privilège
-    relatif au litige ou celui des règlements sur une pièce COTÉE est la
-    question qui mérite d'être posée. Lire l'ordinal plutôt qu'une liste de
-    codes fait survivre la règle à une modification de l'annexe D.
-
-    Les « indices de protection » ne sont délibérément PAS un paramètre :
-    ce sont des phrases libres du modèle, et un prédicat sur du texte libre
-    serait une expression régulière sur de la prose.
+    Signale une erreur de classement ou renonciation potentielle sans modifier
+    le statut ni analyser de texte libre par regex.
     """
     return nature == "pièce" and _a_du_protege(privileges or [])
 
@@ -317,18 +246,7 @@ def alerte_renonciation_possible(nature: str, privileges) -> bool:
 def divergence_numero_dossier(
     numero_extrait: str, numero_du_dossier: str
 ) -> bool:
-    """Le numéro lu sur le document contredit-il celui du dossier ?
-
-    Absent du spec, gratuit (les deux valeurs sont déjà en main), fréquent
-    (document déposé au mauvais dossier, pièce venant d'un dossier
-    connexe) — et c'est aussi un signal de PROTECTION : un document portant
-    un numéro de chambre familiale dans un dossier non familial est
-    exactement là où le rabattement de l'art. 16 compte, et où le domaine
-    n'aurait rien dit.
-
-    Comparaison sur les chiffres seulement : les tirets et les espaces d'un
-    numéro transcrit à la main ne sont pas une divergence.
-    """
+    """True si les chiffres du numéro extrait contredisent ceux du dossier (signal art. 16 C.p.c.)."""
     a = "".join(ch for ch in str(numero_extrait or "") if ch.isdigit())
     b = "".join(ch for ch in str(numero_du_dossier or "") if ch.isdigit())
     return bool(a) and bool(b) and a != b

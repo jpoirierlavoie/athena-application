@@ -1,18 +1,8 @@
-"""Budget routes — per-dossier fee estimates by litigation phase.
+"""Budget routes — versioned per-dossier fee estimates and PDF exports.
 
-Full-page form (versioned, append-only — see models/budget.py), version
-history, and the two PDF exports: « Estimation des frais et honoraires »
-(client document, no actuals) and « Suivi budgétaire » (with actuals).
-All @login_required, French UI, standard CSRF (no exemption), POST+redirect
-with inline error boxes (the trust pattern).
-
-Since lot 3a (step 2) the form carries the version it was built on — a
-hidden ``base_version``, the latest version number (0 = no budget yet) —
-and ``create_budget`` refuses a save whose base is no longer the latest (a
-second tab, the connector). The refusal re-renders at 200 with the amber
-banner, the SUBMITTED values and the CURRENT version as the new base, so
-the next save is a deliberate one (plan rule 11). A form rendered before
-the field existed skips the check; a malformed value is a French 400.
+Optimistic concurrency uses ``base_version`` (the latest version number when the
+form opened). Stale saves re-render 200 with the conflict banner and current
+version; malformed ``base_version`` aborts 400.
 """
 
 import json
@@ -47,8 +37,6 @@ budgets_bp = Blueprint("budgets", __name__, url_prefix="/budgets")
 VALID_VARIANTES = ("estimation", "suivi")
 
 BASE_VERSION_FIELD = "base_version"
-# A version number, as the form renders it. Anything else in the field did
-# not come from a page this application rendered.
 _BASE_VERSION_MAX_DIGITS = 6
 BASE_VERSION_MALFORMED = (
     "Requête invalide : la version du budget transmise par le formulaire "
@@ -57,10 +45,7 @@ BASE_VERSION_MALFORMED = (
 )
 
 
-# The banner's note when the history could not be RE-READ after the refusal
-# (the display read fails open): the version in force is unknown, so the
-# page names none — and the form keeps the submitted, stale base, whose next
-# save is refused again rather than blessed.
+# Shown when re-reading latest version fails so stale base stays protective.
 CURRENT_VERSION_UNREADABLE = (
     "La version en vigueur n'a pas pu être relue : ouvrez l'historique (ou "
     "rechargez la page) pour la voir, puis enregistrez de nouveau."
@@ -68,12 +53,7 @@ CURRENT_VERSION_UNREADABLE = (
 
 
 def _submitted_base_version() -> Optional[int]:
-    """The version the submitted form was built on, or ``None``.
-
-    ``None`` — the field is absent or blank (a page rendered before this
-    deploy): the model skips the check, as before. A present value that is
-    not a version number aborts with a French 400; nothing is written.
-    """
+    """Return submitted ``base_version`` (``None`` if blank/absent), or abort 400 if malformed."""
     raw = request.form.get(BASE_VERSION_FIELD)
     if raw is None or not raw.strip():
         return None
@@ -86,13 +66,11 @@ def _submitted_base_version() -> Optional[int]:
 
 
 def _version_of(budget: Optional[dict]) -> int:
-    """A budget's version number — 0 for « no budget yet »."""
     return int((budget or {}).get("version") or 0)
 
 
 def _offered_phase(code: str) -> bool:
-    """True when the form offers the phase of sub-code *code* (the tronc and
-    the modules — never ADM/HOR, which the model refuses anyway)."""
+    """True for tronc and module phases (excludes ADM/HOR)."""
     parent = phases.phase_of(code)
     if not parent:
         return False
@@ -100,13 +78,7 @@ def _offered_phase(code: str) -> bool:
 
 
 def _submitted_as_version(data: dict) -> dict:
-    """The SUBMITTED budget shaped like a stored version, for the form seed
-    of a conflict re-render — so the lawyer's figures survive the refusal.
-
-    Only the lines the form itself could have produced are kept (a known,
-    offered sub-code, numeric hours and frais): the seed is display, the
-    next save re-validates everything.
-    """
+    """Shape submitted lines into a version dict for conflict re-render."""
     lines = []
     for line in data.get("lines") or []:
         code = str(line.get("sous_phase") or "")
@@ -117,9 +89,7 @@ def _submitted_as_version(data: dict) -> dict:
             frais = int(line.get("frais_cents") or 0)
         except (TypeError, ValueError, OverflowError):
             continue
-        # A finite, non-negative figure — what the form's own inputs can
-        # produce. A NaN or an infinity would reach the page's JSON block,
-        # which the browser's JSON.parse refuses (the whole form dies).
+        # Reject NaN/Infinity so JSON serialization does not break browser JSON.parse.
         if not math.isfinite(hours) or hours < 0 or frais < 0:
             continue
         lines.append({"sous_phase": code, "hours": hours, "frais_cents": frais})
@@ -127,7 +97,6 @@ def _submitted_as_version(data: dict) -> dict:
 
 
 def _parse_cents(raw) -> int:
-    """fr-CA / en amount string → integer cents; 0 when blank/invalid."""
     if raw is None:
         return 0
     s = str(raw).strip().replace(" ", "").replace(" ", "")
@@ -147,12 +116,7 @@ def _parse_cents(raw) -> int:
 
 
 def _parse_budget_lines_json(raw: str) -> list[dict]:
-    """Explicit whitelist over the Alpine repeater's hidden JSON.
-
-    Never ``**entry`` — the state round-trips through the browser. Type
-    coercion and validation belong to the model (_normalize_lines); this
-    only shapes the payload (frais arrive as a fr-CA dollar string).
-    """
+    """Extract allowlisted budget line fields from browser repeater JSON."""
     if not raw or not raw.strip():
         return []
     try:
@@ -174,14 +138,7 @@ def _parse_budget_lines_json(raw: str) -> list[dict]:
 
 
 def _form_seed(dossier: dict, latest: dict | None) -> dict:
-    """The form's non-executable JSON seed.
-
-    Creation: the 9 tronc phases, each with its full sub-code grid at zero
-    (zero rows are dropped at save, so unused codes cost nothing). Edition:
-    the same grid per phase present in the latest version, values restored —
-    plus any module phase that version budgeted. Modules not present are
-    offered through « Ajouter un module ».
-    """
+    """Build non-executable form seed for tronc and existing module phases."""
     existing: dict[str, dict] = {}
     if latest:
         for line in latest.get("lines", []):
@@ -277,10 +234,6 @@ def budget_create() -> str:
 
     budget, errors = budget_model.create_budget(data, base_version=base_version)
     if errors and budget_model.is_version_conflict(errors):
-        # A newer version exists: the lawyer's figures come back as typed,
-        # under the banner, with the CURRENT version as the new base — the
-        # next save is then deliberate. 200, as every stale re-render of an
-        # edit form (plan rule 11; a validation error below stays a 400).
         latest = budget_model.get_latest_budget(dossier_id)
         current = _version_of(latest)
         log_dossier_event(
@@ -296,9 +249,6 @@ def budget_create() -> str:
             )
             next_base = current
         else:
-            # The re-read failed open: a conflict proves a version exists,
-            # so « v0 » would be false. Name none, and keep the SUBMITTED
-            # base — still stale, so the next save is refused again.
             note = CURRENT_VERSION_UNREADABLE
             next_base = base_version
         conflict = edit_conflict.conflict_context(
@@ -319,9 +269,6 @@ def budget_create() -> str:
         )
     if errors:
         latest = budget_model.get_latest_budget(dossier_id)
-        # The SUBMITTED base travels back (plan rule 11): the original
-        # version keeps protecting the retry — and a page that carried none
-        # re-renders without the field.
         return render_template(
             "budgets/form.html",
             dossier=dossier,

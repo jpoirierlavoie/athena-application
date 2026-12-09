@@ -28,9 +28,7 @@
     {# Date badge #}
     <div class="w-12 h-12 rounded-lg bg-gray-50 flex flex-col items-center justify-center flex-shrink-0 {{ 'border-l-4 border-indigo-500' if not is_past else 'border-l-4 border-gray-300' }}">
       {% if h.start_datetime and h.start_datetime.strftime is defined %}
-      {# The civil day: an all-day hearing is stored at midnight UTC, which
-         to_mtl reads as the evening BEFORE (models.hearing.occurrence_day,
-         the rule the lists filter on). #}
+      {# All-day hearings sit at UTC midnight (to_mtl shifts backward; use occurrence_day). #}
       {% set hday = h.start_datetime if h.all_day else (h.start_datetime|to_mtl) %}
       <span class="text-[10px] font-medium text-gray-500 uppercase leading-none">
         {% set day_names = ['lun', 'mar', 'mer', 'jeu', 'ven', 'sam', 'dim'] %}
@@ -108,10 +106,7 @@
 </div>
 {% endif %}
 
-{# ── Past hearings — shown ONLY under an active type/status filter,
-     expanded (the collapsed « Passées » disclosure was removed
-     2026-07-23: the default view is forward-looking; the route sends
-     past=[] when no filter is active). ─────────────────────────── #}
+{# ── Past hearings (populated only under active filter; default route passes past=[]) ─ #}
 {% if past %}
 <div>
   <h2 class="text-sm font-semibold text-gray-500 mb-3">Passées ({{ past|length }})</h2>

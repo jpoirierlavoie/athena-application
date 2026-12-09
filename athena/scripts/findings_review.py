@@ -1,42 +1,7 @@
-"""Findings of the two register integrity scripts: keys, reviews, report.
+"""Finding keys, ``--revue`` JSON loader, and reporting for register integrity scripts.
 
-``scripts/verify_trust_integrity`` and ``scripts/verify_admin_integrity``
-end the same way: écarts (exit 1), notes (exit 2), or nothing (exit 0). A
-note is history — an entry the model would refuse today — and history is
-never rewritten, so the same notes came back on every run and a NEW one was
-easy to miss among them. This module lets the lawyer record, once, that a
-finding was reviewed, without the scripts ever hiding it:
-
-* every finding prints with a KEY: ten hex digits of a SHA-256 over the
-  finding's text AND the stored document of every register entry the text
-  names by id. A review covers exactly what was seen — if the entry changes
-  afterwards (a reversal, a repair) or the finding's figures do, the key
-  changes and the finding comes back as new;
-* ``--revue FICHIER`` names a JSON file listing the reviewed keys, each with
-  the date of the review and its reason. The file names entry ids and the
-  lawyer's reasons, so it stays OUT of the public repository, with the
-  signed memo in the trust records;
-* a reviewed finding still prints, under « Constats déjà revus », with its
-  date and reason; it no longer counts toward the exit code. A review whose
-  key matches no finding (the finding disappeared, or changed) is listed so
-  the file can be pruned;
-* only HISTORY can be reviewed: every note, and an écart its check marks
-  :class:`Reviewable` (a gap in the trust numbering: the register is
-  incomplete, which only the lawyer can explain or repair). A figure that
-  does not add up — a balance, a reconciliation that no longer re-proves —
-  never can: a review naming one is reported and ignored;
-* an unreadable or malformed review file is an écart, and then no finding
-  is taken as reviewed: a review that cannot be read must not pass a run.
-
-The file::
-
-    [
-      {"cle": "3f2a91c0d4", "revu_le": "2026-10-06",
-       "motif": "Honoraires de l'avocate-conseil payés directement — voulu."}
-    ]
-
-(a JSON list, or an object whose ``"revues"`` key holds one). Read-only:
-nothing here writes.
+Read-only. Only notes and :class:`Reviewable` gaps can be acknowledged via ``--revue``
+(figure mismatches stay exit 1). Any malformed/unreadable review file fails closed.
 """
 
 from __future__ import annotations
@@ -47,8 +12,6 @@ import re
 from datetime import date
 from typing import Iterable, Optional
 
-#: Hex digits of a finding's key. 40 bits: no collision among the few dozen
-#: findings a register produces, short enough to copy by hand.
 KEY_LENGTH = 10
 
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -57,16 +20,11 @@ _MOTIF_MAX = 1000
 
 
 class Reviewable(str):
-    """An écart that is history, not a figure: a review may acknowledge it.
-
-    Notes are always reviewable; an écart is only when its check builds it
-    with this type. It IS a ``str`` — every caller that prints, joins or
-    searches findings keeps working unchanged."""
+    """History gap that may be acknowledged by ``--revue`` (never figure mismatches)."""
 
 
 def finding_key(text: str, entries: dict) -> str:
-    """The key of a finding: its text, plus the stored document of each
-    entry it names by id (``entries`` maps id → document as read)."""
+    """SHA-256 prefix over *text* and every referenced entry document."""
     digest = hashlib.sha256(text.encode("utf-8"))
     for entry_id in sorted(set(_UUID_RE.findall(text))):
         doc = entries.get(entry_id)
@@ -92,8 +50,7 @@ def _is_day(value) -> bool:
 
 
 def load_reviews(path: str) -> tuple[dict[str, dict], list[str]]:
-    """``(reviews by key, errors)``. Any error voids EVERY review: a file
-    that cannot be trusted whole is not trusted at all."""
+    """Return ``(reviews by key, errors)``; any error voids all reviews (fail closed)."""
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -149,9 +106,7 @@ def report(
     review_path: Optional[str],
     clean_line: str,
 ) -> int:
-    """Print the run's findings with their keys, apply the reviews, and
-    return the exit code: 1 when an écart is not reviewed (a review file
-    that cannot be read is one), 2 when only notes are, 0 otherwise."""
+    """Print findings with keys, apply reviews, and return exit code (0/1/2)."""
     problems = list(problems)
     notes = list(notes)
     reviews: dict[str, dict] = {}

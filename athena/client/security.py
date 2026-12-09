@@ -1,12 +1,7 @@
-"""Portal-service security surface — CSP (spec L1 §10), headers, App Check.
+"""Portal-service security surface: CSP, headers, App Check, and edge origin guard.
 
-Deliberately separate from the main service's security.py: the portal has
-its own, tighter CSP (no 'unsafe-eval' — the portal ships no Alpine, all its
-JS is vanilla under nonce; connect-src admits exactly the Firebase Auth and
-GCS-resumable-upload origins), and no Early Hints. Since 2026-09-30 it does
-carry layers 2 and 3 of the edge defence (:func:`enforce_edge` — the origin
-secret and the appspot block), COPIED rather than imported: this process
-must never import the main service's security.py (nor config.py, nor models).
+Kept separate from main-service ``security.py`` so the portal imports no
+main-service ``models``, ``config``, or ``security``.
 """
 
 import hmac
@@ -27,13 +22,7 @@ def csp_nonce() -> str:
 
 
 def build_csp(nonce: str, appcheck: bool) -> str:
-    """Assemble the portal CSP (§10 table).
-
-    With App Check (D-2, default on) the reCAPTCHA Enterprise origins join
-    script-src/frame-src, the App Check token exchange joins connect-src,
-    and style-src gains 'unsafe-inline' (reCAPTCHA injects dynamic inline
-    styles — the same documented necessity as the main service).
-    """
+    """Assemble portal CSP (no 'unsafe-eval'; reCAPTCHA origins added when App Check is on)."""
     script_src = f"'self' 'nonce-{nonce}'"
     connect_src = (
         "'self' https://identitytoolkit.googleapis.com "
@@ -74,8 +63,7 @@ def add_security_headers(response: Response) -> Response:
     )
     h["X-Content-Type-Options"] = "nosniff"
     h["X-Frame-Options"] = "DENY"
-    # Stricter than the main service (§10): client sign-in links must never
-    # leak through referrers.
+    # Prevent sign-in links from leaking through Referer headers.
     h["Referrer-Policy"] = "no-referrer"
     h["Permissions-Policy"] = (
         "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
@@ -85,28 +73,15 @@ def add_security_headers(response: Response) -> Response:
     return response
 
 
-# The deployment facts already said once in this process (warn-once) — the
-# main service's shape: a set mutated in place, never a rebound flag.
 _WARNED_ONCE: set[str] = set()
 
 
 def verify_app_check() -> Optional[Response]:
-    """Fail-open App Check verification on the portal's mutating APIs.
+    """Fail-open App Check verification on portal POSTs except ``creer_session``.
 
-    Mirrors the main service's ``_verify_app_check`` shape, with a different
-    predicate: the portal has no HTMX — its JS ``fetch`` calls attach
-    ``X-Firebase-AppCheck`` themselves, so enforcement targets every POST.
-    Fail-open when the site key is unset (loud in production).
-
-    ONE deliberate exception: ``portail.creer_session``. There, the caller has
-    ALREADY spent the single-use email-link code before this check runs, so an
-    attestation hiccup would not merely refuse the request — it would destroy
-    the client's invitation permanently (the reCAPTCHA score of a client on a
-    fresh phone or a private window is routinely low). The route keeps its own
-    hard gates: a Firebase ID token carrying the ``portail`` claim,
-    ``email_verified``, an active non-expired invitation and an exact email
-    match, behind 10/min per IP. Enforcement stays ON for /api/renvoi (which is
-    unauthenticated and sends email — the real bot surface) and the upload APIs.
+    ``creer_session`` runs after the single-use email-link oobCode is already
+    spent; it enforces its own Firebase token + ``portail`` claim + active
+    invitation + email match behind 10/min rate limiting.
     """
     if request.method != "POST":
         return None
@@ -120,10 +95,6 @@ def verify_app_check() -> Optional[Response]:
             and "appcheck_disabled" not in _WARNED_ONCE
         ):
             _WARNED_ONCE.add("appcheck_disabled")
-            # The main service's event, so ONE log-based metric covers both
-            # services (filter on resource.labels.module_id to tell them
-            # apart). Was a raw `current_app.logger.warning`, which carries no
-            # `jsonPayload.event`, until 2026-09-30.
             log_security_event(
                 "appcheck_disabled",
                 "warning",
@@ -145,9 +116,8 @@ def verify_app_check() -> Optional[Response]:
 
         firebase_app_check.verify_token(token)
     except Exception as exc:
-        # The class only — the message of a pyjwt error carries the kid of
-        # the unverified header (see security._verify_app_check).
-        cause = exc.__cause__   # the wrapped pyjwt error's CLASS, see there
+        # Log error classes only: pyjwt embeds unverified header data in str(exc).
+        cause = exc.__cause__
         log_security_event(
             "appcheck_failure",
             "warning",
@@ -161,12 +131,7 @@ def verify_app_check() -> Optional[Response]:
 
 
 def _is_appengine_internal_request() -> bool:
-    """Cloud Tasks / cron traffic — the main service's predicate, copied.
-
-    App Engine STRIPS every ``X-AppEngine-*`` header from external traffic,
-    Cloudflare's included, so their mere presence proves an internal
-    dispatch (source 0.1.0.2). Defense-in-depth: scoped to /taches/ and /_ah/.
-    """
+    """True for App Engine internal Cloud Tasks/cron dispatches on /taches/ or /_ah/."""
     if not (request.path.startswith("/taches/") or request.path.startswith("/_ah/")):
         return False
     return bool(
@@ -176,37 +141,11 @@ def _is_appengine_internal_request() -> bool:
 
 
 def enforce_edge() -> Optional[Response]:
-    """Layers 2 and 3 of the edge defence, on the portal too (2026-09-30).
-
-    The portal shares the app's firewall (Cloudflare ranges only) but, until
-    this date, neither of the main service's two other layers: anyone
-    fronting ``portail-dot-….appspot.com`` with THEIR OWN Cloudflare zone
-    reached it, and ``CF-Connecting-IP`` — the key of every portal rate
-    limit — was theirs to choose. Same rules as the main service:
-
-    * the appspot host is refused (the Host header is spoofable, so this is
-      the weakest layer — but free), with one ``appspot_blocked`` line since
-      2026-11-08;
-    * when ``CF_ORIGIN_SECRET`` is set, every request must carry it in
-      ``X-Origin-Auth`` (the zone-wide Transform Rule injects it). Unset or
-      unreadable — ``portail-svc`` not yet granted the accessor — the check
-      is OFF (fail-open, as on the main service) and says so ONCE per
-      process, structured, with the reason;
-    * App Engine's own ``/_ah/`` paths and internal dispatches never transit
-      Cloudflare and are exempt from both.
-
-    Compared as BYTES: ``hmac.compare_digest`` raises on a non-ASCII
-    ``str``, so a forged header carrying one would have been a 500.
-    """
+    """Enforce direct-to-appspot blocking and ``X-Origin-Auth`` (fail-open if unset)."""
     if request.path.startswith("/_ah/") or _is_appengine_internal_request():
         return None
     host = request.host.split(":", 1)[0].lower().rstrip(".")
     if host == "appspot.com" or host.endswith(".appspot.com"):
-        # Said, since 2026-11-08, as on the main service. The event's own
-        # fields are ids only — never the host, the path or a header a client
-        # chose; like every line logged inside a request, the entry still
-        # carries `route` and, in production, httpRequest.requestUrl and
-        # httpRequest.userAgent (OBSERVABILITY.md).
         log_security_event(
             "appspot_blocked",
             "warning",
@@ -230,16 +169,15 @@ def enforce_edge() -> Optional[Response]:
             )
         return None
     supplied = request.headers.get("X-Origin-Auth", "")
+    # Compare as UTF-8 bytes because hmac.compare_digest rejects non-ASCII str.
     if not hmac.compare_digest(supplied.encode("utf-8"), secret.encode("utf-8")):
         abort(403)
     return None
 
 
 def init_portail_security(app: Flask) -> None:
-    # Registered BEFORE csrf.init_app / limiter.init_app in create_portail_app
-    # so enforce_edge (host + X-Origin-Auth) is hook #0: direct-to-origin
-    # requests are rejected with 403/404 before Flask-Limiter touches buckets
-    # keyed on spoofable IP headers or CSRF runs, and before verify_app_check.
+    # Register edge guards first so unauthenticated traffic is rejected before
+    # Flask-Limiter consumes buckets on spoofable headers, CSRF, or App Check.
     app.before_request(enforce_edge)
     app.before_request(verify_app_check)
     app.after_request(add_security_headers)

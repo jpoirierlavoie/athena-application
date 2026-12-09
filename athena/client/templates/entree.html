@@ -24,9 +24,7 @@
     </button>
   </div>
 
-  {# ── État 0 : une identité Firebase persiste dans ce navigateur ────
-       Récupération en une touche pour « 2e clic » / « j'ai fermé le
-       navigateur ». JAMAIS automatique : le client confirme explicitement. #}
+  {# ── État 0 : récupération manuelle si une identité Firebase persiste localement ─ #}
   <div id="bloc-reprise" class="hidden">
     <h2 class="text-xs font-medium text-gray-500 uppercase tracking-wider text-center mb-6">
       {{ t('entree_resume_heading') }}
@@ -47,12 +45,7 @@
     </button>
   </div>
 
-  {# ── Passerelle vers le renvoi — TOUJOURS présente quand le lien est
-       présenté (§ survivabilité). Un oobCode consommé garde la MÊME forme
-       d'URL qu'un lien neuf : isSignInWithEmailLink() ne fait aucun appel
-       réseau et ne peut pas le savoir. Sans cette passerelle, un 2e clic
-       affichait le bloc de vérification, échouait, et laissait le client
-       sans aucune issue. #}
+  {# ── Passerelle vers le renvoi (toujours présente : isSignInWithEmailLink ne détecte pas un lien déjà consommé) ─ #}
   <div id="passerelle-renvoi" class="hidden mt-4 pt-4 border-t border-gray-200 text-center">
     <button type="button" id="lien-renvoi"
             class="text-sm font-medium text-indigo-600 hover:text-indigo-500">

@@ -1,27 +1,8 @@
-"""CalDAV collections -- VEVENT hearings, VTODO tasks, VJOURNAL notes.
+"""CalDAV collections (VEVENT hearings, VTODO tasks, VJOURNAL notes) at ``/dav/dossier-{id}/`` and ``/dav/general/``.
 
-Two collections, ONE implementation:
-    /dav/dossier-{dossierId}/   one active dossier
-    /dav/general/               everything belonging to no dossier
-
-Resources: {collection}/{resourceId}.ics — VEVENT maps to a hearing, VTODO
-to a task, VJOURNAL to a note.
-
-Every handler is written against a SCOPE, identified by a dossier id where
-``""`` means « Général » (see :func:`_href_prefix`). Sharing the code is the
-point: the component filter, the tombstone rules and the "the URL decides
-the dossier" invariant cannot drift between the two. « Général » replaced
-the split /dav/calendar/ + /dav/tasks/ pair in July 2026, and also carries
-dossier-less NOTES, which had no home before.
-
-An item belongs to exactly one collection. Serving it from two would have
-DavX5 import it twice and let a write through one bump a CTag the other
-never watches.
-
-:data:`DOSSIER_COMPONENTS` is the single source of truth for the advertised
-component set -- ``dav/__init__.py`` imports it for the root Depth:1 listing
-so the two advertisements cannot drift. A collection that serves VEVENTs
-without advertising VEVENT is a silent no-op on the client.
+One implementation serves both scopes so component filtering, tombstones, and the
+"URL decides the dossier" invariant stay uniform. ``DOSSIER_COMPONENTS`` is the
+single source shared with ``dav/__init__.py`` root discovery.
 """
 
 import logging
@@ -110,18 +91,8 @@ dossier_dav_bp = Blueprint("dossier_dav", __name__)
 
 _PAYLOAD_TOO_LARGE = "Corps de requête trop volumineux."
 
-# A dossier's per-collection resources are exposed to DavX5 only while it is
-# active (``dav.sync.ACTIVE_DOSSIER_STATUSES`` — the ONE list, also iterated by
-# the root Depth:1 PROPFIND and by the drain). Closed/archived dossiers are
-# *drained*, not abruptly removed: the collection still responds (so an
-# enabled client can sync it down without a hard 404) but lists no live
-# resources — only the tombstones recorded on the close transition, which tell
-# DavX5 to delete its local copies. See services/dossier_dav.py.
-
-# The collection's advertised supported-calendar-component-set. Imported by
-# dav/__init__.py for the root Depth:1 listing: two hard-coded literals that
-# disagree are a classic silent desync (discovery promises one capability,
-# the collection PROPFIND contradicts it on the next refresh).
+# Only ACTIVE_DOSSIER_STATUSES expose live resources; closed/archived collections drain via tombstones.
+# Shared with dav/__init__.py root discovery so advertised components cannot drift.
 DOSSIER_COMPONENTS: tuple[str, ...] = ("VEVENT", "VTODO", "VJOURNAL")
 
 
@@ -130,38 +101,17 @@ def _dossier_is_active(dossier: dict | None) -> bool:
     return bool(dossier) and dossier.get("status") in ACTIVE_DOSSIER_STATUSES
 
 
-# ── Scope ────────────────────────────────────────────────────────────────
-# Every handler below is written against a SCOPE, identified by a dossier id
-# where the empty string means « Général » — the collection of items that
-# belong to no dossier. One implementation serves both, so the component
-# filter, the tombstone handling and the "the URL decides the dossier" rule
-# cannot drift between them. A real dossier id is a UUIDv4, never "".
-
 GENERAL_PATH = "/dav/general/"
 GENERAL_DISPLAY_NAME = "Général"
 
 
 def collection_display_name(dossier: dict) -> str:
-    """The name DavX5 shows for a collection.
-
-    Kept short on purpose: the label is what appears in the DavX5 collection
-    list and as the Android calendar / jtx list name, where a long string is
-    truncated mid-word. « N/R » is the usual Québec correspondence
-    abbreviation for *notre référence*.
-
-    Single source of truth — the root Depth:1 listing (``dav/__init__.py``)
-    and the collection's own PROPFIND both call this. They used to build the
-    string separately and had already drifted: the root prefixed
-    "Pallas Athena — " and the collection did not, so the name a client
-    showed depended on which response it had last read.
-    """
+    """Short DavX5 collection label shared with root PROPFIND (``N/R : ...`` reference)."""
     if _is_general(dossier.get("id", "")):
         return GENERAL_DISPLAY_NAME
     file_number = (dossier.get("file_number") or "").strip()
     if file_number:
         return f"N/R : {file_number}"
-    # No file number yet — fall back to the title rather than showing a
-    # bare "N/R : " that identifies nothing.
     return (dossier.get("title") or "").strip() or "Dossier"
 
 
@@ -175,11 +125,7 @@ def _is_general(dossier_id: str) -> bool:
 
 
 def _general_pseudo_dossier() -> dict:
-    """The « Général » scope rendered as a dossier-shaped dict.
-
-    Lets `_add_collection_props` and the write paths stay scope-agnostic.
-    Always active: it has no lifecycle to close or archive.
-    """
+    """Represent the ``Général`` scope as an active dossier-shaped dict."""
     return {"id": "", "file_number": GENERAL_DISPLAY_NAME, "title": "",
             "status": "actif"}
 
@@ -189,26 +135,10 @@ class _ScopeUnreadable(Exception):
 
 
 def _resolve_scope(dossier_id: str) -> tuple[dict | None, bool]:
-    """Resolve a scope to (dossier-shaped dict, active).
+    """Resolve scope to ``(dossier, active)``; ``(None, False)`` for missing or invalid IDs.
 
-    ``(None, False)`` means 404 — a dossier that no longer exists (or one
-    DAV cannot serve, which the root leaves out of discovery too — see
-    ``models.dossier.get_dossier_for_dav``). The « Général » scope always
-    resolves and is always active.
-
-    RAISES :class:`_ScopeUnreadable` when the READ failed (review of the
-    fixes of lot 4): the caller answers :func:`_scope_unavailable`, a 503
-    with ``Retry-After``, never the 404 the fail-open ``get_dossier``
-    produced. A 404 here is the one answer DavX5 acts on destructively: its
-    collection refresh re-probes, one Depth:0 PROPFIND each, every
-    collection the root did not list — every one of them when the root
-    itself answered 503 — and deletes locally those that answer
-    403/404/410, while another error aborts the refresh and keeps them. The
-    root's 503 alone therefore protected nothing through an outage; this
-    one does. An id the store itself refuses (« .. », a reserved
-    ``__x__``) can hold no dossier — ids are server-minted UUIDv4 — so its
-    failed read stays a 404: « retry » would never end (the MCP connector's
-    rule, ``mcp.handlers._read_dossier_strict``).
+    Raises :class:`_ScopeUnreadable` on read errors so callers return 503 instead
+    of 404 (404 causes DavX5 to delete the local collection).
     """
     if _is_general(dossier_id):
         return _general_pseudo_dossier(), True
@@ -218,7 +148,6 @@ def _resolve_scope(dossier_id: str) -> tuple[dict | None, bool]:
     except Exception as exc:
         if not valid_resource_id(dossier_id):
             return None, False
-        # Inside the except, so the ERROR line carries the traceback.
         log_unexpected("dav dossier scope read failed",
                        dossier_id=dossier_id)
         raise _ScopeUnreadable() from exc
@@ -228,15 +157,7 @@ def _resolve_scope(dossier_id: str) -> tuple[dict | None, bool]:
 
 
 def _scope_unavailable(dossier_id: str, operation: str) -> Response:
-    """503 — the dossier a collection URL names, or the collection's
-    MEMBERS (:class:`_MembersUnreadable`), could not be read.
-
-    The answer :func:`_read_unavailable` gives a failed strict read of a
-    resource, and the root's on a failed discovery read: DavX5 keeps the
-    collection (and a PUT keeps the edit dirty on the phone) and retries.
-    Never an empty 207 — that is the answer a client acts on destructively
-    (see :func:`_collection_members`).
-    """
+    """Return 503 + Retry-After on failed scope or member reads so DavX5 keeps local data and retries."""
     log_dav_operation(operation, "dossier", dossier_id=dossier_id,
                       status_code=503, reason="lecture_indisponible")
     resp = Response("Service Unavailable", status=503)
@@ -259,17 +180,11 @@ def options(dossier_id: str, resource_id: str = None) -> Response:
     return resp
 
 
-# -- PROPFIND (Collection) ---------------------------------------------------
-
 @dossier_dav_bp.route("/dav/general/", methods=["PROPFIND"], defaults={"dossier_id": ""})
 @dossier_dav_bp.route("/dav/dossier-<dossier_id>/", methods=["PROPFIND"])
 @dav_auth_required
 def propfind_collection(dossier_id: str) -> Response:
-    """PROPFIND on a dossier collection.
-
-    Depth:0 -> return collection properties only.
-    Depth:1 -> return collection properties + all resources in the collection.
-    """
+    """PROPFIND on a dossier collection (Depth:0 properties only, Depth:1 with resources)."""
     add_attributes(
         **{
             "dav.collection_type": "dossier",
@@ -278,11 +193,6 @@ def propfind_collection(dossier_id: str) -> Response:
         }
     )
 
-    # A deleted dossier is truly gone (404). A closed/archived one still
-    # responds but as an empty, draining collection (no live resources) so an
-    # enabled DavX5 client can sync it down cleanly instead of erroring.
-    # « Général » always resolves and is always active. A read that failed is
-    # a 503, never that 404 (DavX5 deletes a collection answering 404).
     try:
         dossier, active = _resolve_scope(dossier_id)
     except _ScopeUnreadable:
@@ -380,33 +290,9 @@ class _MembersUnreadable(Exception):
 
 
 def _collection_members(dossier_id: str) -> tuple[list, list, list]:
-    """Return (hearings, tasks, notes) for a scope, each traced.
+    """Strict read of ``(hearings, tasks, notes)`` for a scope; raises :class:`_MembersUnreadable` on error.
 
-    One helper so the four places that enumerate a collection (PROPFIND
-    Depth:1, sync-collection, calendar-query, the bulk multiget) cannot
-    disagree about what it contains.
-
-    Every read is STRICT (finitions, sync-1) and a failure RAISES
-    :class:`_MembersUnreadable`, which each caller answers with
-    :func:`_scope_unavailable` — 503 + ``Retry-After``. The fail-open
-    ``list_hearings`` / ``list_tasks`` / ``list_notes`` these used to call
-    answer a Firestore blip (or one document their sort cannot order) with
-    ``[]``, and an empty list is a well-formed EMPTY 207: DavX5's calendar
-    sync (past-event limit set — the default) lists the collection by
-    calendar-query whenever the CTag moved and DELETES every local event the
-    server did not list, then stores the new CTag — the dossier's court
-    dates gone from the phone until the collection's next write. On the
-    sync-collection path the same empty answer advanced the client's token
-    past changes it never received. The strict readers share their query
-    body with the fail-open ones, so the membership cannot drift; they are
-    unordered, which no client relies on.
-
-    « Général » has no server-side filter available: tasks store ``None`` for
-    "no dossier" while notes and hearings store ``""``, so the models cannot
-    express one query covering both. Each list is streamed and filtered —
-    the ``*_without_dossier_strict`` readers — the same shape the retired
-    standalone collections used, and bounded by the same practical dataset
-    size.
+    General scope streams without-dossier queries because tasks store ``None`` while notes/hearings store ``""``.
     """
     try:
         if _is_general(dossier_id):
@@ -416,27 +302,18 @@ def _collection_members(dossier_id: str) -> tuple[list, list, list]:
             with firestore_span("query", "tasks", filter="general"):
                 tasks = list_tasks_without_dossier_strict()
             with firestore_span("query", "notes", filter="general"):
-                # include_analyse=True: DAV MUST list the analyse note — the
-                # default would silently drop it from DavX5 (an analyse note
-                # always has a dossier today, but the rule is per-path, not
-                # per-datum).
                 notes = list_notes_without_dossier_strict(include_analyse=True)
             return hearings, tasks, notes
 
         with firestore_span("query", "hearings", dossier_id=dossier_id):
-            # include_unconfirmed=False: an unconfirmed Bookings import is
-            # never a DAV member (the list_hearings default, stated here).
             hearings = list_hearings_strict(dossier_id, include_unconfirmed=False)
         with firestore_span("query", "tasks", dossier_id=dossier_id):
             tasks = list_tasks_strict(dossier_id)
         with firestore_span("query", "notes", dossier_id=dossier_id):
-            # include_analyse=True is LOAD-BEARING: left on the default, the
-            # « Théorie de la cause » note silently vanishes from DavX5 (the
-            # collection just stops listing the resource — no error anywhere).
+            # Include analyse note (Théorie de la cause) so DavX5 keeps syncing it.
             notes = list_notes_strict(dossier_id, include_analyse=True)
         return hearings, tasks, notes
     except Exception as exc:
-        # Inside the except, so the ERROR line carries the traceback.
         log_unexpected("dav collection members read failed",
                        dossier_id=dossier_id)
         raise _MembersUnreadable() from exc
@@ -463,7 +340,7 @@ def _add_calendar_resource(
         )
 
     if propfind_requests_prop(body, dav_tag("resourcetype")):
-        ET.SubElement(prop, dav_tag("resourcetype"))  # Empty for non-collection
+        ET.SubElement(prop, dav_tag("resourcetype"))
 
     if body is not None and propfind_requests_prop(body, caldav_tag("calendar-data")):
         ET.SubElement(prop, caldav_tag("calendar-data")).text = serialize(obj)
@@ -533,7 +410,6 @@ def report_collection(dossier_id: str) -> Response:
         return _scope_unavailable(dossier_id, "report")
     if dossier is None:
         return Response("Not Found", status=404)
-    # Closed/archived dossiers report as empty (drained) — see the module note.
 
     try:
         body_root = parse_report_body(request.get_data())
@@ -604,9 +480,7 @@ def _handle_sync_collection(
             # Draining collection: no live resources, so all tombstones report.
             hearings, tasks, notes = [], [], []
 
-        # RFC 6578 defines no filter element, so a sync-collection response is
-        # necessarily component-blind: every member of the collection is
-        # reported and the client routes by component after fetching bodies.
+        # RFC 6578 sync-collection is component-blind; clients route by component.
         members = list(hearings) + list(tasks) + list(notes)
         changed_count = len(members)
         with span(
@@ -627,10 +501,7 @@ def _handle_sync_collection(
                     f'"{obj.get("etag", "")}"'
                 )
 
-        # STRICT: the answer below carries the CURRENT token, so a deletion
-        # a failed tombstone read omitted would be skipped by this client
-        # for good — the item stays on the phone. 503, and it retries with
-        # its old token.
+        # Fail closed on tombstone read error so client does not advance past missed deletions.
         try:
             with firestore_span(
                 "query",
@@ -642,8 +513,7 @@ def _handle_sync_collection(
             log_unexpected("dav tombstones read failed", dossier_id=dossier_id)
             return _scope_unavailable(dossier_id, "sync_collection")
 
-        # Never report a tombstone for a live resource (RFC 6578) — a
-        # resurrected id must not appear as both 200 propstat and 404.
+        # Never report a tombstone for a live resource (RFC 6578).
         live_ids = {obj["id"] for obj in members}
         tombstones = [ts for ts in tombstones if ts["id"] not in live_ids]
 
@@ -683,20 +553,7 @@ _MULTIGET_BULK_THRESHOLD = 3
 def _handle_multiget(
     dossier_id: str, body_root: ET.Element, active: bool = True
 ) -> Response:
-    """calendar-multiget REPORT -- return specific resources by href.
-
-    A drained (inactive) collection exposes no live resources, so every
-    requested href is reported as 404.
-
-    Past a few hrefs, ONE collection enumeration (the same three bounded
-    queries PROPFIND Depth:1 pays) replaces the per-href resolution, which
-    costs up to three serialized point reads EACH (``_resolve_resource``) —
-    DavX5's initial sync (and the account re-adds the doctrine mandates)
-    multigets every member of a loaded collection, which used to mean
-    hundreds of serialized Firestore reads inside one phone poll. The bulk
-    path also makes multiget agree by construction with what PROPFIND and
-    sync-collection advertise; small requests keep the point-read path.
-    """
+    """calendar-multiget REPORT (404 when inactive/missing; bulk-enumerates above threshold)."""
     multistatus = make_multistatus()
 
     hrefs = [href_el.text or "" for href_el in body_root.findall(dav_tag("href"))]
@@ -706,7 +563,6 @@ def _handle_multiget(
         try:
             hearings, tasks, notes = _collection_members(dossier_id)
         except _MembersUnreadable:
-            # Every href would read 404 — which DavX5 takes as « deleted ».
             return _scope_unavailable(dossier_id, "report")
         members_by_id = {}
         for obj in tasks:
@@ -728,7 +584,6 @@ def _handle_multiget(
             try:
                 resolved = _resolve_resource(dossier_id, resource_id)
             except _ResourceUnreadable:
-                # One unreadable href would answer 404 — « deleted ».
                 return _resource_unavailable(dossier_id, "report")
         if resolved is None:
             add_status_response(multistatus, href, 404, "Not Found")
@@ -745,18 +600,7 @@ def _handle_multiget(
 
 
 def requested_components(body_root: ET.Element | None) -> set[str] | None:
-    """Component names a calendar-query asks for, or None when unfiltered.
-
-    RFC 4791 §9.7.1 nests the filter as
-    ``<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/>``.
-    A collection that carries all three component types MUST honor this:
-    answering a VEVENT-scoped query with VTODO and VJOURNAL bodies leaves the
-    client to sort out components it never asked for, which is precisely the
-    ambiguity a mixed collection has to avoid. Returns ``None`` (meaning "no
-    filter, return everything") when the body carries no usable comp-filter,
-    so an absent or malformed filter degrades to the previous behavior rather
-    than to an empty collection.
-    """
+    """Return requested RFC 4791 §9.7.1 component names, or None when unfiltered/malformed."""
     if body_root is None:
         return None
     filter_el = body_root.find(caldav_tag("filter"))
@@ -1040,33 +884,14 @@ def put_resource(dossier_id: str, resource_id: str) -> Response:
         return Response("Unsupported component type", status=400)
 
 
-# The three PUT branches share their READ and their CREATE rules.
-#
-# READ. A PUT decides « edit » or « create » on whether the resource exists,
-# so the read must say which — never « the read failed ». The fail-open
-# get_* readers turn a transient error into « absent » and routed a phone
-# EDIT into the create branch, where the hearing and note creators then
-# OVERWROTE the stored document with set() (every server-owned key — the
-# series link, the Bookings gate, the graph_* reconciliation keys — gone).
-# The PUT path reads through the strict readers and answers 503 (retried by
-# the client) when the store cannot answer.
-#
-# CREATE. The URL names the new resource and the body carries its UID: the
-# object is stored under BOTH (the create_task rule, lot 0b B3), through the
-# creator's explicit dav_id keyword and a create() that refuses — never
-# overwrites — a document already stored under that id (a racing PUT).
-# Tasks, notes and hearings share ONE href space per collection, and
-# _resolve_resource tries the task first, then the note, then the event: a
-# resource created under an id another component already holds would be
-# hidden (or hide it) on every later GET, so that id is refused too.
+# Shared PUT rules: strict read prevents outages from routing edits to create/set();
+# creates store under both URL resource ID and UID, refusing IDs held by another component.
 
 _COMPONENTS = ("VTODO", "VJOURNAL", "VEVENT")
 
 
 def _read_strict(component: str, resource_id: str) -> dict | None:
-    """The PUT path's read of *component*: ``None`` only when the store
-    answered « absent »; a read failure propagates. The readers are looked
-    up at call time, so a test patching one of them sees every read."""
+    """Strict component read for PUT (call-time lookup allows test patching)."""
     if component == "VTODO":
         return get_task_strict(resource_id)
     if component == "VJOURNAL":
@@ -1077,13 +902,7 @@ def _read_strict(component: str, resource_id: str) -> dict | None:
 def _read_existing(
     component: str, dossier_id: str, resource_id: str
 ) -> tuple[dict | None, Response | None]:
-    """``(existing, None)``, or ``(None, refusal)`` when the read failed.
-
-    A name the store itself refuses (reserved ``__x__``, « . »…) can hold no
-    document, so its failed read is answered as the create it would be —
-    400, never 503. Any other failure is a 503: whether the resource exists
-    is unknown, and guessing either way writes the wrong branch.
-    """
+    """Return ``(existing, None)`` or ``(None, refusal)`` (400 on invalid ID, 503 on read failure)."""
     try:
         return _read_strict(component, resource_id), None
     except Exception:
@@ -1093,16 +912,7 @@ def _read_existing(
 
 
 def _read_unavailable(dossier_id: str, component: str, check: str) -> Response:
-    """503 — the store could not say whether the resource exists.
-
-    Called from inside the ``except`` of the failed strict read, so the
-    ERROR line carries the traceback: the fail-open readers this path
-    replaced at least logged the exception (a WARNING), and a bare INFO
-    ``dav_operation`` alone would make a persistent failure — a document
-    the migration helpers cannot read, not an outage — undiagnosable while
-    every phone edit of it answers 503. Ids and the component only, never
-    the resource name (it may embed an address).
-    """
+    """Return 503 + Retry-After on strict read failure (logs IDs/component only, no resource name)."""
     log_unexpected("dav put strict read failed", component=component,
                    check=check, dossier_id=dossier_id or None)
     log_dav_operation("put", "dossier", dossier_id=dossier_id or None,
@@ -1142,12 +952,7 @@ def _create_refusal(
 
 
 def _update_unreadable(dossier_id: str, errors: list[str]) -> Response | None:
-    """503 + ``Retry-After`` when an ``update_*`` refused because ITS read
-    failed (``models.concurrency.READ_UNAVAILABLE_ERROR``, finitions,
-    sync-3) — the handler's strict read succeeded, the model's did not.
-    Before, the model's fail-open re-read answered « … introuvable », mapped
-    here to 422 « Données invalides. »: a permanent refusal of the phone's
-    edit, which DavX5 does not retry. ``None`` otherwise."""
+    """Return 503 + Retry-After when ``update_*`` failed its internal read (avoids permanent 422 refusal)."""
     if not is_read_unavailable(errors):
         return None
     log_dav_operation("put", "dossier", dossier_id=dossier_id or None,
@@ -1162,8 +967,7 @@ def _create_errors_response(
 ) -> Response | None:
     """Map a creator's refusal to its HTTP answer; ``None`` when it created."""
     if errors == [DAV_ID_TAKEN]:
-        # create() found a document the read did not see (a racing PUT):
-        # refused, never overwritten.
+        # Racing PUT created the document first: refuse rather than overwrite.
         return _refused_create(dossier_id, 412, "id_pris")
     if errors == [DAV_ID_INVALID]:
         return _refused_create(dossier_id, 400, "nom_invalide")
@@ -1190,10 +994,7 @@ def _precondition_failed(
 
 
 def _force_scope(data: dict, dossier_id: str, dossier: dict) -> None:
-    """The URL decides the dossier: the collection a PUT landed in, never an
-    X-PALLAS-DOSSIER-ID the client round-tripped (the serializers emit it
-    and the parsers read it back) — the CTag bump would otherwise target
-    the wrong collection."""
+    """URL decides the dossier, overriding round-tripped X-PALLAS-DOSSIER-ID so CTag bumps match."""
     data["dossier_id"] = dossier_id
     data["dossier_file_number"] = (
         "" if _is_general(dossier_id) else dossier.get("file_number", "")
@@ -1230,22 +1031,14 @@ def _put_hearing(
     except Exception:
         return Response("Bad Request — invalid iCalendar", status=400)
 
-    # The X-PALLAS-DOSSIER-ID the resource was SERVED with, read before the
-    # URL overwrites it: on a move it names the collection it left.
+    # Capture round-tripped X-PALLAS-DOSSIER-ID before URL overwrites it (identifies origin on moves).
     served_dossier_id = data.get("dossier_id")
     _force_scope(data, dossier_id, dossier)
     sync_name = collection_for(dossier_id)
 
     if existing:
-        # The UID names an EXISTING resource and never changes (RFC 4791
-        # no-uid-conflict); update_hearing refuses it among the fields a
-        # payload may set, so it is dropped here rather than 422-ing every
-        # phone edit.
+        # Drop UID so RFC 4791 UID stays immutable on update; strip serializer metadata lines.
         data.pop("vevent_uid", None)
-        # The phone sends back the DESCRIPTION it was served, metadata lines
-        # included; stored as-is, every phone edit grew the notes by one
-        # « Dossier:/Type:/Modalité:/… » block. `existing` is what the phone
-        # was served.
         strip_hearing_description_suffix(data, existing)
         if "dav_valarms" not in data:
             if existing.get("dav_valarms"):
@@ -1262,10 +1055,7 @@ def _put_hearing(
                 sanitize_log_value(resource_id), sanitize_log_value(errors),
             )
             return Response("Données invalides.", status=422)
-        # Moved in from another collection (another dossier, or « Général »):
-        # tombstone + bump the old one, un-tombstone + bump this one — AFTER
-        # the write, so a refused edit (422) no longer tombstones and bumps
-        # a collection the resource never left.
+        # Relocate CTags after commit so refused edits do not tombstone/bump collections.
         relocate_resource(
             resource_id,
             old_dossier_id=existing.get("dossier_id"),
@@ -1279,25 +1069,15 @@ def _put_hearing(
     refusal = _create_refusal(dossier_id, resource_id, "VEVENT")
     if refusal is not None:
         return refusal
-    # BEFORE the « rencontre » default below: the served Type line is
-    # rebuilt from the X-PALLAS-HEARING-TYPE the phone round-tripped only.
+    # Strip served suffix before defaulting hearing_type (depends on parsed X-PALLAS-HEARING-TYPE).
     _strip_served_hearing_suffix(data, served_dossier_id, dossier_id, dossier)
-    # A phone-created VEVENT (Google Calendar via DavX5) carries no
-    # X-PALLAS-HEARING-TYPE, so _default_doc stamped it « audience » — every
-    # personal appointment silently became forum="judiciaire" (PA-D01, the
-    # psychologist-appointment defect). A phone-created event is far more
-    # often a meeting than a court date, and a real court date gets its type
-    # set in the app; the CREATE path defaults to « rencontre »
-    # (extrajudiciaire) instead. Updates keep the non-effacement rule — an
-    # absent property never re-defaults an existing type (vevent_to_hearing
-    # omits the key).
+    # Phone-created VEVENTs lack X-PALLAS-HEARING-TYPE; default to "rencontre" (extrajudiciaire) rather than court "audience".
     data.setdefault("hearing_type", "rencontre")
     uid = data.pop("vevent_uid", None)
     created, errors = create_hearing(data, dav_id=resource_id, dav_uid=uid)
     refused = _create_errors_response(dossier_id, resource_id, "VEVENT", errors)
     if refused is not None:
         return refused
-    # Resource (re)enters the collection — drop any stale tombstone
     remove_tombstone(sync_name, resource_id)
     bump_ctag(sync_name)
     disponibilites.rafraichir_disponibilites_best_effort()
@@ -1313,24 +1093,7 @@ _SERVED_HEARING_FIELDS = ("hearing_type", "modalite", "conference_uri",
 def _strip_served_hearing_suffix(
     data: dict, served_dossier_id: str | None, dossier_id: str, dossier: dict
 ) -> None:
-    """Take the served « Dossier:/Type:/Modalité:/… » block off a CREATED
-    hearing's notes (finitions, sync-7).
-
-    A calendar app moving an event between DavX5 calendars re-uploads it
-    under a NEW name — the CREATE branch — carrying the DESCRIPTION it was
-    served, metadata block included: the shape :func:`_strip_served_task_suffix`
-    handles for jtx VTODO moves. Nothing stripped it, and the lines landed
-    in the new hearing's notes for good. There is no stored hearing to build
-    the block from, so it is rebuilt from what the phone round-tripped —
-    X-PALLAS-HEARING-TYPE / -MODALITE / -COURT / -JUDGE and CONFERENCE,
-    already parsed into *data* — with the dossier the resource says it was
-    served from (or none: served from « Général »), and with this
-    collection's own dossier (whose block the serializer serves again on
-    every GET — display-neutral). Only the serializer's exact output is
-    removed; a dossier that cannot be read strips nothing more. A
-    phone-typed event carries none of those properties, so nothing of its
-    text can match.
-    """
+    """Strip serializer-appended metadata suffix on created events moved from another DavX5 calendar."""
     if not isinstance(data.get("notes"), str):
         return
     fields = {k: data[k] for k in _SERVED_HEARING_FIELDS if data.get(k)}
@@ -1356,20 +1119,7 @@ def _strip_served_hearing_suffix(
 def _strip_served_task_suffix(
     data: dict, served_dossier_id: str | None, dossier_id: str, dossier: dict
 ) -> None:
-    """Take the « Dossier: … » line off a CREATED task's description.
-
-    A jtx/DavX5 move does not PUT the resource back under its own name: it
-    uploads it to the target collection under a NEW name — the CREATE
-    branch — carrying the DESCRIPTION it was served, dossier line included,
-    and the X-PALLAS-DOSSIER-ID of the collection it left. The update branch
-    strips that line against the stored task; here there is none, so the
-    line is rebuilt from the dossier the resource says it was served from,
-    and from this collection's own dossier (whose line the serializer
-    appends again on every GET — stripping it is display-neutral). Only the
-    serializer's exact output is removed (strip_dav_description_suffix): a
-    lawyer's own text is never touched, and a dossier that cannot be read
-    strips nothing.
-    """
+    """Strip serializer-appended ``Dossier: ...`` line on created tasks moved between DavX5 lists."""
     if not isinstance(data.get("description"), str):
         return
     sources: list[dict] = []
@@ -1407,16 +1157,12 @@ def _put_task(
     except Exception:
         return Response("Bad Request — invalid iCalendar", status=400)
 
-    # The X-PALLAS-DOSSIER-ID the resource was SERVED with, read before the
-    # URL overwrites it: on a jtx move it names the collection it left.
+    # Capture round-tripped X-PALLAS-DOSSIER-ID before URL overwrites it (identifies origin on moves).
     served_dossier_id = data.get("dossier_id")
     _force_scope(data, dossier_id, dossier)
     sync_name = collection_for(dossier_id)
 
     if existing:
-        # The phone sends back the DESCRIPTION it was served, dossier line
-        # included; stored as-is, every phone edit grew the description by
-        # one « Dossier: … » block. `existing` is what the phone was served.
         strip_dav_description_suffix(data, existing)
         if "dav_valarms" not in data and existing.get("dav_valarms"):
             data["dav_valarms"] = []
@@ -1430,8 +1176,6 @@ def _put_task(
                 sanitize_log_value(resource_id), sanitize_log_value(errors),
             )
             return Response("Données invalides.", status=422)
-        # Moved in from another collection: the old one is tombstoned and
-        # bumped AFTER the write (see _put_hearing).
         relocate_resource(
             resource_id,
             old_dossier_id=existing.get("dossier_id"),
@@ -1450,7 +1194,6 @@ def _put_task(
     refused = _create_errors_response(dossier_id, resource_id, "VTODO", errors)
     if refused is not None:
         return refused
-    # Resource (re)enters the collection — drop any stale tombstone
     remove_tombstone(sync_name, resource_id)
     bump_ctag(sync_name)
     resp = Response("", status=201)
@@ -1488,13 +1231,7 @@ def _put_note(
         if unreadable is not None:
             return unreadable
         if STALE_ETAG_ERROR in errors:
-            # D17: a content change carries its revision, so the model
-            # guards the commit on the version it read and re-reads on a
-            # lost race; STALE here means it lost every attempt to a
-            # concurrent writer. Nothing was written, and the phone's edit
-            # is not invalid — a 422 would read to DavX5 as a permanent
-            # refusal of the body. 503 + Retry-After keeps the edit dirty on
-            # the phone and re-sends it (last-write-wins, as before).
+            # Return 503 + Retry-After on exhausted write race so DavX5 retries instead of treating 422 as permanent.
             log_dav_operation("put", "dossier", dossier_id=dossier_id or None,
                               status_code=503, reason="ecriture_concurrente")
             resp = Response("Service Unavailable", status=503)
@@ -1506,9 +1243,6 @@ def _put_note(
                 sanitize_log_value(resource_id), sanitize_log_value(errors),
             )
             return Response("Données invalides.", status=422)
-        # A note PUT into another collection used to bump only the new one:
-        # the old collection was never tombstoned and the phone kept both
-        # copies. Same choreography as tasks and hearings, after the write.
         relocate_resource(
             resource_id,
             old_dossier_id=existing.get("dossier_id"),
@@ -1521,16 +1255,8 @@ def _put_note(
     refusal = _create_refusal(dossier_id, resource_id, "VJOURNAL")
     if refusal is not None:
         return refusal
-    # A created VJOURNAL may carry X-PALLAS-ANALYSE (a jtx move/copy of the
-    # théorie de la cause — jtx preserves unknown X-properties). is_analyse
-    # is the app's one-per-dossier singleton: drop the flag on the
-    # « Général » scope (an analyse note belongs to a dossier) and when the
-    # target dossier already has its analyse note (or, corrupt, several) —
-    # the resource is then stored as an ordinary dateless note instead of
-    # silently shadowing the existing analysis. The lookup FAILS CLOSED
-    # (lot 1a, L3): the fail-open get_analyse_note read an outage as « no
-    # analyse note yet » and seeded a second one over the filled analysis.
-    # An unreadable dossier is a 503 the client retries, never a guess.
+    # Enforce one-per-dossier is_analyse singleton (fail closed to 503 on lookup error;
+    # strip flag on Général or when dossier already has one so it saves as an ordinary note).
     if data.get("is_analyse"):
         keep = not _is_general(dossier_id)
         if keep:
@@ -1549,7 +1275,6 @@ def _put_note(
     )
     if refused is not None:
         return refused
-    # Resource (re)enters the collection — drop any stale tombstone
     remove_tombstone(sync_name, resource_id)
     bump_ctag(sync_name)
     resp = Response("", status=201)
@@ -1572,10 +1297,7 @@ def delete_resource(dossier_id: str, resource_id: str) -> Response:
             "dav.resource_id": resource_id,
         }
     )
-    # STRICT (finitions, sync-3): DavX5 takes a 404 on DELETE as « already
-    # gone » and drops its copy while the server keeps the record — which
-    # then reappears on the phone at the collection's next change. The
-    # fail-open getters answered a blip with exactly that 404.
+    # Strict read so outages return 503 instead of 404 (404 causes DavX5 to drop local copies).
     try:
         return _delete_resource(dossier_id, resource_id)
     except _ResourceUnreadable:
@@ -1583,8 +1305,7 @@ def delete_resource(dossier_id: str, resource_id: str) -> Response:
 
 
 def _delete_resource(dossier_id: str, resource_id: str) -> Response:
-    """:func:`delete_resource`'s body — its reads raise
-    :class:`_ResourceUnreadable` (none of its writes does)."""
+    """Execute DELETE for the first matching component in *dossier_id*."""
     existing = _read_component("VTODO", resource_id)
     if existing and (existing.get("dossier_id") or "") == dossier_id:
         if_match = request.headers.get("If-Match")
@@ -1593,9 +1314,6 @@ def _delete_resource(dossier_id: str, resource_id: str) -> Response:
 
         success, error = delete_task(resource_id)
         if not success and is_read_unavailable([error]):
-            # The MODEL's own read failed (review of the finitions): 503 +
-            # Retry-After, never the 500 below — the phone keeps its DELETE
-            # and retries.
             return _resource_unavailable(dossier_id, "delete")
         if not success:
             logger.error(
@@ -1607,8 +1325,6 @@ def _delete_resource(dossier_id: str, resource_id: str) -> Response:
         sync_name = collection_for(dossier_id)
         record_tombstone(sync_name, resource_id)
         bump_ctag(sync_name)
-        # Append-only deletion trail (PA-G06) -- a phone-side delete must
-        # leave the same trace as a web one.
         record_deletion(
             "task", resource_id,
             dossier_id=dossier_id or "",
@@ -1625,17 +1341,11 @@ def _delete_resource(dossier_id: str, resource_id: str) -> Response:
 
         success, error = delete_note(resource_id)
         if not success and error == STALE_ETAG_ERROR:
-            # The théorie de la cause is deleted with a snapshot of its text
-            # under an etag guard (models/note.delete_note): an edit landing
-            # between the MODEL's read and the delete's commit refuses it,
-            # and the client re-syncs before deleting what it never saw. (The
-            # If-Match compared above is outside that transaction — the DAV
-            # layer's documented legacy path, models/concurrency.py.)
+            # Analyse note delete raced with a concurrent edit inside delete_note().
             log_dav_operation("delete", "dossier", dossier_id=dossier_id or None,
                               status_code=412, reason="modifiee_entre_temps")
             return Response("Precondition Failed", status=412)
         if not success and is_read_unavailable([error]):
-            # The MODEL's own read failed (review of the finitions): 503.
             return _resource_unavailable(dossier_id, "delete")
         if not success:
             logger.error(
@@ -1647,8 +1357,6 @@ def _delete_resource(dossier_id: str, resource_id: str) -> Response:
         sync_name = collection_for(dossier_id)
         record_tombstone(sync_name, resource_id)
         bump_ctag(sync_name)
-        # Append-only deletion trail (PA-G06) -- a phone-side delete must
-        # leave the same trace as a web one.
         record_deletion(
             "note", resource_id,
             dossier_id=dossier_id or "",
@@ -1665,9 +1373,6 @@ def _delete_resource(dossier_id: str, resource_id: str) -> Response:
 
         success, error = delete_hearing(resource_id)
         if not success and is_read_unavailable([error]):
-            # The MODEL's own read failed (review of the finitions): 503 +
-            # Retry-After, never the 500 below — the phone keeps its DELETE
-            # and retries.
             return _resource_unavailable(dossier_id, "delete")
         if not success:
             logger.error(
@@ -1679,8 +1384,6 @@ def _delete_resource(dossier_id: str, resource_id: str) -> Response:
         sync_name = collection_for(dossier_id)
         record_tombstone(sync_name, resource_id)
         bump_ctag(sync_name)
-        # Append-only deletion trail (PA-G06) -- a phone-side delete must
-        # leave the same trace as a web one.
         record_deletion(
             "hearing", resource_id,
             dossier_id=dossier_id or "",
@@ -1693,18 +1396,12 @@ def _delete_resource(dossier_id: str, resource_id: str) -> Response:
     return Response("Not Found", status=404)
 
 
-# -- Helpers -----------------------------------------------------------------
-
 class _ResourceUnreadable(Exception):
     """The store could not say whether a resource exists."""
 
 
 def _resource_unavailable(dossier_id: str, operation: str) -> Response:
-    """503 + ``Retry-After`` — a per-resource read failed (finitions,
-    sync-3). Never the 404 the fail-open getters produced: DavX5 takes a
-    404 on DELETE as « already gone » and drops its copy while the server
-    keeps the record (it reappears at the collection's next change), and a
-    404 on GET/multiget as « deleted »."""
+    """Return 503 + Retry-After on resource read failure (404 causes DavX5 to drop local copies)."""
     log_dav_operation(operation, "dossier", dossier_id=dossier_id or None,
                       status_code=503, reason="lecture_indisponible")
     resp = Response("Service Unavailable", status=503)
@@ -1713,38 +1410,18 @@ def _resource_unavailable(dossier_id: str, operation: str) -> Response:
 
 
 def _read_component(component: str, resource_id: str) -> dict | None:
-    """One component's STRICT read for the per-resource paths — ``None``
-    only when the store answered « absent ». A name the store itself
-    refuses can hold no document (ids are UUIDs or the phone's valid
-    names), so its failed read is « absent » — « retry » would never end;
-    any other failure raises :class:`_ResourceUnreadable`."""
+    """Strict single-component read; invalid resource IDs return None instead of raising 503."""
     try:
         return _read_strict(component, resource_id)
     except Exception as exc:
         if not valid_resource_id(resource_id):
             return None
-        # Inside the except, so the ERROR line carries the traceback.
         log_unexpected("dav resource read failed", component=component)
         raise _ResourceUnreadable() from exc
 
 
 def _resolve_resource(dossier_id: str, resource_id: str):
-    """Resolve a resource id to (doc, serializer) within this collection.
-
-    STRICT since the finitions (sync-3): a failed read RAISES
-    :class:`_ResourceUnreadable` — each caller answers 503 — where the
-    fail-open ``get_task`` / ``get_note`` / ``get_hearing`` fell through to
-    « not found », a 404 the phone reads as « deleted ».
-
-    Tasks, notes and hearings share one flat id space under
-    /dav/dossier-{id}/{resourceId}.ics. A resource created on the phone
-    keeps the id its URL named (the client's choice, usually a UUID), so
-    each component's create branch refuses an id another component already
-    holds (lot 0b for VTODO, lot 1a for VEVENT and VJOURNAL) — whichever is
-    tried first here would hide the other. The cost is up to
-    three point reads on a miss, ordered cheapest-first by how often each
-    type is fetched. Returns None when nothing in THIS dossier matches.
-    """
+    """Resolve ``resource_id`` in ``dossier_id`` (VTODO -> VJOURNAL -> VEVENT); raises ``_ResourceUnreadable`` on read failure."""
     task = _read_component("VTODO", resource_id)
     if task and (task.get("dossier_id") or "") == dossier_id:
         return task, task_to_vtodo
@@ -1777,6 +1454,5 @@ def _extract_resource_id(href: str) -> str | None:
     if not href.endswith(".ics"):
         return None
     segment = href.rsplit("/", 1)[-1]
-    # The trailing extension only: ``replace()`` removed EVERY occurrence,
-    # so a client-chosen name holding « .ics » resolved to another id.
+    # Strip trailing extension only so client IDs containing ".ics" are preserved.
     return segment.removesuffix(".ics")

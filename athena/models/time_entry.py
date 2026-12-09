@@ -20,11 +20,8 @@ logger = logging.getLogger(__name__)
 # Firestore collection path
 COLLECTION = "timeentries"
 
-# Rows per create_time_entries_bulk call — ONE Firestore batch, all or
-# nothing. Sized against gunicorn's 60 s timeout like the phase batches
-# (mcp.tools.PHASE_BULK_MAX): one commit of 50 documents is well under a
-# second, and 50 is one list_time_entries page. mcp.tools.ENTRY_BULK_MAX
-# is pinned equal to it (tests/test_mcp_entry_bulk.py).
+# Rows per create_time_entries_bulk call — ONE Firestore batch, all or nothing.
+# Kept aligned with models.expense.BULK_CREATE_MAX and mcp.tools.ENTRY_BULK_MAX.
 BULK_CREATE_MAX = 50
 
 # Quick-select description chips (French)
@@ -41,9 +38,7 @@ QUICK_DESCRIPTIONS = (
     "Négociation",
 )
 
-# Phase-of-litigation vocabulary (Phase O, axis 1) — lives in utils/phases.py,
-# NOT here (the taxonomie.py pattern: one place to edit; mcp/tools.py derives
-# its enums from the same pure module).
+# Phase-of-litigation vocabulary lives in utils/phases.py (shared single source).
 VALID_PHASES = phases.VALID_PHASES
 VALID_SOUS_PHASES = phases.VALID_SOUS_PHASES
 PHASE_LABELS = phases.PHASE_LABELS
@@ -85,7 +80,7 @@ def _default_doc() -> dict:
         "dossier_title": "",
         "date": None,
         "description": "",
-        # Phase O — "" = non renseignée (legacy docs are never backfilled)
+        # "" = non renseignée (legacy docs are not backfilled)
         "phase": "",
         "sous_phase": "",
         "hours": 0.0,
@@ -94,13 +89,8 @@ def _default_doc() -> dict:
         "billable": True,
         "invoiced": False,
         "invoice_id": None,
-        # Identifiant de l'enregistrement dans le système d'origine,
-        # posé par la reprise historique (août 2026) ; « » partout
-        # ailleurs. C'est l'ancre anti-doublon DURABLE : la clé
-        # d'idempotence MCP expire en 24 h et une reprise s'étale sur
-        # des jours, donc seul un identifiant porté par la donnée
-        # elle-même permet à une reprise interrompue de retrouver ce
-        # qu'elle a déjà écrit. Jamais sérialisé en vCard ni en iCal.
+        # Durable deduplication anchor for imported historical records
+        # ("" otherwise); never serialized to vCard or iCal.
         "legacy_ref": "",
         "created_at": None,
         "updated_at": None,
@@ -174,7 +164,7 @@ def _validate(data: dict) -> list[str]:
     return errors
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
+# CRUD
 
 
 def _prepare_create(data: dict) -> tuple[dict, list[str]]:
@@ -207,7 +197,7 @@ def create_time_entry(data: dict) -> tuple[Optional[dict], list[str]]:
         ref.set(merged)
     except Exception:
         log_unexpected("time entry write failed")
-        # The id is fresh: read it back before answering (robustness-1).
+        # Fresh id: read back to settle uncertain commit outcomes.
         outcome, _stored = concurrency.settle_failed_create(ref)
         if outcome == concurrency.WRITE_UNKNOWN:
             return None, [concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR]
@@ -223,24 +213,10 @@ def create_time_entries_bulk(
 ) -> tuple[list[dict], list[str]]:
     """Create up to :data:`BULK_CREATE_MAX` entries in ONE atomic batch.
 
-    ALL OR NOTHING: every row goes through :func:`_prepare_create` — the
-    single create's own pipeline — BEFORE anything is written, and one
-    invalid row refuses the whole list with nothing written. Each error
-    names its row by its 0-based position in *rows*, in the form of the
-    connector's ``entries`` argument (``entries[3] : …``), the one caller
-    this function has — so a model refusal reads exactly like the
-    handler's own, which repeats every rule ahead of this belt.
-
-    The documents are then written in ONE ``db.batch()`` of fresh uuid4
-    ids — the ``hearing.create_hearing_series`` shape. A batch commit is
-    atomic, so when it RAISES the first id read back tells for the whole
-    list (robustness-1): present → the batch landed and only its answer was
-    lost; absent → nothing was written; unreadable → the uncertain answer,
-    which the connector raises keeping its idempotency claim.
-
-    Returns ``(docs, errors)``: the stored documents in the order of
-    *rows*, or ``[]`` with the reasons. A caller-supplied ``id`` is never
-    honoured — :func:`create_time_entry` mints its own, and so does this.
+    All rows validate via :func:`_prepare_create` before writing (errors prefix
+    ``entries[i] : …``). Commits fresh UUIDv4 IDs in one ``db.batch()``; on
+    exception, settles the outcome by reading back the first minted ID.
+    Returns ``(docs, errors)``.
     """
     if not rows:
         return [], ["Aucune entrée de temps à créer."]
@@ -285,11 +261,11 @@ def create_time_entries_bulk(
 
 
 def get_time_entry_strict(entry_id: str) -> Optional[dict]:
-    """One time entry — a read failure PROPAGATES; ``None`` only when the
-    store answered « no such document ». For a caller that WRITES on the
-    answer (the connector's ``update_time_entry``, finitions robustness-3),
-    whose « introuvable » on a blip would send it hunting for — or
-    re-creating — an entry that exists."""
+    """Fetch a single time entry strictly (propagates read errors).
+
+    Returns ``None`` only when absent, never on transient read failure so write
+    callers do not treat an unreadable entry as missing.
+    """
     if not is_addressable_id(entry_id):
         return None
     doc = db.collection(COLLECTION).document(entry_id).get()
@@ -354,20 +330,11 @@ def _filtered_query(
 ) -> "firestore.Query":
     """Build the filtered, (date DESC, id DESC)-ordered time entry query.
 
-    Shared by :func:`list_time_entries_page` and
-    :func:`get_filtered_time_totals` so the exact same composite index serves
-    both the page reads and the totals aggregation. The ``date`` range
-    filters ride the primary order field, so they need no extra index
-    dimension. Note: ``dossier_id`` and ``billable_filter`` combined is NOT
-    supported server-side (each pairing would need its own composite index);
-    callers route that rare combination through the legacy
-    :func:`list_time_entries` full scan.
-
-    The refusal is ENFORCED here, not only documented (audit 2026-08-26):
-    every failure path on this collection swallows FAILED_PRECONDITION into
-    an empty list or a zero total, so a third caller that skipped the
-    routing guard would render a silently empty billing list with a $0
-    total — the June 2026 incident's shape. Raising is the honest failure.
+    Shared by :func:`list_time_entries_page` and :func:`get_filtered_time_totals`
+    so both use the same composite index. ``dossier_id + billable_filter`` is
+    not indexed server-side and raises here (rather than letting downstream
+    swallow ``FAILED_PRECONDITION`` into empty/zero); callers route it through
+    :func:`list_time_entries`.
     """
     if dossier_id and billable_filter:
         raise ValueError(
@@ -448,21 +415,10 @@ def count_time_entries_page(
 ) -> Optional[int]:
     """Rows in the filtered set, or None when the count could not be read.
 
-    Runs on the SAME query object as the page read — order_by INCLUDED — so
-    the SAME index serves both. An aggregation forwards its nested query
-    verbatim, and a COUNT adds no aggregated field to trail the index
-    (contrast the SUM tails). Dropping the order_by makes the backend apply
-    its own implicit ordering, which is a THIRD ordering that FAILS —
-    measured 2026-09-07: `dossier_id ==` plus a `date` range without the
-    order_by answers « the query requires an index ».
-
-    That shared ordering is also what keeps the count HONEST: an order_by
-    excludes documents missing the key, from the count and the page read
-    alike, so the two can never disagree (cross-checked against a bare
-    collection COUNT: gap of 0 on all five collections).
-
-    Returns None, NEVER 0, on failure — « Page 7 / 0 » is a confident lie,
-    and a plausible zero is the shape of the June-2026 incident.
+    Runs on the same ordered query as the page read so both share one index
+    (an unordered range query fails index lookup, and ``order_by`` keeps
+    counts consistent with page pagination). Returns ``None``, never ``0``,
+    on failure.
     """
     try:
         values = _aggregation_values(
@@ -509,36 +465,13 @@ def get_filtered_time_totals(
 def update_time_entry(
     entry_id: str, data: dict, *, expected_etag: Optional[str] = None
 ) -> tuple[Optional[dict], list[str]]:
-    """Update an existing time entry. Returns (updated_doc, errors).
+    """Update an existing time entry inside a transaction. Returns ``(updated_doc, errors)``.
 
-    ONE transaction, whatever the caller passes (lot 0b, 2026-09-26): the
-    entry is read INSIDE it, the etag comparison and the invoiced refusal
-    run on that read, and the document written is merged from it. It used
-    to be a read, a check, then an unconditional full-document ``set()``:
-    an invoice committing in between — its source flip sets ``invoiced``
-    and ``invoice_id`` — had both keys written back to ``False``/``None``
-    by the edit while the invoice's line item stayed, so the work was on
-    an invoice yet unbilled in the ledger, free to be billed twice. Now
-    that invoice's commit aborts this transaction and the retry re-reads
-    the entry as invoiced and refuses; if the edit commits first, the
-    invoice's own source re-check (etag compared) aborts the invoice.
-
-    ``expected_etag`` (keyword-only): see ``models.concurrency`` — a stale
-    one returns ``[STALE_ETAG_ERROR]`` and writes nothing. ``None`` asserts
-    nothing about the version (last write wins on the edited fields, as
-    before), but it no longer skips the transaction: the invoicing race is
-    not a matter of which version the caller read. Being invoiced since the
-    caller's read is one way to be stale: the invoice's source flip
-    regenerates the etag.
-
-    A key of :data:`_PROTECTED_ON_UPDATE` in *data* is ignored.
-
-    A ``dossier_id`` that differs from the stored one MOVES the entry, by
-    the rule :func:`move_time_entry` applies (``models.billing_move``, lot
-    3a): the target dossier is re-read inside this transaction — missing,
-    the save is refused — and the two label snapshots are taken from that
-    read, whatever labels *data* carries. The edit form has always
-    reassigned an entry; it now does so by the connector's rule.
+    Always executes in one transaction (even when ``expected_etag`` is ``None``)
+    so a concurrent invoice commit cannot lose its ``invoiced``/``invoice_id``
+    flip. Checks ``expected_etag`` and ``invoiced`` on the transactional read,
+    ignores :data:`_PROTECTED_ON_UPDATE`, and moves ``dossier_id`` changes via
+    :mod:`models.billing_move` inside the same transaction.
     """
     changes = {
         key: value for key, value in _sanitize_data(data).items()
@@ -611,30 +544,12 @@ def move_time_entry(
     from_dossier_id: str,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], bool]:
-    """File an UN-INVOICED time entry under another dossier (lot 3a).
+    """Move an un-invoiced time entry to another dossier. Returns ``(doc, errors, moved)``.
 
-    Returns ``(doc, errors, moved)`` — the ``set_time_entry_phase``
-    triple: ``moved`` is False, with no error, when the entry already sits
-    in the target (a replay writes nothing).
-
-    ONE transaction, reads first, checks in this order:
-
-    1. the entry — missing → refused;
-    2. invoiced → refused (void the invoice first: it releases its sources);
-    3. already in the target dossier → nothing written, ``moved=False``.
-       Before the next two checks on purpose, so a replay after success is
-       a no-op rather than a false conflict;
-    4. the stored dossier is not *from_dossier_id* → refused, naming the
-       dossier the entry IS in: an optimistic confirmation of the caller's
-       view, independent of the etag;
-    5. *expected_etag* given and stale → ``[STALE_ETAG_ERROR]``;
-    6. the target re-read through the transaction — missing → refused.
-
-    Then a PARTIAL ``update()`` of :data:`models.billing_move.LABEL_KEYS`
-    plus the write's provenance stamp, and nothing else: hours, rate,
-    amount, description and the PHASE stay as stored (phases are orthogonal
-    to the dossier). *to_dossier* is the dossier record the caller resolved;
-    only its ``id`` is trusted, its labels are re-read.
+    Runs all checks in one transaction (missing -> invoiced -> already in
+    target -> ``from_dossier_id`` match -> ``expected_etag`` -> target exists
+    re-read) and partially updates only :data:`models.billing_move.LABEL_KEYS`
+    plus provenance, leaving billing fields and ``phase`` untouched.
     """
     to_id = billing_move.target_id(to_dossier)
     if not to_id:
@@ -792,21 +707,15 @@ def set_time_entry_phase(
     return {**existing, **pair, **stamp}, [], True
 
 
-# What delete_time_entry answers when the transaction's read found no entry —
-# « already gone », which the web route answers like a deletion (the
-# refusals lot, 2026-11-06). A read that FAILED raises out of the
-# transaction instead: « Erreur lors de la suppression ».
+# Returned when transactional read finds entry absent (distinguished from failed read).
 TIME_ENTRY_NOT_FOUND = "Entrée de temps introuvable."
 
 
 def delete_time_entry(entry_id: str) -> tuple[bool, str]:
-    """Delete a time entry. Returns (success, error_message).
+    """Delete a time entry inside a transaction. Returns ``(success, error_message)``.
 
-    The read, the invoiced refusal and the delete run in ONE transaction
-    (lot 0b, 2026-09-26). They used to be a read, a check, then a bare
-    ``delete()``: an invoice committing in between left a line item citing
-    a source that no longer existed. That invoice's commit now aborts this
-    transaction, and the retry re-reads the entry as invoiced and refuses.
+    Reads, checks ``invoiced``, and deletes atomically so a concurrent invoice
+    commit cannot cite a deleted source.
     """
     ref = db.collection(COLLECTION).document(entry_id)
 
@@ -829,7 +738,7 @@ def delete_time_entry(entry_id: str) -> tuple[bool, str]:
     return True, ""
 
 
-# ── Summary & batch operations ────────────────────────────────────────────
+# Summary & batch operations
 
 
 # Shared implementation lives in models/__init__.py; aliased so this module's
@@ -900,16 +809,11 @@ def get_unbilled_time_entries(dossier_id: str) -> list[dict]:
 
 
 def list_time_entries_strict(dossier_id: str) -> list[dict]:
-    """Every time entry of *dossier_id*, unordered — PROPAGATES a read error.
+    """All time entries of *dossier_id*, unordered — propagates read errors.
 
-    :func:`list_time_entries` swallows a failure into ``[]``: right for a
-    screen, wrong for a caller whose answer is based on the list — the
-    connector's invoice selection (``all_unbilled``), where an empty read
-    would issue an invoice without the dossier's time and take a permanent
-    number for it, and its budget view, where it would report no
-    consumption and hide the 80 % alert (review of lot 3b). The
-    ``folder.subtree_members`` doctrine: a write's — or an alert's — view of
-    the world may not degrade. Single-field equality: automatic index.
+    Used by write and alert callers (invoicing selection, budget consumption)
+    where silent fallback to ``[]`` would omit billable time or suppress alerts.
+    Single-field equality uses Firestore's automatic index.
     """
     if not dossier_id:
         return []
@@ -920,9 +824,7 @@ def list_time_entries_strict(dossier_id: str) -> list[dict]:
 
 
 def list_all_strict(transaction) -> list[dict]:
-    """Every time entry of every dossier, read inside *transaction* —
-    strict and capped (``models/full_reads``): the financial statements'
-    work-in-progress reader (lot B)."""
+    """Strict capped reader over all time entries inside *transaction* (``models/full_reads``)."""
     return full_reads.stream_all(db.collection(COLLECTION), transaction=transaction)
 
 

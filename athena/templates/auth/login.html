@@ -1,8 +1,5 @@
 <!DOCTYPE html>
-{# translate="no" : voir la note dans templates/base.html — les extensions de
-   traduction réécrivent le DOM et cassent la mise en page. data-theme et la
-   meta color-scheme : même note. Le témoin du thème survit à la
-   déconnexion, si bien que cette page garde le choix de l'appareil. #}
+{# translate="no" / data-theme : voir templates/base.html (le témoin de thème survit à la déconnexion). #}
 <html lang="fr" translate="no" class="notranslate"{% if ui_theme is defined %} data-theme="{{ ui_theme }}"{% endif %}>
 <head>
   <meta charset="utf-8">
@@ -12,8 +9,8 @@
   <title>Connexion — Pallas Athena</title>
 
   <!-- Favicon + App Icons -->
-  <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='favicon.ico') }}">
-  <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png') }}">
+  <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='icons/favicon.ico') }}">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='icons/icon-192.png') }}">
 
   {# Vendored at exact versions, served same-origin (see static/vendor/).
      CSS is precompiled — body font, [x-cloak] and .spinner live in app.css. #}
@@ -21,10 +18,7 @@
   {# reCAPTCHA Enterprise (App Check + phone MFA) loads from these origins. #}
   <link rel="preconnect" href="https://www.gstatic.com">
   <link rel="preconnect" href="https://www.google.com">
-  {# Alpine is loaded at the END of <body>, after the inline script that
-     defines loginForm() — the inline script runs synchronously at parse
-     time and Alpine is `defer` (DOMContentLoaded), so document order keeps
-     loginForm() defined before Alpine evaluates x-data. #}
+  {# Alpine (defer) must load after the inline script defining loginForm(). #}
 </head>
 <body class="min-h-screen bg-canvas text-gray-900 flex items-center justify-center px-4">
 
@@ -517,8 +511,7 @@
     }
   </script>
 
-  {# Alpine LAST — loginForm() above (inline, synchronous) must exist before
-     Alpine (defer) evaluates x-data; document order guarantees that. #}
+  {# Alpine LAST so loginForm() is defined before x-data evaluates. #}
   <script defer src="{{ url_for('static', filename='vendor/alpinejs-3.15.12.min.js') }}"></script>
 </body>
 </html>

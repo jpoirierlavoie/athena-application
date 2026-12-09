@@ -94,48 +94,23 @@ def validate_phone(raw: str) -> tuple[Optional[str], Optional[str]]:
 
 # ── Email ────────────────────────────────────────────────────────────────
 
-# RFC 5321 §4.5.3.1.3 caps a forward-path (the whole address) at 256 octets
-# including the angle brackets — 254 usable characters. Nothing legitimate
-# exceeds it. Kept as defence in depth: the shape check below is now linear,
-# so this bound is no longer the only thing standing between a public JSON
-# body and a quadratic scan — but an unbounded address is invalid anyway, and
-# the portal's /api/renvoi feeds this function straight from an unauthenticated
-# request. Never "fix" an over-long value by truncating (that would turn a
-# 300-character string into a plausible-looking address).
+# RFC 5321 §4.5.3.1.3 caps a forward-path at 254 usable chars; kept alongside
+# the linear scan below as defense-in-depth on public inputs (e.g. /api/renvoi).
+# Never truncate over-long addresses.
 EMAIL_MAX_LENGTH = 254
 
-# A single character class with no quantifier — it cannot backtrack, and it
-# keeps the EXACT `\s` semantics of the pattern this replaced (str.isspace()
-# is not identical). The tripwire in tests/test_validators.py asserts it stays
-# free of `.`.
+# Single character class with no quantifier (cannot backtrack; preserves exact
+# `\s` semantics over str.isspace()). Tripwired against `.` in tests.
 _WHITESPACE_RE = re.compile(r"\s")
 
 
 def normalize_email(raw: str) -> Optional[str]:
-    """Normalize an email address.
+    """Normalize and validate basic ``local@domain.tld`` shape linearly (CWE-1333).
 
-    Rules:
-    - Strip whitespace
-    - Convert to lowercase
-    - Reject anything longer than EMAIL_MAX_LENGTH (RFC 5321)
-    - Basic shape validation: ``local@domain`` where the domain carries a dot
-      that is neither its first nor its last character, and no whitespace or
-      second « @ » appears anywhere
-    - Return None if invalid
-
-    Do NOT attempt full RFC 5322 validation. The shape check catches obvious
-    errors (missing @, missing domain, spaces).
-
-    This used to be the regex ``^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$``, which was
-    POLYNOMIAL (CodeQL py/polynomial-redos, high): both classes after the
-    « @ » match the dot, so on « x@ » + « a. »×n the engine tried every split
-    point and rescanned the tail for each — 3.8 s at 40 KB, ~96 min at the
-    portal's 1 MB body cap, with the GIL held the whole time. The checks below
-    recognise the IDENTICAL language in one linear pass (equivalence pinned by
-    test_email_shape_matches_the_historical_regex), with one deliberate
-    tightening: Python's ``$`` also matches just before a trailing newline, so
-    the old pattern accepted « a@b.c\\n ». Unreachable here because .strip()
-    runs first, but a newline in a stored address is never wanted.
+    Enforces RFC 5321 length cap and checks absence of ``\\s`` or multiple ``@``
+    in one linear pass (avoids polynomial ReDoS from backtracking regexes and
+    trailing-newline matching under Python ``$``), without attempting full
+    RFC 5322 parsing.
     """
     if not raw:
         return None
@@ -214,7 +189,6 @@ def normalize_postal_code(raw: str, country: str = "Canada") -> Optional[str]:
             return stripped
         return None
 
-    # Other countries: return as-is
     return stripped
 
 
@@ -271,20 +245,16 @@ def apply_address_defaults(data: dict, prefix: str = "address") -> dict:
                 "work_address" for professional).
 
     Behavior:
-    - Migrates legacy 2-letter codes to full names ("CA" → "Canada",
-      "QC" → "Québec", …) so storage stays consistent with the new defaults.
-    - Migrates legacy 2-letter codes ALWAYS (so stored data stays consistent).
-    - Applies the city/province/country defaults ONLY when a street is
-      provided. An addressless contact therefore stays fully blank instead
-      of collecting a « (Québec) Canada » stub that would then surface
-      everywhere (invoices, the accusé bordereau, letter address blocks).
+    - Always migrates legacy 2-letter codes to full names ("CA" → "Canada",
+      "QC" → "Québec", …) so storage stays consistent.
+    - Applies city/province/country defaults ONLY when a street is present so an
+      addressless contact stays blank instead of acquiring a « (Québec) Canada » stub.
     """
     country_key = f"{prefix}_country"
     province_key = f"{prefix}_province"
     city_key = f"{prefix}_city"
     street_key = f"{prefix}_street"
 
-    # Migrate legacy abbreviations to full names
     raw_country = (data.get(country_key) or "").strip()
     if raw_country.upper() in _LEGACY_COUNTRY_MAP:
         data[country_key] = _LEGACY_COUNTRY_MAP[raw_country.upper()]
@@ -297,7 +267,6 @@ def apply_address_defaults(data: dict, prefix: str = "address") -> dict:
     if not (data.get(street_key) or "").strip():
         return data
 
-    # Apply defaults when fields are still empty
     if not (data.get(country_key) or "").strip():
         data[country_key] = DEFAULT_COUNTRY
 

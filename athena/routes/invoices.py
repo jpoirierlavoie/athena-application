@@ -1,42 +1,8 @@
-"""Invoice management routes — list, create, detail, status updates.
+"""Invoice management routes — list, create, detail, write-offs, and exports.
 
-The creation form pre-fills the invoice date with the UTC day
-(``utils.deadlines.today_utc``) — the day the model's future-date guard
-measures against: the exception to Architecture Rule 5 declared in
-``models/invoice.py``.
-
-Lateness (2026-11-11) is computed HERE, on ``utils.deadlines.today_mtl``,
-through the model's one authority (``invoice.is_overdue`` and its
-``days_overdue`` / ``first_overdue_day``): the list's « Échue · N j » and
-the sheet's « Retard » line read the flags these routes annotate, and no
-template compares a date (Architecture Rule 5).
-
-A stored amount the balance cannot read (2026-11-12) is named by the model
-(``invoice.unreadable_balance_field``): the list and the sheet then say
-« illisible » where the balance and the lateness would be, and the sheet
-offers no status change and no payment, instead of failing — ``int()``'s
-error quoted the stored value into the error log.
-
-The write-off (lot 3b of « Factures : retard, radiation, intérêts », the
-lawyer's decision 8 of 2026-11-12) has its two web actions here, each the
-request adapter of its model door: « Radier le solde »
-(``/factures/<id>/radiation``, ``invoice.write_off_remainder``) — a form
-that shows the remainder, its TPS and TVQ as the model computes them, and
-says the credit note's number is given when it is recorded, never before —
-and « Annuler la radiation » (``…/radiation/<event_id>/annulation``,
-``invoice.reverse_write_off``). The routes compute every flag the pages
-read — whether the remainder may be written off today
-(``invoice.write_off_refusal`` on ``today_mtl``), which radiation stands,
-how a « payée » was settled (``invoice.settlement_label``) — and no
-template compares a date.
-
-The credit note's Word document (lot 3d, the same decision 8): each
-standing radiation of the sheet offers « Générer la note de crédit »
-(``…/radiation/<event_id>/note-de-credit``), the request adapter of
-``services.note_credit`` — the gabarit of kind « note_credit » the lawyer
-designated « actif », filed in « Mandat › Factures » like the note
-d'honoraires, and found again rather than filed twice while nothing it
-prints has changed.
+Creation pre-fills UTC today (Rule 5 exception matching `models/invoice.py`);
+lateness (`today_mtl`), balance readability, and write-off eligibility are
+annotated route-side so templates compare no dates or raw amounts.
 """
 
 from datetime import datetime, timezone
@@ -76,8 +42,7 @@ from models.invoice import (
     VALID_STATUSES,
     WRITE_OFF_REASON_MAX_LENGTH,
     WriteOffsUnreadable,
-    # The statuses whose lateness the model judges (is_overdue): the sheet
-    # says « illisible » on its « Retard » line for them alone.
+    # Statuses whose lateness is judged by is_overdue.
     _ISSUED_STATUSES,
     available_transitions,
     balance_of,
@@ -148,16 +113,7 @@ _parse_date = parse_date_input
 
 
 def _template_context() -> dict:
-    """Return shared template context for invoice views.
-
-    No firm block: the client-facing document is the Word note d'honoraires
-    (``/factures/<id>/note-docx``, whose letterhead comes from the gabarit),
-    and the detail page is a DATA sheet — it never restates the firm's own
-    identity. The tax numbers a given invoice was issued under live on the
-    invoice itself (``gst_number``/``qst_number``, snapshotted at creation),
-    which is what the sheet shows. No payment terms either: the key is
-    retired (``models/invoice.py``), and no page renders a legacy invoice's.
-    """
+    """Return shared template context for invoice views (snapshotted tax numbers live on each invoice)."""
     return {"status_labels": STATUS_LABELS}
 
 
@@ -169,10 +125,7 @@ def _template_context() -> dict:
 def invoice_list() -> str:
     """Render the invoice list with optional filters."""
     status_filter = request.args.get("status", "")
-    # Normalize garbage status values to "no filter" so the list, its
-    # pagination, and the export links all agree on the same semantics
-    # (legacy list_invoices returned 0 rows; list_invoices_page would
-    # silently ignore the filter).
+    # Normalize invalid status values so list, pagination, and exports agree.
     if status_filter not in VALID_STATUSES:
         status_filter = ""
     dossier_id = request.args.get("dossier_id", "").strip()
@@ -180,10 +133,7 @@ def invoice_list() -> str:
     date_to = _parse_date(request.args.get("date_to", ""))
 
     if dossier_id:
-        # Dossier-scoped fallback: reached only via deep links, and
-        # list_invoices already narrows server-side on dossier_id, so the
-        # scan is bounded by that dossier's invoice count. Sliced with the
-        # legacy paginate() — not worth a third composite index.
+        # Dossier-scoped fallback bounded by dossier invoice count (no composite index).
         page = request.args.get("page", 1, type=int)
         invoices = list_invoices(
             status_filter=status_filter or None,
@@ -203,10 +153,7 @@ def invoice_list() -> str:
         # pushed server-side by list_invoices_page.
         cursor = request.args.get("cursor", "") or None
         trail = parse_trail(request.args.get("trail", ""))
-        # The count is issued on the CURSOR branch only. It rides the same
-        # query builder as the page read, so the same index serves both,
-        # and it fails to None (never 0) — which HIDES the leap controls
-        # rather than asserting a total the code does not have.
+        # Count on cursor path only; fails open to None so leap controls hide.
         total = count_invoices_page(
             status_filter=status_filter or None,
             date_from=date_from,
@@ -240,20 +187,7 @@ def invoice_list() -> str:
             total=total,
         )
 
-    # Le solde VIVANT, annoté côté route — jamais calculé dans le gabarit :
-    # une facture héritée peut n'avoir NI `amount_due` NI `amount_paid`, et une
-    # soustraction en Jinja lèverait là où `balance_of` tolère l'absence.
-    # (Le patron est celui de routes/admin_ledger._balance.)
-    # Le retard de même (2026-11-11) : « Échue · N j », dérivé par le modèle
-    # sur le jour de Montréal — le gabarit ne compare aucune date (règle 5).
-    # Un montant enregistré que le solde ne sait pas lire (2026-11-12) : le
-    # modèle nomme le champ (unreadable_balance_field), et la ligne dit
-    # « illisible » à la place du solde, sans « Échue » — au lieu de faire
-    # tomber la page, dont l'erreur citait la valeur dans le journal.
-    # Le libellé du statut aussi (lot 3b) : une « payée » soldée par une
-    # radiation se lit « Soldée par radiation » ou « Payée en partie — solde
-    # radié » (invoice.settlement_label), calculé ici, seulement sur un
-    # montant lisible — sinon le libellé nu du statut.
+    # Annotate live balance, Montréal-day lateness (Rule 5), readability, and settlement label.
     today = today_mtl()
     for inv in invoices:
         illisible = unreadable_balance_field(inv)
@@ -328,8 +262,7 @@ def invoice_new() -> str:
         if client_partie:
             billing_address = billing_address_from(client_partie)
 
-    # The UTC day — the one the model's future-date guard measures against
-    # (models/invoice docstring), read through the same clock.
+    # Rule 5 exception: invoice future-date guard measures against UTC day.
     today = today_utc()
 
     ctx.update(
@@ -410,19 +343,7 @@ def invoice_create() -> str:
         if client_partie:
             billing_address = billing_address_from(client_partie)
 
-    # The tax numbers are SNAPSHOTTED onto the invoice at creation and never
-    # rewritten (a draft correction reaches no money figure and no tax
-    # number) — an invoice reads back under the numbers it was issued with.
-    # Only their source changed: the settings/cabinet singleton instead of
-    # Config.FIRM_*. The model refuses to issue an invoice charging a tax
-    # under an EMPTY number (models.invoice.issuance_refusals).
-    #
-    # No provision (retainer_applied) is sent: an invoice issued here is
-    # born with none — a provision is applied after sending, by a
-    # « paiement d'honoraires » drawn on the trust account — and the model
-    # forces it to 0 on this path whatever arrives. The form's provision
-    # field (rendered only under a `retainer_balance` nothing ever wrote)
-    # went with it.
+    # Snapshot cabinet TPS/TVQ numbers at issuance; retainer stays 0 at creation.
     _cab = cabinet_dict()
 
     data = {
@@ -439,11 +360,7 @@ def invoice_create() -> str:
         "qst_number": _cab.get("qst_number", ""),
     }
 
-    # require_all_sources: a selection that went stale while the page was
-    # open (an entry billed in another tab, moved, deleted — or marked
-    # non-billable) is REFUSED by name. Without it the model skipped such a
-    # source in silence and issued a shorter invoice than the one the page
-    # showed.
+    # Require all selected items to still be unbilled atomically.
     invoice, errors = create_invoice(
         dossier_id, selected_entry_ids, selected_expense_ids, data,
         require_all_sources=True,
@@ -452,13 +369,7 @@ def invoice_create() -> str:
     if errors:
         unbilled_entries = get_unbilled_time_entries(dossier_id)
         unbilled_expenses = get_unbilled_expenses(dossier_id)
-        # The refusal re-renders what the lawyer SUBMITTED — the selection
-        # above all. The page's default is « every unbilled item ticked »,
-        # so without this a refused save (a stale entry, an empty tax
-        # number…) silently re-ticked the entries the lawyer had
-        # deliberately left out, and the next « Créer » billed them. Only
-        # ids still listed as unbilled are kept: a source billed or moved
-        # in the meantime has left the list, and its checkbox with it.
+        # Preserve submitted item selection on refusal (only among still-unbilled items).
         chosen_entries = set(selected_entry_ids)
         chosen_expenses = set(selected_expense_ids)
         ctx = _template_context()
@@ -481,11 +392,7 @@ def invoice_create() -> str:
         )
         return render_template("invoices/create.html", **ctx)
 
-    # On success, prefer the caller's URL when supplied (e.g. dossier hub) so the
-    # user lands back where they started rather than on the invoice detail —
-    # unless there is something to SAY about the invoice just created: its
-    # number follows the year of today, not of its date, and the lawyer
-    # learns that on the invoice's own sheet, before sending it.
+    # Prefer return_to unless number-year mismatch warning requires the detail sheet.
     fallback = url_for("invoices.invoice_detail", invoice_id=invoice["id"])
     target = return_to or fallback
     warning = number_year_warning(
@@ -502,21 +409,16 @@ def invoice_create() -> str:
 
 
 def _unreadable_alone(invoice: dict, field: str) -> bool:
-    """Whether the model cannot read *field* of *invoice*, asked ALONE
-    (``unreadable_balance_field`` on that one amount: the others absent,
-    which it reads as 0) — so the sheet can say « illisible » on that
-    amount's own row without hiding another's figure (2026-11-12)."""
+    """Return whether *field* alone fails balance parsing (avoids hiding readable sibling fields)."""
     return unreadable_balance_field({field: invoice.get(field, 0)}) is not None
 
 
-#: How the sheet names each write-off kind (``invoice.WRITE_OFF_KINDS``, in
-#: its order — pinned by a test).
+#: Display labels matching `invoice.WRITE_OFF_KINDS` order.
 WRITE_OFF_KIND_LABELS = {
     "radiation": "Radiation",
     "contre_passation": "Annulation de radiation",
 }
-#: How the sheet names a radiation's credit note, standing or not (lot 3b:
-#: a cancelled radiation's credit note keeps its number, « annulée »).
+#: Credit note status labels (cancelled write-offs keep their number).
 CREDIT_NOTE_STANDING, CREDIT_NOTE_CANCELLED = "en vigueur", "annulée"
 
 
@@ -588,18 +490,7 @@ def _interest_rows(invoice: dict, *, can_cancel: bool) -> Optional[list[dict]]:
 
 
 def _write_off_rows(invoice: dict, *, can_cancel: bool) -> Optional[list[dict]]:
-    """The sheet's « Radiations » rows (lot 3b), in stored order — every
-    event, as the model validated it (``invoice.write_off_events``): its
-    kind, its date (a date-only value: strftime, never ``to_mtl``), its
-    amounts, its credit note's number (a contre_passation shows the one it
-    cancels), whether that credit note is « en vigueur » or « annulée »
-    (its radiation standing or not — ``invoice.standing_write_offs``), its
-    reason, and ``can_cancel`` on each standing radiation when the sheet
-    can act on the invoice at all (*can_cancel*: its amounts readable) — so
-    does ``can_generate``, « Générer la note de crédit » (lot 3d), which
-    the service would refuse on an unreadable amount and on a radiation
-    that no longer stands. ``None`` when the events cannot be read: the
-    sheet then says so, never « none »."""
+    """Format write-off history rows and action flags; return None if unreadable."""
     try:
         events = write_off_events(invoice)
         standing = {e["id"] for e in standing_write_offs(invoice)}
@@ -635,19 +526,10 @@ def _write_off_rows(invoice: dict, *, can_cancel: bool) -> Optional[list[dict]]:
 @invoices_bp.route("/<invoice_id>")
 @login_required
 def invoice_detail(invoice_id: str) -> str:
-    """Render the invoice data sheet.
-
-    A structured reading of what is STORED — never a facsimile of the client
-    document: that is the Word note d'honoraires. Nothing here is recomputed
-    (``compute_totals`` runs at creation only); the one derived figure is the
-    live balance, and it is labelled as such.
-    """
+    """Render the invoice data sheet (stored figures plus derived live balance)."""
     invoice, items = get_invoice_with_items(invoice_id)
     if not invoice:
-        # A refusal sent here (?erreur= — invoice_draft_update's double
-        # fault) whose invoice the sheet cannot show goes on to the list,
-        # which prints it: never dropped on the way (the document page's
-        # rule, the refusals lot).
+        # Forward ?erreur= to list if detail cannot show this invoice.
         erreur = sanitize(request.args.get("erreur", ""), max_length=500)
         return redirect(url_for("invoices.invoice_list",
                                 erreur=erreur or None))
@@ -659,40 +541,18 @@ def invoice_detail(invoice_id: str) -> str:
     fee_items = [i for i in items if i.get("type") == "fee"]
     expense_items = [i for i in items if i.get("type") != "fee"]
 
-    # The accounting entries imputed on this invoice. READ-ONLY: a payment
-    # is recorded in « Administration » and nowhere else, so this sheet
-    # reports rather than accepts. Fails open to [] — a display aid must
-    # not take the page down.
+    # Read-only linked payments (new payments are recorded in Administration). Fail open to [].
     paiements = list_invoice_receipts(invoice_id)
 
-    # Available status transitions. available_transitions, jamais la table :
-    # elle seule sait qu'un « payée » adossé au grand livre ne se rouvre pas
-    # à la main, ni qu'une facture portant un paiement ne s'annule pas. Un
-    # bouton qui s'afficherait pour être refusé serait un défaut de
-    # conception. Les écritures déjà lues lui sont remises : une écriture
-    # debout sous un amount_paid à 0 (la dérive) ferme aussi « Annuler ».
-    # Le jour de Montréal aussi (2026-11-11) : « Marquer en retard » tant que
-    # la facture est en retard, « Retirer le retard » tant qu'elle ne l'est
-    # pas — le même jour que la ligne « Retard » ci-dessous.
+    # Compute allowed status transitions from model authority (Montréal day, Rule 5).
     today = today_mtl()
-    # Un montant enregistré que le solde ne sait pas lire (2026-11-12) : le
-    # modèle nomme le champ (unreadable_balance_field — la lecture la plus
-    # stricte des deux montants, celle du solde, du retard et des
-    # transitions). La fiche ne calcule alors ni solde, ni retard, ni
-    # transition : « illisible » à leur place, aucun changement de statut ni
-    # paiement offert, et un avis qui nomme le champ, jamais sa valeur — la
-    # page tombait, et l'erreur de int() citait la valeur dans le journal.
+    # Strict readability check gates balance, lateness, transitions, and actions.
     illisible = unreadable_balance_field(invoice)
     if illisible is None:
         transitions = available_transitions(
             invoice, today=today, receipts=paiements)
         if "annulée" in transitions:
-            # Le dernier cas : un paiement d'honoraires du fidéicommis debout
-            # dont la recette d'administration automatique a échoué
-            # (fail-open) — ni montant inscrit ni écriture d'administration,
-            # mais void_invoice_report refuserait. Lu seulement quand
-            # « Annuler » serait autrement offert : une requête de plus,
-            # jamais sur une facture déjà fermée à l'annulation.
+            # Check standing trust fee payment whose fail-open admin recette failed before voiding.
             transitions = available_transitions(
                 invoice, today=today, receipts=paiements,
                 trust_payments=list_invoice_fee_payments(invoice_id),
@@ -704,11 +564,7 @@ def invoice_detail(invoice_id: str) -> str:
         retard_depuis = first_overdue_day(invoice) if retard_jours else None
         # amount_due is frozen at issuance; the live balance is derived.
         balance = balance_of(invoice)
-        # La radiation (lot 3b) : le libellé d'une « payée » dit comment elle
-        # a été soldée ; le radié en vigueur a sa ligne aux totaux ;
-        # « Radier le solde » n'est offert que si le modèle l'accepterait
-        # aujourd'hui (write_off_refusal, sur le jour de Montréal — le
-        # gabarit ne compare aucune date, règle 5).
+        # Write-off eligibility checked via model on Montréal today (Rule 5).
         status_label = settlement_label(invoice)
         written_off = written_off_of(invoice)
         can_write_off = not write_off_refusal(invoice, today=today)
@@ -788,9 +644,7 @@ def invoice_detail(invoice_id: str) -> str:
 
 
 def _draft_form_values(invoice: dict) -> dict:
-    """The form as the STORED brouillon fills it — the due date as the
-    date input wants it, formatted here (date-only: strftime, never to_mtl).
-    """
+    """Format stored draft fields for the edit form (date-only via strftime, never to_mtl)."""
     due = invoice.get("due_date")
     return {
         "id": invoice.get("id", ""),
@@ -836,23 +690,10 @@ def invoice_draft_edit(invoice_id: str) -> str:
 @invoices_bp.route("/<invoice_id>/brouillon", methods=["POST"])
 @login_required
 def invoice_draft_update(invoice_id: str) -> str:
-    """Save a brouillon correction, guarded by the version the page showed.
-
-    A refusal re-renders at 200 with the SUBMITTED values (full-page form;
-    htmx only swaps a 2xx): a stale save with the amber banner and the
-    CURRENT etag, a validation error with the submitted one
-    (``routes/edit_conflict``). A draft that stopped being one in the
-    meantime — sent from another tab — sends the lawyer back to its sheet
-    with the reason: there is nothing left to correct here.
-    """
+    """Save draft edits guarded by etag; redirect to detail if no longer draft."""
     expected = edit_conflict.submitted_etag()
     f = request.form
-    # By PRESENCE, never ``f.get(k, "")``: on this model a present empty
-    # key ERASES (« '' clears » the notes) while an absent one survives, so
-    # a POST lacking a field must leave that field alone rather than blank
-    # it. The page always posts both. Only DRAFT_FIELDS are read: a page
-    # rendered before « Conditions » was retired still posts
-    # ``payment_terms``, which is ignored here rather than refused by name.
+    # Merge by presence (present empty erases; absent preserves stored value).
     changes = {k: f[k] for k in DRAFT_FIELDS if k in f}
     refresh = f.get("refresh_billing_address") == "on"
     _doc, errors, _changed = update_invoice_draft(
@@ -870,9 +711,7 @@ def invoice_draft_update(invoice_id: str) -> str:
     )
     current = get_invoice(invoice_id)
     if not current:
-        # No form to re-render it on: the sheet says it — and forwards to
-        # the list when it cannot be read either. It used to be the list,
-        # without a word (the refusals lot, 2026-11-06).
+        # Redirect to detail (or list if unreadable) via Rule 8.
         return _back_to_detail(invoice_id, erreur=" ".join(errors))
     refusal = draft_edit_refusal(current)
     if refusal:
@@ -889,11 +728,11 @@ def invoice_draft_update(invoice_id: str) -> str:
     return _render_draft_form(current, form, errors=errors, conflict=conflict)
 
 
-# ── Note d'honoraires (Word) — Phase H.2 ────────────────────────────────
+# ── Note d'honoraires (Word) ─────────────────────────────────────────────
 
 
 def _note_error(message: str) -> str:
-    """HTMX error fragment (status 200 so htmx 2.0.4 swaps it, like Phase H)."""
+    """HTMX error fragment (200 so HTMX swaps it per Rule 8)."""
     return (
         '<div class="p-3 text-sm text-red-600 bg-red-50 border border-red-200 '
         f'rounded-xl">{escape(message)}</div>'
@@ -901,16 +740,7 @@ def _note_error(message: str) -> str:
 
 
 def _note_location(doc: dict, folder: Optional[dict]) -> dict:
-    """Where the note landed, as the success fragment says it.
-
-    ``folder_path`` — « Mandat › Factures »: the folder the SERVICE reports
-    (``NoteGeneree.folder``), preceded by its parent's name when one keyed
-    read gives it (``get_folder`` fails open — the folder's name alone,
-    then); never a name written here, so the fragment cannot say « Projets »
-    of a note filed elsewhere. A REUSED note (none on the web, which always
-    regenerates) reports no folder: its own ``folder_id`` is read instead.
-    ``at_root`` — the document carries no folder at all.
-    """
+    """Build display location dict (`folder_path`, `at_root`) from generated note and folder."""
     dossier_id = str(doc.get("dossier_id") or "")
     if folder is None and doc.get("folder_id") and dossier_id:
         folder = get_folder(dossier_id, doc["folder_id"])
@@ -949,17 +779,7 @@ def _submitted_doc_lang() -> tuple[str, Optional[str]]:
 @invoices_bp.route("/<invoice_id>/note-docx", methods=["POST"])
 @login_required
 def invoice_note_docx(invoice_id: str) -> Response | str:
-    """Fill the note-d'honoraires template from this invoice and save the
-    .docx into the dossier's « Mandat › Factures » folder (§9.2; « Projets »
-    until the default folder tree).
-
-    A request adapter since lot 3a (step 2): the generation is
-    ``services.note_honoraires`` — the ONE assembly the connector will use
-    too — and a refusal (logged there) comes back as its fragment. The web
-    button has always filed a new note on every click: ``regenerate=True``
-    keeps it so. The note is filed under the SESSION's uid
-    (``request_uid``), obtained only once the note is filled.
-    """
+    """Fill active note_honoraires template and file a new .docx in Mandat › Factures."""
     lang, lang_err = _submitted_doc_lang()
     if lang_err:
         return _note_error(lang_err) if _is_htmx() else _back_to_detail(invoice_id, erreur=lang_err)
@@ -993,19 +813,7 @@ def invoice_note_docx(invoice_id: str) -> Response | str:
                    methods=["POST"])
 @login_required
 def invoice_credit_note_docx(invoice_id: str, event_id: str) -> Response | str:
-    """« Générer la note de crédit » (lot 3d): fill the « actif » credit note
-    gabarit from the radiation *event_id* of this invoice and file the .docx
-    in the dossier's « Mandat › Factures », as the note d'honoraires is.
-
-    A request adapter: the generation is ``services.note_credit``, which
-    refuses (and logs) before writing anything. The note is filed under the
-    SESSION's uid (``request_uid``), obtained only once it is filled. A
-    click that finds the same credit note already filed — nothing it prints
-    has changed — gets that one back, never a second copy. htmx gets the
-    fragment, a refusal at 200 (it swaps only a 2xx, Rule 8); without
-    JavaScript the success opens the document, a refusal returns to the
-    sheet with ``?erreur=``.
-    """
+    """Generate credit-note .docx for a standing radiation (reuses copy if unchanged)."""
     lang, lang_err = _submitted_doc_lang()
     if lang_err:
         return _note_error(lang_err) if _is_htmx() else _back_to_detail(invoice_id, erreur=lang_err)
@@ -1071,12 +879,7 @@ def invoice_interest_notice_docx(invoice_id: str, event_id: str) -> Response | s
 
 
 def _back_to_detail(invoice_id: str, **params: str):
-    """Redirect to the invoice sheet, carrying a banner in its query string.
-
-    The detail page's action buttons are full-page forms; a refusal used to
-    be dropped on the floor (the non-htmx branch redirected with nothing,
-    and the htmx branch answered a 422 htmx never swaps).
-    """
+    """Redirect action refusals or warnings back to invoice detail via banner (Rule 8)."""
     return redirect_after_post(url_for(
         "invoices.invoice_detail", invoice_id=invoice_id,
         **{k: v for k, v in params.items() if v},
@@ -1131,15 +934,11 @@ def invoice_void(invoice_id: str) -> str:
     return _back_to_detail(invoice_id, message=_void_outcome_message(report))
 
 
-# ── Write-offs: « Radier le solde », « Annuler la radiation » (lot 3b) ──
+# ── Write-offs: « Radier le solde », « Annuler la radiation » ───────────
 
 
 def _write_off_unavailable(invoice: dict, today) -> str:
-    """Why *invoice*'s remainder cannot be written off on *today* — ``''``
-    when it can: a stored amount the balance cannot read, named, never
-    quoted (``invoice.unreadable_amount_message``), else the model's own
-    refusal (``invoice.write_off_refusal``), the one the door judges again
-    inside its transaction."""
+    """Return empty string if invoice can be written off on *today*, else French error."""
     illisible = unreadable_balance_field(invoice)
     if illisible is not None:
         return unreadable_amount_message(
@@ -1148,8 +947,7 @@ def _write_off_unavailable(invoice: dict, today) -> str:
 
 
 def _write_off_form_values(invoice_id: str, invoice: dict) -> dict:
-    """The form as a fresh page fills it: the version shown, no reason, and
-    the TPS/TVQ claimed — the box CHECKED by default (D3)."""
+    """Return initial write-off form values (TPS/TVQ claimed checked by default)."""
     return {"id": invoice_id, "etag": invoice.get("etag") or "",
             "reason": "", "claim_tax": True}
 
@@ -1162,14 +960,7 @@ def _render_write_off_form(
     errors: Optional[list[str]] = None,
     conflict: Optional[dict] = None,
 ) -> str:
-    """The « Radier le solde » page, every figure computed HERE by the model
-    on the invoice as read: the remainder (``invoice.balance_of`` — never
-    typed), its TPS and TVQ (``invoice.write_off_tax_parts``, ``None`` when
-    the invoice's own tax figures cannot be read: the page says so), the
-    day it will carry and its credit note's series — the number itself is
-    given when the radiation is recorded, inside its transaction, never
-    reserved here. The caller has checked the remainder may be written off
-    (:func:`_write_off_unavailable`)."""
+    """Render write-off form with model-computed remainder, tax parts, and credit-note series."""
     remainder = balance_of(invoice)
     receipts = list_invoice_receipts(invoice["id"])
     taxable_remainder = min(remainder, unpaid_principal_of(invoice, receipts))
@@ -1213,18 +1004,7 @@ def invoice_write_off_form(invoice_id: str) -> str:
 @invoices_bp.route("/<invoice_id>/radiation", methods=["POST"])
 @login_required
 def invoice_write_off(invoice_id: str) -> str:
-    """Write off the invoice's whole remainder (``invoice.write_off_remainder``)
-    against the version the page showed — its ``expected_etag``, which the
-    door requires.
-
-    Success goes back to the sheet, naming the credit note's number. A
-    refusal re-renders the form at 200 with the French reason and what the
-    lawyer submitted (Architecture Rule 8; htmx swaps only a 2xx) — a stale
-    one with the amber banner and the CURRENT version and figures
-    (``routes/edit_conflict``) —, unless the invoice can no longer be
-    written off at all (settled in the meantime, say): then its sheet, with
-    the door's reason and the model's.
-    """
+    """Write off the invoice remainder guarded by expected_etag (Rule 7/8)."""
     expected = edit_conflict.submitted_etag()
     f = request.form
     reason = f.get("reason", "")
@@ -1272,11 +1052,7 @@ def _cancelled_credit_note(report: dict) -> str:
 @invoices_bp.route("/<invoice_id>/radiation/<event_id>/annulation", methods=["POST"])
 @login_required
 def invoice_write_off_reversal(invoice_id: str, event_id: str) -> str:
-    """« Annuler la radiation » — cancel one standing radiation
-    (``invoice.reverse_write_off``) against the version the sheet showed,
-    with an optional reason; the sheet's own confirmation precedes it. Its
-    credit note keeps its number, « annulée ». Back to the sheet either way:
-    the button lives there (a refusal as ``?erreur=``, Rule 8)."""
+    """Cancel a standing radiation guarded by expected_etag; credit note keeps its number."""
     expected = edit_conflict.submitted_etag()
     report, errors = reverse_write_off(
         invoice_id, event_id, expected_etag=expected,
@@ -1296,7 +1072,7 @@ def invoice_write_off_reversal(invoice_id: str, event_id: str) -> str:
                  f"et la facture est « {label} »."))
 
 
-# ── Avis d'intérêts (lot 4a) ─────────────────────────────────────────────
+# ── Avis d'intérêts ──────────────────────────────────────────────────────
 
 
 def _interest_unavailable(invoice: dict, today) -> str:
@@ -1501,8 +1277,7 @@ def invoice_delete(invoice_id: str) -> str:
     success, error = delete_invoice(invoice_id)
 
     if success:
-        # Append-only deletion trail (PA-G06) — only annulée invoices can
-        # get here; the trail keeps the number that disappeared.
+        # Append-only deletion trail (only annulée invoices reach here).
         record_deletion(
             "invoice", invoice_id,
             dossier_id=(existing or {}).get("dossier_id", ""),
@@ -1511,10 +1286,7 @@ def invoice_delete(invoice_id: str) -> str:
         )
 
     if not success:
-        # Same bounce as /status and /void: this button is a full-page form,
-        # the old non-htmx branch redirected with nothing, and the htmx
-        # branch answered a 422 htmx never swaps — the refusal (sources
-        # still attached, say) vanished without a word.
+        # Rule 8: full-page action button bounces refusal back to detail banner.
         return _back_to_detail(invoice_id, erreur=error)
 
     return redirect_after_post(return_to or url_for("invoices.invoice_list"))
@@ -1532,9 +1304,7 @@ _EXPORT_COLUMNS_CSV = [
     ("gst_amount", "TPS"),
     ("qst_amount", "TVQ"),
     ("total", "Total"),
-    # Lot 3a: what stands written off (« radiation », taxes included —
-    # invoice.written_off_of), after the last money column: this export
-    # carries no « Solde », before which the journal puts it.
+    # Standing written-off total (taxes included, via invoice.written_off_of).
     ("written_off", "Radié"),
     ("status", "Statut"),
 ]
@@ -1588,19 +1358,7 @@ def _get_export_invoices() -> list[dict]:
 
 
 def _journal_rows(invoices: list[dict]) -> list[dict]:
-    """One « Journal des honoraires » row per invoice, amounts in cents.
-
-    Costs one line-item read per invoice: the taxable/non-taxable split of
-    disbursements is not stored on the invoice document (see
-    ``models.invoice.expense_split``). Deliberately uncapped — an accounting
-    journal that silently stopped at N rows would be worse than a slow one.
-
-    ``radie`` (lot 3a) is what stands written off, taxes included
-    (``models.invoice.written_off_of``) — the figure ``solde`` subtracts
-    beside ``recu``. A malformed array of write-offs raises, as the balance
-    beside it already does (``WriteOffsUnreadable``, naming the event's
-    position, never a value).
-    """
+    """Build one « Journal des honoraires » row per invoice (amounts in cents; raises on unreadable write-offs)."""
     rows: list[dict] = []
     for inv in invoices:
         # Fee-only invoice: the split is (0, 0) by construction

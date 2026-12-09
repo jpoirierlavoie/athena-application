@@ -1,15 +1,4 @@
-{# Formulaire d'ouverture de dossier (spec L3 §3) — assistant en 4 étapes.
-
-   JS VANILLA, pas d'Alpine : la CSP du portail n'a pas 'unsafe-eval' (une
-   propriété gagnée délibérément, cf. client/security.py). Les étapes sont
-   quatre <section> basculées par classe, comme les panneaux de entree.html ;
-   les lignes de parties adverses sont rendues intégralement en DOM
-   (createElement/textContent, jamais innerHTML) comme la liste de
-   documents.html.
-
-   Chaque « Suivant » poste vers /api/intake/etape en fetch : c'est ce qui
-   permet à App Check de rester APPLIQUÉ (un POST de formulaire HTML classique
-   ne porterait pas l'en-tête X-Firebase-AppCheck et prendrait un 401). #}
+{# Formulaire d'ouverture en 4 étapes (JS vanilla sans 'unsafe-eval' ; POST fetch /api/intake/etape pour App Check). #}
 {% extends "base.html" %}
 {% block title %}{{ t('intake_page_title') }} — {{ t('portal_title') }}{% endblock %}
 
@@ -54,9 +43,7 @@
       <label class="flex-1">
         <input type="radio" name="nature" value="physique" class="peer sr-only"
                {{ 'checked' if brouillon.get('nature', 'physique') != 'morale' }}>
-        {# Mêmes utilitaires que la bascule du formulaire des contacts : ils
-           existent dans l'artefact Tailwind compilé (une classe absente ne
-           s'appliquerait pas, en silence). #}
+        {# Utilitaires Tailwind déjà compilés (bascule contacts). #}
         <span class="block px-3 py-2.5 text-sm text-center rounded-lg border border-gray-300 text-gray-700 cursor-pointer hover:bg-gray-50 peer-checked:bg-gray-900 peer-checked:text-white peer-checked:border-gray-900">
           {{ t('intake_type_individual') }}
         </span>
@@ -64,9 +51,7 @@
       <label class="flex-1">
         <input type="radio" name="nature" value="morale" class="peer sr-only"
                {{ 'checked' if brouillon.get('nature') == 'morale' }}>
-        {# Mêmes utilitaires que la bascule du formulaire des contacts : ils
-           existent dans l'artefact Tailwind compilé (une classe absente ne
-           s'appliquerait pas, en silence). #}
+        {# Utilitaires Tailwind déjà compilés (bascule contacts). #}
         <span class="block px-3 py-2.5 text-sm text-center rounded-lg border border-gray-300 text-gray-700 cursor-pointer hover:bg-gray-50 peer-checked:bg-gray-900 peer-checked:text-white peer-checked:border-gray-900">
           {{ t('intake_type_org') }}
         </span>
@@ -90,9 +75,7 @@
         <label for="date_naissance" class="block text-sm text-gray-700 mb-1">
           {{ t('intake_dob') }} <span class="text-gray-400">{{ t('intake_optional') }}</span>
         </label>
-        {# type="date" produit nativement AAAA-MM-JJ, la seule forme que le
-           serveur accepte — le contrôle serveur reste, un navigateur sans
-           support retombant sur un champ texte libre. #}
+        {# type="date" (AAAA-MM-JJ validé côté serveur). #}
         <input type="date" id="date_naissance" data-champ="date_naissance"
                max="{{ aujourdhui }}" value="{{ brouillon.get('date_naissance', '') }}"
                autocomplete="bday"
@@ -103,8 +86,7 @@
       </div>
       <div>
         <label for="occupation" class="block text-sm text-gray-700 mb-1">{{ t('intake_occupation') }} <span class="text-red-500">*</span></label>
-        {# Les clés de utils/occupations, la liste même de la fiche du
-           contact : le serveur refuse toute autre valeur. #}
+        {# Clés utils/occupations validées côté serveur. #}
         <select id="occupation" data-champ="occupation"
                 class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
           <option value="">{{ t('intake_choose') }}</option>
@@ -122,9 +104,7 @@
                value="{{ brouillon.get('poste', '') }}" autocomplete="organization-title"
                class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
       </div>
-      {# Masqué pour une occupation sans employeur (retraite, sans emploi, au
-         foyer) ; le serveur écarte alors la valeur, même saisie avant. Son
-         libellé suit l'occupation, comme sur la fiche du contact. #}
+      {# Masqué et écarté côté serveur pour les occupations sans employeur. #}
       <div id="bloc-employeur">
         <label for="employeur" class="block text-sm text-gray-700 mb-1">
           <span id="libelle-employeur">{{ organization_label_default }}</span>
@@ -165,8 +145,7 @@
   <section data-etape="2" class="hidden space-y-4">
     <div>
       <label for="courriel" class="block text-sm text-gray-700 mb-1">{{ t('intake_email') }}</label>
-      {# Lecture seule : c'est l'adresse invitée, la cohérence d'identité entre
-         le lien, la session et l'enveloppe. Le serveur l'écrit lui-même. #}
+      {# Lecture seule : adresse de l'invitation fixée côté serveur. #}
       <input type="email" id="courriel" value="{{ brouillon.get('courriel', '') }}" readonly
              class="w-full px-3 py-2.5 text-sm border border-gray-200 rounded-lg bg-gray-50 text-gray-500">
       <p class="mt-1 text-xs text-gray-400">
@@ -223,9 +202,7 @@
     </div>
     <div>
       <label for="adresse_pays" class="block text-sm text-gray-700 mb-1">{{ t('intake_country') }}</label>
-      {# maxlength = INTAKE_CHAMP_MAX_PAR_NOM["adresse_pays"] — la borne
-         serveur existait déjà, seul cet input manquait. Prérempli comme la
-         province : « Canada » est le cas courant, modifiable pour le reste. #}
+      {# maxlength aligné sur INTAKE_CHAMP_MAX_PAR_NOM["adresse_pays"]. #}
       <input type="text" id="adresse_pays" data-champ="adresse_pays" maxlength="60"
              value="{{ brouillon.get('adresse_pays', 'Canada') }}"
              autocomplete="country-name"

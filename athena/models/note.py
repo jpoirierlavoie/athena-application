@@ -1,15 +1,8 @@
 """Notes — timestamped journal entries, usually linked to a case file.
 
-Each note becomes a VJOURNAL resource in a CalDAV collection:
-    /dav/dossier-{dossierId}/{noteId}.ics   when linked to a dossier
-    /dav/general/{noteId}.ics               when it has none
-
-``dossier_id`` is OPTIONAL (July 2026): a note with none is a free journal
-entry — legal watch, a research memo tied to no file — and lives in the
-« Général » collection alongside dossier-less tasks and hearings. Callers
-must still distinguish "no dossier chosen" from "dossier not found": the
-model can no longer tell them apart, so blanking an unknown id silently
-turns a dossier note into a general one.
+Each note becomes a VJOURNAL resource in ``/dav/dossier-{dossierId}/{noteId}.ics``
+or ``/dav/general/{noteId}.ics`` when ``dossier_id`` is omitted (callers must
+distinguish omitted vs unresolved dossier IDs before passing to the model).
 """
 
 import logging
@@ -65,11 +58,8 @@ CATEGORY_LABELS = {
     "autre": "Autre",
 }
 
-# Removed category keys → live key, applied ON READ (_migrate_category),
-# BEFORE validation. Mirrors models/dossier._MANDATE_TYPE_MIGRATION. NOTE
-# (spec §5): `appel` AND `correspondance` both fold to `autre` — the phone-
-# call / correspondence distinction is intentionally lost (user decision
-# 2026-07-24). `stratégie` is KEPT (the « Théorie de la cause » note uses it).
+# Removed category keys -> live key applied on read before validation
+# (mirrors models/dossier._MANDATE_TYPE_MIGRATION; `stratégie` stays for Analyse).
 _CATEGORY_MIGRATION = {
     "audience": "vacation",   # a court appearance is a vacation
     "appel": "autre",
@@ -110,7 +100,7 @@ def _default_doc() -> dict:
         # sheet). Hidden from the Notes views, INCLUDED on the DAV and MCP
         # read paths — see list_notes(include_analyse=...).
         "is_analyse": False,
-        # Optional link to a calendar hearing/meeting (Lot B).
+        # Optional link to a calendar hearing/meeting.
         "hearing_id": None,
         # DAV
         "vjournal_uid": "",
@@ -215,9 +205,6 @@ def _validate_hearing_target(
     return hearing_id, []
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
-
-
 def create_note(
     data: dict,
     *,
@@ -225,30 +212,12 @@ def create_note(
     dav_uid: Optional[str] = None,
     _reserved_id: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Validate, generate IDs, write to Firestore. Returns (doc, errors).
+    """Validate, generate IDs, and write to Firestore. Returns ``(doc, errors)``.
 
-    The id and the VJOURNAL UID are minted here — an ``id`` or
-    ``vjournal_uid`` inside *data* is DISCARDED, whoever sends it. Until
-    2026-09-27 both were honoured and the document written with ``set()``:
-    a forwarded ``id`` let a caller pick, and silently overwrite, an
-    existing note — the DAV PUT reached this function whenever its
-    FAIL-OPEN read missed the stored note, so a transient read error turned
-    a phone edit into a full-document replacement.
-
-    ``dav_id`` / ``dav_uid`` (keyword-only) serve ONE caller, the DAV PUT
-    create branch (the ``create_task`` rule, lot 0b B3): the note is stored
-    under the URL's resource name and the client's UID, written with
-    ``create()`` — a note already stored under that id is refused
-    (``[DAV_ID_TAKEN]``), never overwritten; an unusable name returns
-    ``[DAV_ID_INVALID]``; ``dav_uid`` is kept only when it can be stored
-    verbatim and is ignored without ``dav_id``. A ``created_at`` in *data*
-    (a VJOURNAL's DTSTART) is still honoured.
-
-    ``_reserved_id`` (private, finitions robustness-4) serves ONE caller,
-    :func:`ensure_analyse_note`: the note is written with ``create()`` at
-    that server-computed, deterministic id (:func:`analyse_note_id`), so an
-    ``AlreadyExists`` (``[DAV_ID_TAKEN]``) tells a parallel initializer
-    created it first — never a second note.
+    Server-mints ``id`` and ``vjournal_uid`` (caller values discarded) except
+    via ``dav_id``/``dav_uid`` for CalDAV PUT creates (written with ``create()``
+    so existing notes refuse as ``DAV_ID_TAKEN``) or private ``_reserved_id``
+    used by :func:`ensure_analyse_note` at its deterministic UUIDv5 ID.
     """
     data = dict(data)
     data.pop("id", None)
@@ -266,10 +235,7 @@ def create_note(
         )
     merged["ical_sequence"] = 0
     if merged.get("is_analyse"):
-        # The théorie de la cause is a dateless jtx *Note*, on every path.
-        # update_note ignores « dateless » for it, so an analyse note BORN
-        # dated — a DAV create carrying X-PALLAS-ANALYSE and a DTSTART —
-        # could never be corrected afterwards (lot 1a L3 review).
+        # Force dateless on analyse notes because update_note ignores dateless for them.
         merged["dateless"] = True
         merged["hearing_id"] = None
 
@@ -314,7 +280,7 @@ def create_note(
         if dav_id is not None or _reserved_id:
             # A phone-chosen name: a document there may be a racing PUT's.
             return None, ["Erreur lors de la sauvegarde. Veuillez réessayer."]
-        # A FRESH id: read it back before answering (robustness-1).
+        # Settle failed commit with freshly minted UUID before answering.
         outcome, _stored = concurrency.settle_failed_create(ref)
         if outcome == concurrency.WRITE_UNKNOWN:
             return None, [concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR]
@@ -549,9 +515,7 @@ def list_notes_recent(
         return []
 
 
-# The refusal when a write would move the « Théorie de la cause » out of its
-# dossier. ONE constant: routes/notes.py keeps its own identical guard (belt
-# and braces, tests/test_notes_general.py) and says the same words.
+# Refusal when a write would move the « Théorie de la cause » out of its dossier.
 ANALYSE_DOSSIER_LOCKED_ERROR = (
     "La note d'analyse est liée à son dossier — le dossier ne peut pas être "
     "modifié."
@@ -599,54 +563,18 @@ def update_note(
     expected_etag: Optional[str] = None,
     revision: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Update an existing note. Returns (updated_doc, errors).
+    """Update an existing note. Returns ``(updated_doc, errors)``.
 
-    ``expected_etag`` (keyword-only): when given, the write commits only if
-    the stored etag is still that one (``models.concurrency``); a stale one
-    returns ``[STALE_ETAG_ERROR]`` and writes nothing — which is what keeps
-    a stale edit tab from erasing a block appended since it opened. ``None``
-    (DAV PUT, a page rendered before its form carried an etag) asserts no
-    version: it is the unchanged single ``set()`` when the content does not
-    change, and last-write-wins when it does (below).
+    When ``expected_etag`` is given, commits via ``models.concurrency``
+    (returning ``[STALE_ETAG_ERROR]`` on mismatch). When content actually changes
+    (ignoring CRLF/LF differences), the full previous content is snapshotted
+    atomically into ``notes/{id}/revisions/`` using a guarded commit (un-versioned
+    callers re-read/re-merge up to :data:`_UNGUARDED_ATTEMPTS` times). Transient
+    ``_revision_id`` returns the snapshot ID when created.
 
-    EVERY replacement of the stored content keeps a revision (D17,
-    2026-09-27 — until then only the connector's tools asked for one): the
-    web form, the DAV PUT from the phone, ``append_to_note``,
-    ``update_note``, ``edit_analyse``. When the content actually changes,
-    the WHOLE content it replaces is snapshotted write-once into
-    ``notes/{id}/revisions/`` in the SAME transaction as the replacement
-    (plan rule 4): both commit or neither does. The commit is therefore
-    always the GUARDED one — against ``expected_etag`` when the caller named
-    a version, else against the etag this function just read, so the
-    snapshot is exactly the text overwritten; a caller that named none and
-    loses that race is re-read and re-merged (:data:`_UNGUARDED_ATTEMPTS`)
-    rather than refused. An unchanged content — line endings aside
-    (:func:`_same_text`: the phone hands a web-authored body back in LF) —
-    writes no snapshot, and the write keeps its legacy shape.
-
-    ``revision`` (keyword-only) only NAMES what was replaced
-    (``"content:rewrite"``, ``"bloc:C"``…); omitted, the snapshot is filed
-    under :data:`CONTENT_REVISION_FIELD`. A name outside
-    ``models.revision.VALID_FIELDS`` — or the delete snapshot's — is
-    refused, nothing written. The returned document carries the snapshot's
-    id under ``_revision_id`` — a transient key, never stored. The snapshot
-    holds the whole previous content whatever the field names: a restore
-    needs nothing else.
-
-    The rules of the théorie de la cause live HERE, on every path — web,
-    DAV PUT, connector:
-
-    * ``is_analyse`` is never taken from *data*: an update can neither
-      demote the dossier's analyse note (a client stripping the X-property
-      only omits the key, but a hand-crafted ``false`` would not) nor
-      promote an ordinary note into a second one;
-    * the analyse note never leaves its dossier — neither for another one
-      nor for « Général » (:data:`ANALYSE_DOSSIER_LOCKED_ERROR`): a moved
-      analyse note is invisible in every app view;
-    * the analyse note stays dateless (``dateless`` is ignored for it). An
-      ORDINARY note keeps the DAV round trip ``vjournal_to_note`` feeds:
-      turned in jtx from a Note into a dated Journal entry (DTSTART added)
-      it becomes dated, and back.
+    For ``is_analyse`` notes, ``is_analyse`` cannot be toggled, dossier moves
+    are refused (:data:`ANALYSE_DOSSIER_LOCKED_ERROR`), and ``dateless`` stays
+    ignored.
     """
     field = CONTENT_REVISION_FIELD if revision is None else revision
     if (field not in revision_model.VALID_FIELDS
@@ -655,7 +583,7 @@ def update_note(
 
     attempts = 1 if expected_etag is not None else _UNGUARDED_ATTEMPTS
     for _attempt in range(attempts):
-        # STRICT (finitions, sync-3): a failed read is never « introuvable ».
+        # Fail closed on transient read errors so DAV never sees « introuvable ».
         try:
             existing = get_note_strict(note_id)
         except Exception:
@@ -776,28 +704,14 @@ def update_note(
 def delete_note(
     note_id: str, *, deleted_out: Optional[dict] = None,
 ) -> tuple[bool, str]:
-    """Delete a note. Returns (success, error_message).
+    """Delete a note. Returns ``(success, error_message)``.
 
-    The dossier's « Théorie de la cause » is never deleted bare: its content
-    is first snapshotted write-once into ``notes/{id}/revisions/`` (field
-    ``content:delete``), and the snapshot and the delete commit in ONE
-    transaction guarded by the etag just read — so the snapshot is exactly
-    what disappeared, and a delete racing an edit is refused
-    (``STALE_ETAG_ERROR``) instead of losing the edit unsnapshotted. The
-    revisions OUTLIVE the note: Firestore does not cascade, and nothing in
-    the application deletes them (the ``documents/{id}/analyses`` journal
-    doctrine), so a deleted analysis stays recoverable. Ordinary notes keep
-    the plain delete. Callers on every path — the web route and the DAV
-    DELETE — go through here, so neither can skip the snapshot.
-
-    ``deleted_out`` (keyword-only, finitions sync-4): when given, receives
-    the document this call READ and deleted — the version whose
-    ``dossier_id`` names the DAV collection to tombstone. A caller must take
-    the collection from HERE, never from its own earlier read: that read is
-    a separate round trip (a fail-open one in the web routes, whose blip
-    read « no dossier » and tombstoned « Général » instead, the deleted item
-    staying on the phone for good). The read is STRICT: a failure answers
-    ``concurrency.READ_UNAVAILABLE_ERROR``, never « introuvable »."""
+    For « Théorie de la cause » notes, snapshots content (``content:delete``)
+    and deletes atomically under the read etag (revisions intentionally outlive
+    the note). ``deleted_out`` receives the strictly-read record so callers
+    tombstone the exact DAV collection; read failure returns
+    ``concurrency.READ_UNAVAILABLE_ERROR``.
+    """
     try:
         existing = get_note_strict(note_id)
     except Exception:
@@ -970,17 +884,12 @@ def set_note_hearing(
     return doc, [], changed
 
 
-# ── Théorie de la cause (feuille « Analyse ») ────────────────────────────
+# Théorie de la cause (feuille « Analyse »)
 
-# The SUMMARY of the single analyse note (shown as-is in jtx Board). The
-# sheet's tab label is « Analyse »; the note keeps its full name.
+# Summary of the single analyse note (shown as-is in jtx Board).
 ANALYSE_TITLE = "Théorie de la cause"
 
-# Seed content: the 8-block « Gabarit B » working template (méthode
-# d'élaboration de la théorie d'une cause, École du Barreau). Verbatim from
-# SPEC_Analyse_theorie_de_la_cause.md — Annexe A; edit the spec first if the
-# template must change. Markdown tables + « ☐ » checkboxes render through the
-# `markdown` filter (tables extension already active).
+# 8-block « Gabarit B » working template (École du Barreau).
 _ANALYSE_SEED = """\
 # Théorie de la cause
 
@@ -1248,10 +1157,7 @@ def find_analyse_note_strict(dossier_id: str) -> Optional[dict]:
     return found[0] if found else None
 
 
-# The namespace of the analyse note's deterministic id (finitions,
-# robustness-4) — frozen: changing it would orphan every analyse note
-# created since (they would no longer be found by id; the dossier_id query
-# still finds them, so nothing is lost, but the fork guard would weaken).
+# Frozen UUIDv5 namespace for deterministic analyse note IDs (Rule 6 exception).
 _ANALYSE_ID_NAMESPACE = uuid.UUID("5b3f0c1e-7d2a-4a8e-9c61-2f4e8a9d7b30")
 
 
@@ -1323,11 +1229,7 @@ def ensure_analyse_note(
         "is_analyse": True,
     }, _reserved_id=analyse_note_id(dossier_id))
     if errors == [dav_ids.DAV_ID_TAKEN]:
-        # A parallel initializer created it between our existence check and
-        # our create(): the id is deterministic, so it is THE note — read it
-        # back (finitions, robustness-4). Before, both callers minted a
-        # fresh uuid4 and FORKED the théorie: every later edit refused as a
-        # duplicate until the lawyer deleted one by hand.
+        # Parallel initializer won the deterministic create(); re-read the note.
         try:
             existing = find_analyse_note_strict(dossier_id)
         except AnalyseDuplicateError:
@@ -1348,9 +1250,6 @@ def create_analyse_note(dossier_id: str) -> tuple[Optional[dict], list[str]]:
     :func:`ensure_analyse_note`."""
     note, errors, _created = ensure_analyse_note(dossier_id)
     return note, errors
-
-
-# ── Summary ──────────────────────────────────────────────────────────────
 
 
 def _find_note_by_vjournal_uid(vjournal_uid: str) -> Optional[dict]:
@@ -1379,7 +1278,7 @@ def get_notes_summary(dossier_id: str) -> dict:
     return {"total": len(notes)}
 
 
-# ── RFC-5545 VJOURNAL serialization ─────────────────────────────────────
+# RFC-5545 VJOURNAL serialization
 
 
 def note_to_vjournal(note: dict) -> str:

@@ -2,10 +2,7 @@
 {% block title %}{{ 'Modèles' if section == 'modeles' else 'Gabarits' }} — Bibliothèque — Pallas Athena{% endblock %}
 
 {% block content %}
-{#- One page for two lists (2026-11-11): `section` is « gabarits » (every
-    kind but « modele », template_list) or « modeles » (kind « modele »,
-    modele_list). Only the section's own url_for is evaluated, so a test
-    app registering doc_templates_bp alone still renders the Gabarits list. #}
+{#- Shared list for section=gabarits and section=modeles; evaluates only matching url_for. #}
 {% set modeles = section == 'modeles' %}
 {% set new_url = url_for('doc_templates.template_new', kind=modele_kind) if modeles else url_for('doc_templates.template_new') %}
 {% set new_label = 'Nouveau modèle' if modeles else 'Nouveau gabarit' %}
@@ -17,8 +14,7 @@
     <h1 class="text-xl font-semibold text-gray-900">Bibliothèque</h1>
     <div class="flex items-center gap-2">
       {% if not modeles %}
-      {#- The guide to the fields: on the phone too (the « Nouveau » button
-          is the FAB there). #}
+      {#- Field guide button (visible on mobile too). #}
       <a href="{{ url_for('doc_templates.template_guide') }}"
          title="Guide des champs des gabarits"
          aria-label="Guide des champs des gabarits"
@@ -38,10 +34,7 @@
   {% with onglet = 'modeles' if modeles else 'gabarits' %}{% include "bibliotheque/_onglets.html" %}{% endwith %}
 
   {# ── Filters ────────────────────────────────────────────────── #}
-  {#- The gabarit categories do not sort contracts: no category filter
-      on the Modèles list. `min-w-0` lets the search box shrink beside the
-      category select: without it, the box keeps its intrinsic width and
-      overflows a 375 px screen (documents/list.html's own rule). #}
+  {#- Modèles drop category filter; min-w-0 prevents search box overflow on 375 px screens. #}
   <div class="flex items-center gap-3 mb-4">
     {% if not modeles %}
     <select name="category"

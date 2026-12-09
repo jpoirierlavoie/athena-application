@@ -2,7 +2,7 @@
 
 This document is the thematic specification for Québec civil procedure (*Code de procédure civile*), limitation periods and prior notices (*Code civil du Québec*), court topology, litigation taxonomies, case protocols, and deontological safeguards in Pallas Athena. It complements [CLAUDE.md](CLAUDE.md) / [GEMINI.md](GEMINI.md), [ACCOUNTING.md](ACCOUNTING.md), [SECURITY.md](SECURITY.md), and [DEPLOYMENT.md](DEPLOYMENT.md).
 
-Authoritative implementations live in `utils/deadlines.py`, `utils/recours.py`, `utils/recurrence.py`, `utils/taxonomie.py` (upstream reference: [docs/Taxonomie des actions en justice (v1.2).md](docs/Taxonomie%20des%20actions%20en%20justice%20(v1.2).md)), `utils/phases.py`, `utils/kyc.py`, `utils/analyse_taxonomies.py`, `utils/analyse_protection.py`, `utils/analyse_blocs.py`, `utils/template_fields.py`, `models/dossier.py`, `models/partie.py`, `models/protocol.py`, `models/task.py`, `models/note.py`, `models/reference.py`, and `services/protocoles.py`.
+Authoritative implementations live in `utils/deadlines.py`, `utils/recours.py`, `utils/recurrence.py`, `utils/taxonomie.py`, `utils/phases.py`, `utils/kyc.py`, `utils/analyse_taxonomies.py`, `utils/analyse_protection.py`, `utils/analyse_blocs.py`, `utils/template_fields.py`, `models/dossier.py`, `models/partie.py`, `models/protocol.py`, `models/task.py`, `models/note.py`, `models/reference.py`, and `services/protocoles.py`.
 
 ## Foundational principles
 

@@ -1,29 +1,14 @@
-"""Field catalog and resolution for docx template generation (Phase H).
-
-Pure functions — no Firestore, no Flask. Callers pass already-loaded
-dicts (dossier, parties, firm info) plus today's date; everything here is
-fully unit-testable.
+"""Field catalog and resolution for ``.docx`` template generation (pure, no Firestore/Flask).
 
 Placeholder taxonomy:
-
-* **auto** — resolvable from the catalog (``dossier.*``, ``client.*``,
-  ``adverse.*``, ``destinataire.*``, ``cabinet.*``, ``date.*``), directly
-  or through :data:`FLAT_ALIASES`. Matched **case-insensitively**, so
-  ``{{TRIBUNAL}}`` resolves like ``{{tribunal}}``; when the placeholder is
-  written in ALL-CAPS the resolved value is upper-cased to match (legal
-  headings — ``{{TRIBUNAL}}`` → ``COUR SUPÉRIEURE``).
-* **manual** — the short letter-metadata fields in :data:`MANUAL_FIELDS`
-  (objet, privilège, mode de transmission, pièces jointes, référence
-  externe): prompted in the generation popup, some with a default.
-* **passthrough** — everything else: free-form legal content (the former
-  ALL-CAPS "blocks" such as ``{{FAITS}}`` / ``{{CONCLUSIONS}}``), the
-  ``{{civilité}}`` / ``{{salutations}}`` fields, and any unknown name.
-  These are NOT filled by the app and NOT prompted — the ``{{name}}`` is
-  left verbatim in the generated .docx for the user to complete in Word.
-
-There is deliberately no "block" concept and no civilité auto-resolution:
-civilité belongs in letters but never in court procedures, so the user
-places and fills it themselves (a passthrough field).
+* **auto** — resolved from the catalog (``dossier.*``, ``client.*``,
+  ``adverse.*``, ``destinataire.*``, ``cabinet.*``, ``date.*``) directly or via
+  :data:`FLAT_ALIASES`. Matched **case-insensitively**; ALL-CAPS names upper-case
+  the resolved value (legal headings).
+* **manual** — short letter-metadata fields in :data:`MANUAL_FIELDS` prompted at
+  generation time.
+* **passthrough** — everything else (free-form blocks, ``{{civilité}}``,
+  ``{{salutations}}``, unknown names): kept verbatim for Word completion.
 """
 
 from dataclasses import dataclass, field
@@ -49,10 +34,7 @@ def normalize_lang(lang: object) -> str:
 
 # ── Vocabulary ──────────────────────────────────────────────────────────
 
-# Feminine forms of the litigation roles (PARTY_ROLES vocabulary, July
-# 2026). "autre"/"requérant"? — requérant DOES inflect; "autre" does not
-# and is deliberately absent (an unmapped role leaves the placeholder
-# unresolved, same as before).
+# Feminine forms of litigation roles (``autre`` does not inflect and stays omitted).
 _ROLE_FEMININ = {
     "demandeur": "demanderesse",
     "défendeur": "défenderesse",
@@ -242,8 +224,7 @@ _DOMAINE_LABEL_EN = {
     "APP": "Appeals",
 }
 
-# Professional and supplier roles whose work address is preferred when
-# present (§6.4) — one list, utils/contact_roles.py.
+# Professional/supplier roles preferring work address, from utils/contact_roles.py.
 _WORK_PREFERRED_ROLES = contact_roles.WORK_PREFERRED_ROLES
 
 _FRENCH_MONTHS = (
@@ -257,15 +238,9 @@ _FRENCH_MONTHS = (
 # leaving the field alone prints the loud « [À COMPLÉTER : …] » marker.
 EMPTY_OPTION_VALUE = "__aucune__"
 
-# Deliberately manual fields (§6.6) — no data source; the popup renders a
-# scalar input (or select) with the suggested default.
-#
-# An ``options`` entry is either a bare string (label == the text written into
-# the document) or a ``(label, value)`` couple when the two must differ — the
-# only current case being « (aucune mention) », which reads as a deliberate
-# choice in the popup and prints NOTHING. That is distinct from leaving the
-# select untouched, which prints the loud ``[À COMPLÉTER : …]`` marker.
-# Read them through :func:`manual_options`, never by indexing.
+# Manual letter-metadata fields prompted in the popup. An ``options`` entry is a
+# bare string or ``(label, value)`` when display differs from emitted value
+# (e.g. ``(aucune mention)`` using ``EMPTY_OPTION_VALUE``). Use :func:`manual_options`.
 MANUAL_FIELDS: dict[str, dict] = {
     "procédure": {"default": "", "options": None},
     "disposition": {"default": "", "options": None},
@@ -390,7 +365,7 @@ def is_uppercase_name(name: str) -> bool:
 
 
 def french_long_date(d: date) -> str:
-    """``date(2026, 4, 25)`` → ``"25 avril 2026"`` (``1er`` for the 1st)."""
+    """Format a date in long French form (``1er`` for the first day of the month)."""
     day = "1er" if d.day == 1 else str(d.day)
     return f"{day} {_FRENCH_MONTHS[d.month - 1]} {d.year}"
 
@@ -401,12 +376,7 @@ def long_date(d: date, lang: str = "fr") -> str:
 
 
 def fallback_value(name: str, is_auto: bool, lang: str = "fr") -> str:
-    """Visible placeholder for a missing value (§6.7 — exact strings).
-
-    Auto-resolvable field left empty → data was missing; anything else
-    (manual, block, unknown) left empty → the user must complete it.
-    Generation never fails because of a missing value.
-    """
+    """Visible placeholder for a missing value (generation never fails on missing data)."""
     if normalize_lang(lang) == "en":
         if is_auto:
             return f"[MISSING FIELD: {name}]"
@@ -501,23 +471,11 @@ def _address_block(partie: dict, prefix: str) -> dict[str, str]:
 
 
 def _selected_address(partie: dict) -> tuple[dict[str, str], bool]:
-    """Return (address fields, is_work) — the §6.4 preference WITH a fallback.
+    """Return ``(address_fields, is_work)`` using role preference with fallback.
 
-    The role decides which block is tried FIRST; the other one is the fallback
-    when the preferred block carries no usable address. The fallback is what
-    makes a **personne morale** printable: the contact form hides the whole
-    « Coordonnées personnelles » card for an organization (so a firm-entered
-    company address can only live in ``work_address_*``), while the portal
-    writes a company's address into ``address_*``. Both are legitimate, and
-    neither may silently win — before the fallback, a client organization
-    resolved to the empty personal block and every address placeholder on a
-    note d'honoraires printed « [CHAMP MANQUANT : …] ».
-
-    Known residual (narrow, deliberate): an organization created through the
-    portal and later edited by the lawyer carries BOTH blocks, and the role
-    preference then keeps the portal's — the lawyer's correction lands in a
-    block the documents do not read. Flipping organizations to work-first is
-    a one-line change if that case ever bites.
+    Tries the role-preferred block first, falling back to the other block if
+    usable address fields are absent (handles organizations stored in ``address_*``
+    via portal vs. ``work_address_*`` via firm forms).
     """
     prefer_work = partie.get("contact_role") in _WORK_PREFERRED_ROLES
     order = ("work_address", "address") if prefer_work else ("address", "work_address")
@@ -544,16 +502,11 @@ def selected_address(partie: dict) -> dict[str, str]:
 
 
 def uses_work_block(partie: dict) -> bool:
-    """Whether *partie* is written to at its WORK coordinates — the block
-    :func:`selected_address` chose.
+    """True when :func:`selected_address` chose the ``work_address`` block.
 
-    A natural person's PERSONAL coordinates come first (the lawyer's
-    decision of 2026-10-30: once the work block holds an employer's
-    coordinates, a client's letters and invoices must not go to the
-    workplace), unless the person acts in a professional role
-    (``_WORK_PREFERRED_ROLES``: a lawyer, an expert, a bailiff, a notary,
-    a stenographer or a supplier is written to at the office); the other
-    block is the fallback.
+    Natural persons default to personal coordinates (so client correspondence
+    does not go to an employer) unless holding a professional/supplier role in
+    ``_WORK_PREFERRED_ROLES``; the other block acts as fallback.
     """
     return _selected_address(partie)[1]
 
@@ -598,8 +551,7 @@ def _adresse_civique(addr: dict[str, str]) -> Optional[str]:
 
 
 def _one_line_address(addr: dict[str, str]) -> Optional[str]:
-    """`"{street}, {unit, }{city} ({province}) {postal}"` — country appended
-    only when not Canada. Full province/country names post-Phase B."""
+    """Format ``"{street}, {unit, }{city} ({province}) {postal}"``, appending non-Canada country."""
     if not addr["street"] or not addr["city"]:
         return None
     out = f"{addr['street']}, "
@@ -903,11 +855,9 @@ def _dossier_retention(ctx: _Context) -> Optional[str]:
 def _sides(ctx: _Context) -> tuple[Optional[list], Optional[list], Optional[dict], Optional[dict]]:
     """(demandeur names[], défendeur names[], demandeur partie, défendeur partie).
 
-    Positions derive from dossier.role: our side (clients) is the
-    demandeur when role == demandeur, the défendeur when role == défendeur;
-    other roles → unresolved (§6.2). The representative partie of each
-    side is the corresponding slot selection (client / adverse), which
-    defaults to the side's first entry.
+    Positions derive from ``dossier.role`` (client is demandeur/défendeur; other
+    roles stay unresolved). Representative partie comes from the corresponding
+    slot selection (client/adverse).
     """
     if not ctx.dossier:
         return None, None, None, None
@@ -964,19 +914,11 @@ def _side_address(index: int) -> Callable[[_Context], Optional[str]]:
     return resolver
 
 
-# ── Role-scoped party families (§6.2, extended) ──────────────────────────
+# ── Role-scoped party families ──────────────────────────────────────────
+# Reads each entry's ``roles`` across both sides so mis-en-cause / intervenants
+# appear under their exact quality regardless of dossier-level ``role``.
 #
-# A procedure's intitulé must name each party under its OWN quality: a « mis
-# en cause » is not a defendant, and joining every opposing party under
-# {{dossier.defendeur}} misdescribes them. These resolvers therefore read each
-# entry's own ``roles`` across BOTH sides — which also repairs the dossiers
-# whose dossier-level ``role`` maps to nothing (a « défendeur » may be our
-# client or the opposing party; the entry itself says which).
-
-# Placeholder stems, per role. ASCII and space-free: the placeholder charset
-# admits accents but never a space (docx_fill.PLACEHOLDER_RE). Plural because
-# they enumerate — a single party simply yields one entry. « autre » is
-# deliberately absent: it designates nothing in an intitulé.
+# Placeholder stems (ASCII, space-free per docx_fill.PLACEHOLDER_RE; « autre » omitted).
 _ROLE_STEMS: tuple[tuple[str, str], ...] = (
     ("demandeur", "demandeurs"),
     ("défendeur", "defendeurs"),
@@ -1040,15 +982,11 @@ def _dedupe_entries(entries) -> list[dict]:
 
 
 def _role_entries(ctx: _Context, role: str) -> list[dict]:
-    """The dossier's party entries holding *role*, across both sides.
+    """Return dossier party entries holding *role* across both sides.
 
-    FALLBACK, for the two positional roles only: when the side that role
-    occupies carries no role on ANY of its entries, the whole side is
-    returned. Roles are additive (they were introduced July 2026 and never
-    back-filled), so without this a legacy dossier would silently lose every
-    party from its intitulé. A side where SOME entry is tagged is taken at
-    its word — the untagged ones there are co-clients and confrères, not
-    unlabelled defendants.
+    For positional roles only, if the target side has no role tags on any entry,
+    returns that entire legacy side (if any entry is tagged, untagged entries are
+    excluded).
     """
     if not ctx.dossier:
         return []
@@ -1147,19 +1085,7 @@ def _addr_component(key: str) -> Callable[[dict], Optional[str]]:
 
 
 def _courriel(partie: dict) -> Optional[str]:
-    """The email that goes with the SELECTED address — with its own fallback.
-
-    « L'adresse choisie décide du courriel » (§6.4) is the rule, and it is
-    coherent: writing to an office address, one cites the office email. But
-    the rule alone is a trap now that the address itself falls back, because
-    the flag no longer means « this role prefers professional contact » — it
-    means « this is the block that happened to carry an address ». A client
-    who recorded only an office address would have lost their personal email
-    (an empty ``email_work`` → « [CHAMP MANQUANT : destinataire.courriel] »),
-    reintroducing on the courriel line the very defect the address fallback
-    removed. So the preferred field is tried first, the other second — the
-    ordered-chain shape ``_telephone`` has always used.
-    """
+    """Return the email matching :func:`_selected_address`, falling back to the other block."""
     _, is_work = _selected_address(partie)
     order = ("email_work", "email") if is_work else ("email", "email_work")
     for key in order:
@@ -1216,7 +1142,7 @@ def _partie_fields(slot: str) -> dict[str, tuple[Optional[str], Callable]]:
 
 # canonical field name -> (slot | None, resolver(_Context) -> Optional[str])
 CATALOG: dict[str, tuple[Optional[str], Callable[[_Context], Optional[str]]]] = {
-    # dossier.* (§6.1)
+    # dossier.*
     "dossier.titre": ("dossier", _dossier_field("title")),
     # Free-text case summary. May hold several paragraphs — fill_docx expands
     # blank-line-separated chunks into cloned paragraphs (value-driven).
@@ -1230,10 +1156,8 @@ CATALOG: dict[str, tuple[Optional[str], Callable[[_Context], Optional[str]]]] = 
     "dossier.role": ("dossier", _dossier_role),
     "dossier.role_feminin": ("dossier", _role_feminin),
     "dossier.role_label": ("dossier", _role_label),
-    # Derived party positions (§6.2) — bare by default, "_avec_civilite" twin
-    # Role-aware since Sept. 2026 (they used to comma-join every party on the
-    # side, which named a « mis en cause » as a defendant). The _avec_civilite
-    # twins and the adresse_* pair below keep their original side/slot reading.
+    # Derived party positions (bare positions are role-aware; _avec_civilite
+    # and adresse_* follow side/slot selection).
     "dossier.demandeur": ("dossier", _role_names("demandeur")),
     "dossier.defendeur": ("dossier", _role_names("défendeur")),
     "dossier.demandeur_avec_civilite": ("dossier", _side_names(0, with_civility=True)),
@@ -1247,15 +1171,12 @@ CATALOG: dict[str, tuple[Optional[str], Callable[[_Context], Optional[str]]]] = 
     "dossier.action_libelle": ("dossier", _action_attr("libelle")),
     "dossier.precision": ("dossier", _dossier_field("action_precision")),
     "dossier.delai": ("dossier", _action_attr("delai")),
-    # `references` split (July 2026): `dossier.reference` keeps its meaning —
-    # the statutory source of the DELAY (now `ref_delai`) — and the new
-    # `dossier.fondement` cites the seat of the right of action.
+    # ``dossier.reference`` holds statutory delay source (``ref_delai``);
+    # ``dossier.fondement`` holds right-of-action basis (``ref_fondement``).
     "dossier.reference": ("dossier", _action_attr("ref_delai")),
     "dossier.fondement": ("dossier", _action_attr("ref_fondement")),
     "dossier.point_depart": ("dossier", _action_attr("point_depart")),
-    # « Objet » was renamed « Action » (July 2026). The old placeholder is kept
-    # pointing at the action label so existing gabarits keep filling — it now
-    # renders « Libellé [CODE] » instead of the old free text.
+    # Legacy alias pointing to action label.
     "dossier.objet": ("dossier", _dossier_action),
     "dossier.valeur": ("dossier", _dossier_money("valeur")),
     "dossier.classe": ("dossier", _dossier_classe),
@@ -1266,8 +1187,7 @@ CATALOG: dict[str, tuple[Optional[str], Callable[[_Context], Optional[str]]]] = 
     "dossier.prise_action": ("dossier", _dossier_date("prise_action_date")),
     # dossier.* mandate / fees / lifecycle (« Mandat » card)
     "dossier.type_mandat": ("dossier", _dossier_labelled("mandate_type", _MANDATE_TYPE_LABEL, _MANDATE_TYPE_LABEL_EN)),
-    # « Type de dossier » became « Domaine » (July 2026); the old placeholder
-    # keeps resolving, now to the domaine label.
+    # Legacy alias pointing to domaine label.
     "dossier.type_dossier": ("dossier", _dossier_domaine),
     "dossier.type_honoraires": ("dossier", _dossier_labelled("fee_type", _FEE_TYPE_LABEL, _FEE_TYPE_LABEL_EN)),
     "dossier.honoraires": ("dossier", _dossier_honoraires),
@@ -1278,27 +1198,20 @@ CATALOG: dict[str, tuple[Optional[str], Callable[[_Context], Optional[str]]]] = 
     "dossier.ouverture": ("dossier", _dossier_date("opened_date")),
     "dossier.fermeture": ("dossier", _dossier_date("closed_date")),
     "dossier.retention": ("dossier", _dossier_retention),
-    # cabinet.* (§6.5)
+    # cabinet.*
     "cabinet.nom": (None, _firm_field("nom")),
-    # Le nom du CABINET, distinct de celui du juriste (`cabinet.nom`). Il
-    # n'avait jusqu'ici aucun réglage : il vivait en littéral dans
-    # routes/taches_portail.py et dans GRAPH_SENDER_NAME.
     "cabinet.organisation": (None, _firm_field("organisation")),
     "cabinet.adresse_civique": (None, _firm_field("adresse_civique")),
     "cabinet.ville": (None, _firm_field("ville")),
     "cabinet.province": (None, _firm_field("province")),
     "cabinet.code_postal": (None, _firm_field("code_postal")),
     "cabinet.telephone": (None, _firm_field("telephone")),
-    # Défaut L4 clos : `Config.FIRM_FAX` existait, `cabinet_dict()` exposait
-    # `telecopieur`, mais le CATALOG n'avait pas l'entrée — le sigil
-    # `{{cabinet.telecopieur}}` survivait donc TEL QUEL dans le .docx
-    # généré (passthrough), ce qui est pire qu'un blanc.
     "cabinet.telecopieur": (None, _firm_field("telecopieur")),
     "cabinet.courriel": (None, _firm_field("courriel")),
-    # date.* (§6.5)
+    # date.*
     "date.aujourdhui": (None, lambda ctx: long_date(ctx.today, ctx.lang)),
     "date.aujourdhui_iso": (None, lambda ctx: ctx.today.isoformat()),
-    # Partie slots (§6.3)
+    # Partie slots
     **_partie_fields("client"),
     **_partie_fields("adverse"),
     **_partie_fields("destinataire"),
@@ -1334,8 +1247,7 @@ def _register_civility_variants() -> None:
 
 _register_civility_variants()
 
-# Flat alias table (§6.6 — exhaustive; compatibility with the four
-# existing gabarits and the user's Claude.ai skills).
+# Flat alias table (legacy gabarits and external templates).
 FLAT_ALIASES: dict[str, str] = {
     "district": "dossier.district",
     "numero_dossier": "dossier.numero_cour",
@@ -1361,9 +1273,6 @@ FLAT_ALIASES: dict[str, str] = {
     "prise_action": "dossier.prise_action",
     "type_mandat": "dossier.type_mandat",
     "type_dossier": "dossier.type_dossier",
-    # Taxonomy (July 2026). `objet` had no flat alias before — a skill emitting
-    # {{objet}} fell silently into passthrough — so it gains one here, aliased
-    # to the action like its namespaced twin.
     "domaine": "dossier.domaine",
     "action": "dossier.action",
     "objet": "dossier.objet",
@@ -1419,7 +1328,7 @@ def _canonical_for(name: str) -> Optional[str]:
     return None
 
 
-# ── Public API (§6.8) ───────────────────────────────────────────────────
+# ── Public API ──────────────────────────────────────────────────────────
 
 @dataclass
 class Classification:
@@ -1506,24 +1415,12 @@ def resolve_values(
     return resolved
 
 
-# ── The special kinds' own fields (« flow » fields) ──────────────────────
-#
-# A SPECIAL template kind (``models.doc_template.SPECIAL_KINDS`` — the keys
-# below are that vocabulary, pinned by tests/test_mcp_template_reads.py) is
-# filled by its OWN flow, which fills fields of its own beside the catalog's:
-# « note » — utils/note_docx (note.*); « note_honoraires » —
-# utils/invoice_docx.build_invoice_context (facture.*, and the h./d./p.
-# fields of its repeated rows); « note_credit » (lot 3d of « Factures :
-# retard, radiation, intérêts ») — utils/invoice_docx
-# .build_credit_note_context (nc.*, and a few of the invoice's own). They
-# are NOT in CATALOG, deliberately: an ordinary gabarit never fills them (in
-# the catalog they would print « [CHAMP MANQUANT : …] » there), and
-# :func:`classify_placeholders` files them under passthrough. The gabarit
-# page and the connector's list_templates name them apart through
-# :func:`is_flow_field`; tests/test_mcp_template_reads.py pins both tables
-# against the builders, and no catalog field lives in a flow namespace.
+# ── Flow fields for special template kinds ───────────────────────────────
+# Fields populated by dedicated builders (excluded from CATALOG so ordinary
+# templates keep them as passthrough rather than printing missing-field tags).
+# Pinned against models/doc_template.SPECIAL_KINDS and the builders in tests.
 
-#: The namespaces each special kind's own flow fills.
+#: Namespaces filled per special template kind.
 FLOW_PREFIXES: dict[str, tuple[str, ...]] = {
     "note_honoraires": ("facture.", "h.", "d.", "p."),
     "note_credit": ("nc.",),
@@ -1531,10 +1428,7 @@ FLOW_PREFIXES: dict[str, tuple[str, ...]] = {
     "note": ("note.",),
 }
 
-#: The invoice fields the credit note prints beside its own nc.* (lot 3d) —
-#: read from the invoice by the note d'honoraires' own reader, never
-#: restated — and the invoice's balance after the credit. A credit note
-#: prints no other facture.* field: one left in its gabarit stays as typed.
+#: Subset of invoice fields also filled on credit notes alongside ``nc.*``.
 CREDIT_NOTE_INVOICE_FIELDS = (
     "facture.numero",
     "facture.date",
@@ -1543,8 +1437,7 @@ CREDIT_NOTE_INVOICE_FIELDS = (
     "facture.solde_restant",
 )
 
-#: The invoice fields an overdue interest notice (« avis_interets ») prints
-#: beside its own ``ai.*`` (lot 4a).
+#: Subset of invoice fields also filled on interest notices alongside ``ai.*``.
 INTEREST_NOTICE_INVOICE_FIELDS = (
     "facture.numero",
     "facture.date",

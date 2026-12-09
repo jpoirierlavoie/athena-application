@@ -1,28 +1,11 @@
-# This file specifies files that are *not* uploaded to Google Cloud
-# using gcloud. It follows the same syntax as .gitignore, with the addition of
-# "#!include" directives (which insert the entries of the given .gitignore-style
-# file at that point).
-#
-# For more information, run:
-#   $ gcloud topic gcloudignore
-#
+# Excluded from gcloud app deploy uploads (keep __pycache__ allowed for
+# checked-hash bytecode compiled during Cloud Build).
 .gcloudignore
-# If you would like to upload your .git directory, .gitignore file or files
-# from your .gitignore file, remove the corresponding line
-# below:
 .git
 .gitignore
-
-# Python bytecode SHIPS since 2026-11-12: cloudbuild.yaml compiles it
-# (checked-hash) once the tests pass, and the runtime's read-only disk
-# could never cache it. A hand deploy from a checkout ships whatever
-# __pycache__ it holds: timestamp-based files, which Python uses only
-# while their source's recorded time and size still match.
-# Ignored by the build system
 /setup.cfg
 
-# Never ship local secrets or dev artifacts to App Engine (uploaded files
-# are readable application source at /srv/).
+# Local secrets, dev virtualenvs, and tests
 .env
 .env.*
 venv/
@@ -32,12 +15,11 @@ tests/
 **/service-account*.json
 **/*-adminsdk-*.json
 
-# Non-runtime files: keep them in the repo but out of the deployed bundle.
-# App Engine installs from requirements.txt only — the lock source and the
-# dev/test deps are never needed at runtime; docs aren't either. (The
-# Firebase rules/index files live at the repo root now, so they no longer
-# ride along in this bundle.)
+# Non-runtime tooling, lock sources, and pre-compile sources
+scripts/
+static/src/
+utils/fonts/README.md
+pytest.ini
 requirements.in
 requirements-dev.in
 requirements-dev.txt
-OBSERVABILITY.md

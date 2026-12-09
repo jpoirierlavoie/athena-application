@@ -1,22 +1,12 @@
-"""« Journal de caisse — compte d'administration » — the firm cash register.
+"""« Journal de caisse — compte d'administration » PDF renderer (legal landscape).
 
-The operations-account / corporate-card journal on legal paper, landscape —
-a SIBLING of utils/trust_journal_pdf.py (that file's own doctrine: COLUMNS/
-TITLE are module globals, a second sheet cannot share them without turning
-everything into arguments). Same proven shape — order lives in ONE table
-keyed by ``key``, clipping is reserved to free-text columns, money is fr-CA,
-a carried-forward opening row and a totals row that reconciles
-« report + Σ recettes − Σ déboursés = solde de clôture » — plus what a firm
-register carries and the trust one does not: the TPS/TVQ ventilation columns
-(the CTI/RTI payoff) and a closing tax line that spells them out.
+Shares the keyed ``COLUMNS`` table layout and carried-forward / totals row
+structure of ``utils/trust_journal_pdf.py``, adding TPS/TVQ ventilation
+columns and a closing tax summary line.
 
-No statutory article in the subtitle: this register is good practice and
-fiscal necessity, not art. 38 — the account line takes its place.
-
-Font trap (documented in export_pdf.py): importing utils.export_pdf is what
-registers NotoSerif; SimpleDocTemplate needs ``initialFontName`` and the page
-callbacks must call ``canvas.setFont`` explicitly, or the deploy gate's « no
-Helvetica » assertion fires.
+Font trap (see ``export_pdf.py``): importing ``utils.export_pdf`` registers
+``NotoSerif``; ``SimpleDocTemplate`` needs ``initialFontName`` and page
+callbacks must call ``canvas.setFont`` explicitly or the no-Helvetica gate fails.
 """
 
 import io
@@ -51,13 +41,10 @@ class Column(NamedTuple):
     clip: bool = False    # may be ellipsised to fit — free text only
 
 
-# The sheet. ORDER LIVES HERE ALONE: every consumer reads ``key``, so
-# re-ordering is a permutation of this table and cannot silently shift a
-# column's content. Only the three FREE-TEXT columns may clip — a date, a
-# mode, an amount or the running balance is never ellipsised (in a book of
-# account a truncated figure or identifier is a FALSE one). Six money
-# columns ≥ 25 mm each on the 335 mm usable width hold « 1 234 567,89 $ »
-# at 7 pt with margin.
+# Column order lives here alone (consumers index by ``key``). Only the three
+# free-text columns may clip; dates, modes, amounts, and balances never
+# truncate. Six money columns >= 25 mm on 335 mm usable width hold
+# « 1 234 567,89 $ » at 7 pt.
 COLUMNS: tuple[Column, ...] = (
     Column("Date", 0.065, False, "date"),
     Column("Fournisseur / Source", 0.210, False, "counterparty", clip=True),
@@ -137,7 +124,7 @@ def _totals_cells(rows: list[dict], widths: list[float],
     n = TEXT_COLUMN_COUNT
     label = f"TOTAUX — {len(rows)} inscription{'s' if len(rows) != 1 else ''}"
     cells = [_fit(label, sum(widths[:n]))] + [""] * (n - 1)
-    for key in MONEY_KEYS:            # the money columns, in COLUMNS order
+    for key in MONEY_KEYS:
         if key == "solde":
             cells.append(
                 "" if closing_cents is None else format_cents_fr(int(closing_cents))
@@ -166,15 +153,12 @@ def build_admin_journal_pdf(
     tps_total: int = 0, tvq_total: int = 0,
     notices: Optional[list[str]] = None,
 ) -> Response:
-    """Render the firm cash register.
+    """Render the firm cash register PDF.
 
     *rows* carry integer cents (``recette``/``debours`` mutually exclusive;
-    ``net``/``tps``/``tvq`` present on expenses only; ``solde`` may be
-    ``None`` when the route could not establish the running balance) —
-    formatting happens here. *tps_total*/*tvq_total* feed the closing tax
-    line, the register's fiscal payoff. *notices* are printed under the
-    table — a register states its own limits rather than quietly leaving
-    them out.
+    ``net``/``tps``/``tvq`` on expenses only; ``solde`` may be ``None`` if the
+    running balance could not be computed). *tps_total*/*tvq_total* feed the
+    closing tax line; *notices* render beneath the table.
     """
     page_size = landscape(LEGAL)
     side = 10 * mm
@@ -256,12 +240,8 @@ def build_admin_journal_pdf(
             Paragraph("Aucune inscription pour cette période.", notice_style),
         ]
     else:
-        # The fiscal payoff, spelled out beside the totals row that already
-        # carries it — a bookkeeper hands THIS line to the tax return. It
-        # names what it sums (the TPS/TVQ claimed on the dépenses, CTI/RTI,
-        # less what a supplier's refund gives back — 2026-11-08): a
-        # « Remise de TPS/TVQ » is a déboursé of the period too, and it is
-        # NOT in this line (2026-11-07).
+        # Closing tax summary line: TPS/TVQ claimed on expenses (CTI/RTI) minus
+        # supplier refunds; excludes « Remise de TPS/TVQ » tax remittances.
         story += [
             Spacer(1, 8),
             Paragraph(escape(

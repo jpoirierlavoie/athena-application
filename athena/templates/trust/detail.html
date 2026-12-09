@@ -13,43 +13,19 @@
     {% if entry.status == 'compensée' %}<span class="text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-700">Compensée</span>
     {% elif entry.status == 'en_circulation' %}<span class="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-700">En circulation</span>
     {% else %}<span class="text-xs px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">Annulée</span>{% endif %}
-    {# La provenance que l'écriture PORTE (created_via / cleared_via, lot 5)
-       — ce que l'écran de consentement promet : « chaque écriture est
-       marquée comme provenant de Claude ». Le juriste relit ce que le
-       connecteur a inscrit ou compensé ; une écriture du registre ne
-       s'efface pas, elle se contre-passe. Les classes de la mention « créée
-       par Claude » d'une facture (aucune recompilation). #}
+    {# Provenance MCP (created_via / cleared_via). #}
     {% if entry.created_via == 'mcp' %}<span class="text-xs px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">inscrite par Claude</span>{% endif %}
     {% if entry.cleared_via == 'mcp' %}<span class="text-xs px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">compensée par Claude</span>{% endif %}
   </div>
 
-  {# A refusal of « Compenser » (or of any action posting back here) rides
-     ?erreur= on the redirect — it used to be dropped, the page coming back
-     unchanged with nothing to say the entry had not moved. #}
+  {# Refusal banner (?erreur= on redirect). #}
   {% if request.args.get('erreur') %}
   <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-xl text-sm text-red-700 wrap-anywhere">
     {{ request.args.get('erreur')[:500] }}
   </div>
   {% endif %}
 
-  {# Les deux bandeaux « avertissement=administration » (la recette n'a pas
-     suivi le paiement d'honoraires) et « administration_contrepassation »
-     (une recette est restée debout après la contre-passation) ont disparu
-     au lot 5a, étape 3 : le paiement d'honoraires, sa recette et le
-     paiement de la facture s'inscrivent — et se contre-passent — en UNE
-     transaction (models/fee_payment). Aucun de ces deux états ne peut plus
-     exister : un refus d'un côté est un refus de tout, affiché au
-     formulaire. #}
-
-  {# Ce qui reste à dire après une écriture RÉUSSIE (revue du lot 5a) :
-     ?avertissement= porte des CODES, jamais un texte ni un nom — la route
-     les traduit par comptabilite.WARNING_MESSAGES et ignore un code
-     inconnu (un ancien lien « avertissement=administration » n'affiche
-     plus rien). Un paiement d'honoraires contre-passé au fidéicommis seul,
-     un solde compensé devenu négatif : autant de faits que la route jetait.
-     (La facture d'un autre client que celui dont les fonds sortent en était
-     un jusqu'au 2026-09-29 : la décision D21 en a fait un REFUS du modèle,
-     affiché au formulaire — un ancien lien qui le porte n'affiche rien.) #}
+  {# Avertissements post-écriture (?avertissement= traduits via comptabilite.WARNING_MESSAGES). #}
   {% for avertissement in avertissements or [] %}
   <div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     {{ avertissement }}
@@ -87,8 +63,7 @@
       {% if reverses %}<p class="text-xs">Contre-passe l'écriture <a href="{{ url_for('trust.entry_detail', tx_id=reverses.id) }}" class="text-indigo-600 hover:underline">n<sup>o</sup> {{ reverses.sequence }}</a></p>{% endif %}
       {% if reversal %}<p class="text-xs">Contre-passée par l'écriture <a href="{{ url_for('trust.entry_detail', tx_id=reversal.id) }}" class="text-indigo-600 hover:underline">n<sup>o</sup> {{ reversal.sequence }}</a></p>{% endif %}
       {% if other_leg %}<p class="text-xs">Autre volet du virement : <a href="{{ url_for('trust.entry_detail', tx_id=other_leg.id) }}" class="text-indigo-600 hover:underline">n<sup>o</sup> {{ other_leg.sequence }}</a></p>{% endif %}
-      {# Le paiement d'honoraires et sa recette au compte d'administration
-         (lot 8) — une correction mène à celle de son original. #}
+      {# Lien vers la recette correspondante au compte d'administration. #}
       {% for r in recettes %}<p class="text-xs">{% if entry.purpose == 'avance_honoraires' or entry.admin_transaction_id %}Virement du compte d'opérations{% else %}Recette au compte d'administration{% endif %} : <a href="{{ url_for('admin_ledger.entry_detail', tx_id=r.id) }}" class="text-indigo-600 hover:underline">n<sup>o</sup> {{ r.sequence }}</a></p>{% endfor %}
       {% if recettes_indisponibles %}<p class="text-xs text-amber-600">Recette au compte d'administration : indisponible.</p>{% endif %}
     </div>

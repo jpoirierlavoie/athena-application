@@ -2,10 +2,7 @@
 {% block title %}Champs des gabarits — Bibliothèque — Pallas Athena{% endblock %}
 
 {% block content %}
-{#- The guide to the gabarit fields (athena/GABARITS_PLACEHOLDERS.md),
-    rendered by the app's one Markdown pipeline (routes/doc_templates.py,
-    which also lets a long field name break and a wide table scroll in its
-    own box on a phone). #}
+{#- Gabarit field guide (athena/GABARITS_PLACEHOLDERS.md) rendered via Markdown pipeline. #}
 <div class="max-w-4xl mx-auto px-4 py-6">
   <a href="{{ url_for('doc_templates.template_list') }}"
      class="inline-flex items-center justify-center min-h-[44px] min-w-[44px] p-2.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 mb-6"

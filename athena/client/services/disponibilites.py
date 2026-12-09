@@ -1,8 +1,8 @@
-"""Read-only portal availability reader & Montréal slot formatter (Lot 2).
+"""Read-only portal availability reader & Montréal slot formatter.
 
-Reads ``disponibilites/courant`` from the named ``portail`` database via
-``client.services.invitations._pdb()``. Zero ``models``, ``config``, or
-``security`` imports. Fail-closed: returns ``None`` when unavailable or absent.
+Reads ``disponibilites/courant`` from the ``portail`` database via
+``client.services.invitations._pdb()``; zero ``models``, ``config``, or
+``security`` imports. Returns ``None`` when unavailable or absent.
 """
 
 from __future__ import annotations

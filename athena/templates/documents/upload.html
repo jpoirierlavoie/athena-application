@@ -2,13 +2,7 @@
 {% block title %}Téléverser un document — Pallas Athena{% endblock %}
 
 {% block content %}
-{# Repli des liens « retour » et « Annuler » : le navigateur FILTRÉ au dossier
-   et au dossier de classement d'où l'on vient — même idiome que
-   documents/detail.html (les trois entrées du navigateur ne passent AUCUN
-   return_to, d'où le repli plat signalé le 2026-08-13). DISTINCT du repli JS
-   du succès plus bas, qui suit le dossier CHOISI dans le formulaire : après un
-   dépôt on va VOIR le fichier déposé, après une annulation on retourne D'OÙ
-   L'ON VIENT. Ne pas unifier. #}
+{# Retour/Annuler ramène au filtre d'origine (distinct de la redirection post-téléversement vers le dossier choisi). #}
 {% set retour = return_to or (
      url_for('documents.document_list', dossier_id=dossier.id, folder_id=folder_id or '')
      if dossier else url_for('documents.document_list')) %}
@@ -24,9 +18,7 @@
 
   <h1 class="text-xl font-semibold text-gray-900 mb-6">Téléverser un document</h1>
 
-  {# ── Upload form — DIRECT-à-GCS (2026-08-12) : les octets vont du
-     navigateur à GCS (sessions reprenables), jamais par l'application
-     (App Engine plafonne toute requête à 32 Mo ; documents ≤ 200 Mo). #}
+  {# Téléversement direct vers GCS par session reprenable (plafond App Engine : 32 Mo ; documents ≤ 200 Mo). #}
   <form class="space-y-6"
         x-data="uploadForm()"
         @submit.prevent="soumettre()">
@@ -112,11 +104,7 @@
                      :class="file.statut === 'rejeté' ? 'text-red-600' : (file.statut === 'versé' ? 'text-green-700' : (file.statut === 'incertain' ? 'text-amber-700' : 'text-gray-500'))"
                      x-text="etiquette(file)"></p>
                 </div>
-                {# « Retirer » — 44 px au moins (Règle 9) : p-3 autour d'un
-                   glyphe de 20 px, comme les boutons-icônes du dialogue des
-                   preuves d'identité. C'est aussi le chemin que nomme la
-                   phrase d'un fichier « incertain » : retiré, puis ajouté de
-                   nouveau, il repart par un NOUVEAU téléversement. #}
+                {# Cible ≥ 44 px (Règle 9) ; voie de reprise manuelle d'un fichier « incertain ». #}
                 <button type="button" @click="removeFile(index)" x-show="!submitting" title="Retirer le fichier" aria-label="Retirer le fichier" class="inline-flex items-center justify-center p-3 text-gray-400 rounded-lg hover:text-red-500 hover:bg-gray-100">
                   {{ ms('close', 20) }}
                 </button>
@@ -191,11 +179,7 @@
 
 </div>
 
-{# Les données du serveur que lit le script ci-dessous (CSP : jamais une
-   valeur du serveur dans le script) — document_upload_form les compose.
-   « incertain » : la phrase d'un fichier dont le versement n'a pu être
-   confirmé, de source unique (routes/documents.UPLOAD_UNCERTAIN), que
-   api_finaliser répond aussi. #}
+{# Configuration JSON non exécutée (UPLOAD_UNCERTAIN partagé avec api_finaliser). #}
 <script type="application/json" id="televersement-config">{{ televersement_config|tojson }}</script>
 <script nonce="{{ csp_nonce }}">
 // Téléversement DIRECT-à-GCS (2026-08-12) : ouverture d'une session

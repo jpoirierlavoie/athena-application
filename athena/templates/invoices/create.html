@@ -89,11 +89,7 @@
                  class="w-full text-sm border border-gray-300 rounded-lg px-3 py-2">
           <p class="text-xs text-gray-500 mt-1">Laissée vide : un mois après la date de la facture.</p>
         </div>
-        {# Aucune provision ici (lot 3a) : une facture émise naît sans
-           provision — elle s'impute après l'envoi, par un « paiement
-           d'honoraires » tiré du fidéicommis, et le modèle force 0 sur ce
-           chemin. Le champ qui vivait ici ne s'affichait jamais (il
-           dépendait d'un `retainer_balance` que rien n'écrit). #}
+        {# Aucune provision à l'émission ; imputation ultérieure depuis le fidéicommis. #}
       </div>
     </div>
 
@@ -208,9 +204,7 @@
       </dl>
     </div>
 
-    {# Notes — a refused save re-renders what was typed (form_notes is set
-       only then). The payment terms (« Conditions ») are retired: see
-       models/invoice.py. #}
+    {# Notes internes (form_notes conservé en cas de refus). #}
     <div class="bg-white rounded-xl border border-gray-200 p-5 mb-6">
       <h2 class="text-sm font-semibold text-gray-900 mb-4">Notes</h2>
       <div class="space-y-4">
@@ -243,10 +237,7 @@
 {# Pre-build lookup maps server-side so the script block contains no Jinja control flow. #}
 {% set _entry_ids = unbilled_entries | map(attribute='id') | list %}
 {% set _expense_ids = unbilled_expenses | map(attribute='id') | list %}
-{# The first render ticks every unbilled item; a refused save re-renders the
-   lawyer's OWN selection (initial_*_ids, set by the route only then) —
-   re-ticking everything would bill, on the next « Créer », what was
-   deliberately left out. #}
+{# First render ticks all items; refused POST restores initial_*_ids. #}
 {% set _initial_entry_ids = initial_entry_ids if initial_entry_ids is defined else _entry_ids %}
 {% set _initial_expense_ids = initial_expense_ids if initial_expense_ids is defined else _expense_ids %}
 {% set _maps = namespace(amounts={}, taxable={}, type={}) %}

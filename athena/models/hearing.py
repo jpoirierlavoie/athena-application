@@ -25,9 +25,9 @@ logger = logging.getLogger(__name__)
 # Firestore collection path
 COLLECTION = "hearings"
 
-# Two-tier hearing-type vocabulary (2026-07-24). The forum (judiciaire /
-# extrajudiciaire) is DERIVED from the type, never stored (the two lists are
-# disjoint) — see forum_of(). Tuple ORDER is the <option> display order.
+# Two-tier hearing-type vocabulary. The forum (judiciaire / extrajudiciaire)
+# is derived from the type, never stored (disjoint lists; see forum_of()).
+# Tuple order defines the <option> display order.
 VALID_HEARING_TYPES_JUDICIAIRE = (
     "conférence_de_gestion",
     "conférence_de_règlement",
@@ -53,7 +53,7 @@ FORUM_LABELS = {
     "extrajudiciaire": "Extrajudiciaire",
 }
 
-# Event modality (2026-07-24).
+# Event modality
 VALID_MODALITES = ("présentiel", "visioconférence", "téléphonique")
 MODALITE_LABELS = {
     "présentiel": "Présentiel",
@@ -204,19 +204,14 @@ _HEARING_TYPE_MIGRATION = {
 
 def _migrate_hearing(doc: dict) -> dict:
     """Read-time migration: fold removed hearing-type keys onto live ones and
-    default the modalité fields absent on legacy docs (get_hearing returns
-    to_dict() without a _default_doc merge). The permanent net (spec §7.1);
-    the one-shot script rewrites storage so jtx tiles refresh.
+    default modalité/booking fields absent on legacy docs (confirmed by default).
     """
     old = doc.get("hearing_type", "")
     if old in _HEARING_TYPE_MIGRATION:
         doc["hearing_type"] = _HEARING_TYPE_MIGRATION[old]
     doc.setdefault("modalite", "présentiel")
     doc.setdefault("conference_uri", "")
-    # Bookings sync (phase L2) — default every booking field on read so the
-    # filter and the UI never hit a KeyError on a legacy hearing. « confirmation »
-    # defaults to "" (confirmed): a doc that predates L2 is NEVER given a
-    # non-empty value here, so existing hearings stay visible everywhere.
+    # Bookings sync: default fields on read so legacy hearings stay confirmed ("").
     doc.setdefault("source", "")
     doc.setdefault("confirmation", "")
     doc.setdefault("graph_event_id", "")
@@ -226,7 +221,7 @@ def _migrate_hearing(doc: dict) -> dict:
     doc.setdefault("client_nom", "")
     doc.setdefault("bookings_divergence", None)
     doc.setdefault("partie_id", "")
-    # Teams meetings & post-meeting capture (Lot 1+) + portal RDV (Lot 2).
+    # Teams meetings & portal RDV fields
     doc.setdefault("online_meeting_id", "")
     doc.setdefault("teams_agenda", "")
     doc.setdefault("transcript_status", "")
@@ -236,23 +231,19 @@ def _migrate_hearing(doc: dict) -> dict:
     doc.setdefault("sujet_client", "")
     doc.setdefault("portail_invitation_id", "")
     doc.setdefault("type_rdv_cle", "")
-    # Séries récurrentes. Additifs, sans migration : un document hérité lit
-    # serie_id == "" — « autonome » — ce qui est vrai.
+    # Séries récurrentes. Additifs, sans migration : "" = autonome.
     doc.setdefault("serie_id", "")
     doc.setdefault("serie_rule", None)
     return doc
 
 
-# ── Confirmation gate (phase L2) ───────────────────────────────────────────
-# A hearing whose « confirmation » is one of these values is not a plain
-# confirmed event. Mirrors the models/note.py include_analyse contract: the
-# LIST functions exclude by default so DAV, MCP and the dashboard never see an
-# unconfirmed Bookings import; get_hearing (single fetch) does NOT filter, so
-# Réception and the confirmation route can still reach one.
+# Confirmation gate
+# Hearings with non-empty confirmation (``à_confirmer``, ``annulée_client``,
+# ``refusée``) are excluded by default from LIST readers (DAV/MCP/dashboard)
+# while remaining accessible via get_hearing and Calendar/Réception.
 #
-# NB: "à_confirmer" is ALSO a hearing STATUS value (a court date pending
-# scheduling) — an entirely separate concept. Only the « confirmation » field
-# gates visibility; « status » never does.
+# NB: "à_confirmer" is also a hearing STATUS value (a court date pending
+# scheduling); only ``confirmation`` gates visibility.
 _UNCONFIRMED_ALL = ("à_confirmer", "annulée_client", "refusée")
 # "refusée" is the deleted-equivalent — removed from EVERY list, both modes.
 _UNCONFIRMED_REFUSED = ("refusée",)
@@ -277,13 +268,10 @@ def _default_doc() -> dict:
         "dossier_file_number": "",
         "dossier_title": "",
         "title": "",
-        # « audience » serves the WEB form (routes/hearings.py defaults it
-        # anyway) and Bookings (explicit types). The DAV PUT create path
-        # overrides this to « rencontre » BEFORE create_hearing — a
-        # phone-created VEVENT carries no X-PALLAS-HEARING-TYPE, and
-        # stamping it « audience » made every personal appointment
-        # forum="judiciaire" (PA-D01). Change one without the other and the
-        # defect returns silently.
+        # « audience » serves the web form and Bookings; the DAV PUT create path
+        # overrides to « rencontre » before calling create_hearing so
+        # phone-created VEVENTs (which carry no X-PALLAS-HEARING-TYPE) do not
+        # become forum="judiciaire".
         "hearing_type": "audience",
         "start_datetime": None,
         "end_datetime": None,
@@ -294,16 +282,13 @@ def _default_doc() -> dict:
         "notes": "",
         "reminder_minutes": 1440,
         "status": "à_confirmer",
-        # Modality (2026-07-24). conference_uri is kept even when modalite
-        # leaves visioconférence (round-trip); CONFERENCE is only emitted when
-        # modalite IS visioconférence and the URI is non-empty.
+        # conference_uri is kept even when modalite leaves visioconférence
+        # (round-trip); CONFERENCE is emitted only when modalite is
+        # visioconférence and the URI is non-empty.
         "modalite": "présentiel",
         "conference_uri": "",
-        # Bookings sync (phase L2). source="" for an internal hearing;
-        # "bookings" for a « Bookings with me » import. confirmation="" reads
-        # as confirmed (visible everywhere); "à_confirmer"/"annulée_client"/
-        # "refusée" gate it out of DAV+MCP (and, except à_confirmer, the
-        # Calendar). See _filter_confirmation.
+        # Bookings sync: source="" internal, "bookings" imported;
+        # confirmation="" visible everywhere, else gated via _filter_confirmation.
         "source": "",
         "confirmation": "",
         "graph_event_id": "",
@@ -323,22 +308,8 @@ def _default_doc() -> dict:
         "portail_invitation_id": "",
         "type_rdv_cle": "",
         "client_language": "",
-        # ── Séries récurrentes ────────────────────────────────────────────
-        # serie_id : UUIDv4 partagé par toutes les occurrences d'une chaîne.
-        # "" = occurrence autonome. Toutes les occurrences sont ÉGALES — pas
-        # de maître, pas d'index : un index se périmerait au premier
-        # détachement, et un maître ferait du détachement une promotion au
-        # lieu d'une écriture d'un champ.
-        #
-        # ATTENTION : "" est une VALEUR STOCKÉE, pas une sentinelle. Une
-        # égalité Firestore sur "" ramène TOUTE audience autonome du cabinet,
-        # d'où le refus en tête de list_series / delete_series.
-        #
-        # serie_rule : le motif TEL QU'ENGENDRÉ (dates ISO), un constat qu'on
-        # ne réétend jamais à la lecture. Il existe parce qu'après le premier
-        # détachement ou la première suppression les dates ne déterminent plus
-        # la règle. Les DEUX champs appartiennent au serveur : jamais lus
-        # d'une charge DAV, jamais émis dans un VEVENT.
+        # Recurrence series metadata (server-owned; omitted from DAV payloads).
+        # `serie_id == ""` is a stored standalone marker — never query equality on "".
         "serie_id": "",
         "serie_rule": None,
         "classification": "",
@@ -444,9 +415,6 @@ def _validate(data: dict) -> list[str]:
     return errors
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
-
-
 def dav_href_for(dossier_id: str, hearing_id: str) -> str:
     """DAV path of a hearing: per-dossier when linked, shared otherwise.
 
@@ -467,27 +435,12 @@ def create_hearing(
     dav_id: Optional[str] = None,
     dav_uid: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Validate, generate IDs, write to Firestore. Returns (doc, errors).
+    """Validate, generate IDs, and write to Firestore. Returns ``(doc, errors)``.
 
-    The id and the VEVENT UID are minted here — an ``id`` or ``vevent_uid``
-    inside *data* is DISCARDED, whoever sends it. Until 2026-09-27 both were
-    honoured and the document written with ``set()``: a forwarded ``id``
-    let a caller pick, and silently overwrite, an existing hearing — the
-    DAV PUT reached this function whenever its FAIL-OPEN read missed the
-    stored event, so a transient read error turned a phone edit into a
-    full-document replacement (serie_id, source, confirmation and every
-    graph_* key gone).
-
-    ``dav_id`` / ``dav_uid`` (keyword-only) serve ONE caller, the DAV PUT
-    create branch (the ``create_task`` rule, lot 0b B3). A CalDAV client
-    names the new resource in its URL and carries its own UID; the event is
-    stored under both, or every later GET of the client's href 404s while a
-    duplicate with another UID syncs down. With ``dav_id`` the document is
-    written with ``create()``, never ``set()``: an event already stored
-    under that id is refused (``[DAV_ID_TAKEN]``), never overwritten. An
-    unusable name returns ``[DAV_ID_INVALID]``. ``dav_uid`` is kept only
-    when it can be stored verbatim (``dav_ids.client_uid``), and is ignored
-    without ``dav_id``.
+    Server-mints ``id`` and ``vevent_uid`` (caller values discarded) except for
+    the CalDAV PUT create branch via ``dav_id``/``dav_uid``, which writes with
+    ``create()`` so an existing resource refuses as ``DAV_ID_TAKEN``.
+    ``dav_uid`` is kept via ``dav_ids.client_uid`` and ignored without ``dav_id``.
     """
     data = dict(data)
     data.pop("id", None)
@@ -540,7 +493,7 @@ def create_hearing(
         if dav_id is not None:
             # A phone-chosen name: a document there may be a racing PUT's.
             return None, ["Erreur lors de la sauvegarde. Veuillez réessayer."]
-        # A FRESH id: read it back before answering (robustness-1).
+        # Fresh id: read back to settle uncertain commit outcomes.
         outcome, _stored = concurrency.settle_failed_create(ref)
         if outcome == concurrency.WRITE_UNKNOWN:
             return None, [concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR]
@@ -552,15 +505,11 @@ def create_hearing(
 
 
 def get_hearing_strict(hearing_id: str) -> Optional[dict]:
-    """Fetch a single hearing by ID; a read failure PROPAGATES.
+    """Fetch a single hearing strictly; read errors propagate.
 
-    ``None`` means the store answered « no such document » — never « the
-    read failed ». For a caller that WRITES on the strength of an absence:
-    the DAV PUT routes a missing resource to its create branch, and
-    :func:`get_hearing`'s fail-open ``None`` would route a phone EDIT there
-    on a transient error (refused by ``create()`` since 2026-09-27, but
-    answered 412 — a refusal of a legitimate edit — rather than the 503 a
-    client retries).
+    ``None`` means absent — never a transient failure — so DAV PUT edits on
+    outages return 503 rather than falling back to create (where ``create()``
+    would reject them with 412).
     """
     if not is_addressable_id(hearing_id):
         return None
@@ -668,43 +617,22 @@ def list_hearings_strict(
 def list_hearings_without_dossier_strict(
     *, include_unconfirmed: bool
 ) -> list[dict]:
-    """Every hearing with NO dossier — the DAV « Général » collection — a
-    read failure PROPAGATES.
+    """Every hearing with NO dossier — the DAV « Général » collection (strict).
 
-    The member listing of that collection (PROPFIND Depth:1, sync-collection,
-    calendar-query, the bulk multiget) used :func:`list_hearings`, which
-    answers a Firestore blip with ``[]``: a well-formed EMPTY 207, on which
-    DavX5's calendar sync (CTag changed → calendar-query → delete every
-    local event not listed) wiped the phone's calendar until the next write.
-    *include_unconfirmed* is REQUIRED, with no default (the DAV membership
-    is confirmed hearings only — see :func:`list_hearings_strict`). Streams
-    the whole collection — « no dossier » is ``""`` on a hearing, which one
-    equality query could express, but the shared body is what keeps the two
-    readers from ever disagreeing. Unordered.
+    Read errors propagate so DavX5 sync listings never return an empty 207 on
+    transient errors (which would wipe local phone events). *include_unconfirmed*
+    is required explicitly so DAV callers choose confirmed-only membership.
     """
     return [h for h in _raw_hearings(None, include_unconfirmed=include_unconfirmed)
             if not h.get("dossier_id")]
 
 
 def list_bookings_all() -> list[dict]:
-    """Every ``source == "bookings"`` hearing, NO confirmation filter — the
-    Bookings sync's reconciliation lookup ONLY.
+    """Every ``source == "bookings"`` hearing (including ``refusée``/``annulée_client``)
+    for Bookings sync reconciliation ONLY — never call from UI/DAV/MCP.
 
-    Unlike ``list_hearings(include_unconfirmed=True)``, this INCLUDES
-    ``refusée`` (and ``annulée_client``): the sync must see the decisions the
-    juriste already made, or a refused reservation whose Outlook cancellation
-    failed (best-effort) would be re-imported as a brand-new ``à_confirmer``
-    every cycle. **Never call this from a UI/DAV/MCP path** — those must keep
-    ``refusée`` hidden (see :func:`_filter_confirmation`). Single-field
-    ``source`` equality → auto-indexed, no composite index.
-
-    A read failure PROPAGATES (lot 1a, L4). It used to answer ``[]``, which
-    the sync reads as « no prior import »: every reservation in the window
-    was then created AGAIN as a fresh ``à_confirmer`` card, once per
-    sync run for as long as the outage lasted — and the duplicates
-    share the real event's ``graph_event_id``, so refusing one in Réception
-    cancels the client's actual meeting. The caller aborts the cycle
-    instead (``routes/taches_bookings.sync``).
+    Single-field ``source`` equality (auto-indexed). Propagates read errors so
+    sync cycles abort rather than re-importing already-decided reservations.
     """
     query = db.collection(COLLECTION).where(
         filter=FieldFilter("source", "==", "bookings")
@@ -712,16 +640,11 @@ def list_bookings_all() -> list[dict]:
     return [_migrate_hearing(doc.to_dict()) for doc in query.stream()]
 
 
-# ── Bookings rendez-vous: the Réception reads and the decision write ────
-# (lot 1a, L4 — services/rendez_vous.py is the one caller of the decision
-# write, and of the reader for every list a decision is taken from;
-# routes/reception._compter_rdv also counts through the reader, for the
-# fail-open nav badge, which decides nothing.)
-#
-# The imports still awaiting the lawyer's decision: « à_confirmer » (a live
-# reservation) and « annulée_client » (cancelled by the client, still shown
-# so the card can be removed). « refusée » is the deleted-equivalent, never
-# listed (the _filter_confirmation rule), and "" is a confirmed event.
+# Bookings rendez-vous: Réception reads and decision write
+# (``services/rendez_vous.py`` writes decisions; ``routes/reception`` counts
+# pending cards for the nav badge).
+# ``à_confirmer`` / ``annulée_client`` await review; ``refusée`` is hidden;
+# ``""`` is confirmed.
 BOOKINGS_PENDING: tuple[str, ...] = ("à_confirmer", "annulée_client")
 # The two values a decision writes: "" (confirmed — the event enters the
 # calendar and DAV) and « refusée ».
@@ -1018,13 +941,9 @@ def list_hearings_window(
         return []
 
 
-# ── Update: which keys a caller may name ────────────────────────────────
-# update_hearing merges {**existing, **data} and writes the WHOLE document,
-# so until 2026-09-26 it honoured any key a caller sent: an « id » corrupted
-# the id FIELD (the document path stayed put), a « serie_id »: "" silently
-# detached an occurrence, a « confirmation » re-gated or un-gated DAV/MCP
-# visibility, a « graph_* » broke the Bookings reconciliation. The keys are
-# now in two closed sets.
+# Update: closed key sets allowed per caller path
+# ``update_hearing`` merges {**existing, **data} and writes the full doc, so
+# unknown keys in ``data`` are refused rather than overwriting server fields.
 #
 # CONTENT — what a generic edit names: the web form, the DAV PUT (every key
 # vevent_to_hearing can produce, minus the UID the route drops), a future
@@ -1120,35 +1039,16 @@ def _as_all_day_end(dt: datetime) -> datetime:
 
 
 def _renormalize_slot(existing: dict, data: dict, merged: dict) -> None:
-    """Keep the stored slot coherent with what an update named. Mutates
-    *merged*.
+    """Keep the stored slot coherent with what an update named. Mutates *merged*.
 
-    The merge used to fill ``end_datetime`` only when it was MISSING, so a
-    rescheduled start kept the OLD absolute end: moving a one-hour meeting
-    to the previous day silently made it a 25-hour event (``_validate``
-    only checks end > start), on the phone, in Outlook and in the web.
-    And flipping « toute la journée » reinterpreted the stored instant in
-    the other convention, landing the event on the wrong civil day.
-
-    The rules, by what *data* names (presence, never truthiness):
-
-    * nothing about the slot → left exactly as stored;
-    * a start WITHOUT an end key → the stored DURATION is kept (the stored
-      end is in the same convention as the stored start, so an all-day
-      span stays a span and a one-hour meeting stays one hour);
-    * « all_day » flipped with no start named → the stored start is
-      carried to the other convention on the SAME civil day (all-day:
-      midnight UTC of its Montréal day; timed: 00 h Montréal of the stored
-      date), and an unnamed end falls back to the default slot — a timed
-      duration means nothing across the conventions, nor an exclusive
-      all-day end;
-    * a start named for an all-day event keeps the convention: midnight
-      UTC is taken as it stands, any other instant lands on its Montréal
-      civil day; a named timed end becomes the exclusive midnight after its
-      civil day (RFC 5545 §3.8.2.2 — what hearing_to_vevent and the Outlook
-      mirror both read);
-    * an end named as ``None``, or still missing → start + 1 h, as create
-      does (hearing_to_vevent serializes that as a one-day all-day event).
+    Presence-gated rules:
+    * nothing about the slot -> left as stored;
+    * start without end -> preserves stored duration;
+    * ``all_day`` flipped without start -> maps stored start to same Montréal
+      civil day in target convention and falls back end to default duration;
+    * named all-day start -> midnight UTC of Montréal civil day (named timed
+      end becomes exclusive midnight after its civil day per RFC 5545 §3.8.2.2);
+    * missing/None end -> start + 1h.
     """
     start = merged.get("start_datetime")
     if not (_SLOT_FIELDS & data.keys()) or not isinstance(start, datetime):
@@ -1220,7 +1120,7 @@ def update_hearing(
     if errors:
         return None, errors
 
-    # STRICT (finitions, sync-3): a failed read is never « introuvable ».
+    # Strict read: a failed read must never be reported as « introuvable ».
     try:
         existing = get_hearing_strict(hearing_id)
     except Exception:
@@ -1282,26 +1182,19 @@ def update_hearing(
     return merged, []
 
 
-# The hearing is not in the store — « already gone » (the phone or another
-# tab deleted it), which the web route answers like a deletion (the refusals
-# lot). Only ever said after a STRICT read: a failed one is
-# ``concurrency.READ_UNAVAILABLE_ERROR``.
+# Returned only after a strict read finds the hearing absent (a failed read
+# returns ``concurrency.READ_UNAVAILABLE_ERROR``).
 HEARING_NOT_FOUND = "Audience introuvable."
 
 
 def delete_hearing(
     hearing_id: str, *, deleted_out: Optional[dict] = None,
 ) -> tuple[bool, str]:
-    """Delete a hearing. Returns (success, error_message).
+    """Delete a hearing. Returns ``(success, error_message)``.
 
-    ``deleted_out`` (keyword-only, finitions sync-4): when given, receives
-    the document this call READ and deleted — the version whose
-    ``dossier_id`` names the DAV collection to tombstone. A caller must take
-    the collection from HERE, never from its own earlier read: that read is
-    a separate round trip (a fail-open one in the web routes, whose blip
-    read « no dossier » and tombstoned « Général » instead, the deleted item
-    staying on the phone for good). The read is STRICT: a failure answers
-    ``concurrency.READ_UNAVAILABLE_ERROR``, never « introuvable »."""
+    ``deleted_out`` receives the strictly-read record so callers tombstone the
+    exact DAV collection; read failure returns ``concurrency.READ_UNAVAILABLE_ERROR``.
+    """
     try:
         existing = get_hearing_strict(hearing_id)
     except Exception:
@@ -1320,14 +1213,7 @@ def delete_hearing(
         return False, "Erreur lors de la suppression. Veuillez réessayer."
 
 
-# ── Séries récurrentes ────────────────────────────────────────────────────
-# Une série est MATÉRIALISÉE : N audiences ordinaires partageant un serie_id.
-# Aucun lecteur existant ne change — tableau de bord, grille du mois, onglet
-# du dossier, collection DAV, MCP, exports, miroir Outlook voient N audiences
-# ordinaires. Le contraire (un document porteur d'une RRULE, étendu à la
-# lecture) obligerait chacun d'eux à savoir étendre : toutes les requêtes
-# bornées filtrent ET trient sur start_datetime, dont un document à règle n'a
-# qu'un seul exemplaire.
+# Materialized recurring series (N ordinary hearings sharing serie_id; works uniformly with queries/DAV/Outlook).
 
 
 def occurrence_day(hearing: dict) -> "date | None":
@@ -1346,17 +1232,7 @@ def occurrence_day(hearing: dict) -> "date | None":
     return to_mtl(start).date()
 
 
-# ── Read windows judged by the civil day ────────────────────────────────
-# A window « from today on » cannot open on one instant: the two storage
-# conventions put the start of the same day at two different instants. An
-# all-day hearing of the 16th is stored at 00:00 UTC on the 16th (20:00 or
-# 19:00 on the 15th in Montréal); a timed hearing of the 16th starts at the
-# earliest at midnight MONTRÉAL, 04:00/05:00 UTC on the 16th. A window opened
-# at midnight Montréal therefore missed the day's all-day hearings (the 07:00
-# briefing never listed them), and one opened at the instant « now » lost
-# them from 20:00 the EVENING BEFORE. The rule: read from the earlier of the
-# two instants (midnight UTC), then judge every row by its civil day
-# (:func:`occurrence_day`). No index: the range stays on start_datetime alone.
+# Civil-day read windows: query from earlier UTC midnight bound, then filter via occurrence_day.
 
 
 def civil_day_floor(day: date) -> datetime:
@@ -1465,12 +1341,7 @@ def create_hearing_series(
     if merged.get("start_datetime") and not merged.get("end_datetime"):
         merged["end_datetime"] = merged["start_datetime"] + timedelta(hours=1)
 
-    # The caller NEVER names an occurrence's identity. This function builds
-    # its own batch (it does not go through create_hearing, which discards
-    # an id since 2026-09-27), so letting an id or a vevent_uid through here
-    # would make N batch.set() on THE SAME reference: Firestore keeps the
-    # last one, silently, and 59 occurrences out of 60 vanish behind a
-    # success return. Same for the server-owned fields.
+    # Server mints unique identity/sequence fields for every occurrence so batch.set() cannot collide.
     for cle in ("id", "vevent_uid", "dav_href", "serie_id", "serie_rule", "ical_sequence"):
         merged.pop(cle, None)
     merged = {**_default_doc(), **merged}
@@ -1499,8 +1370,7 @@ def create_hearing_series(
     )
     slots = _occurrence_slots(merged, dates)
 
-    # Ceinture : le plafond vit dans utils.recurrence, mais un lot doit rester
-    # atomique quoi qu'il arrive à cette constante. N + 1 opérations ici.
+    # Guard against exceeding Firestore batch write limit (N occurrences + 1 ctag bump).
     if len(slots) + 1 > _BATCH_CHUNK:
         return [], [
             "Cette série est trop longue pour être écrite d'un seul bloc."
@@ -1536,10 +1406,7 @@ def create_hearing_series(
         batch.commit()
     except Exception:
         log_unexpected("hearing series write failed")
-        # ONE atomic batch of fresh ids: its first occurrence tells for the
-        # whole chain (robustness-1). Up to 60 occurrences synced to the
-        # phone and mirrored to Outlook — never « réessayez » on a batch
-        # that may have landed.
+        # Atomic batch of fresh IDs: settle commit fate via first occurrence.
         outcome, _stored = concurrency.settle_failed_create(
             db.collection(COLLECTION).document(occurrences[0]["id"]))
         if outcome == concurrency.WRITE_UNKNOWN:
@@ -1658,19 +1525,9 @@ def unlink_hearing(
 ) -> tuple[Optional[dict], list[str]]:
     """Détacher une occurrence : elle devient une audience ordinaire.
 
-    Un seul champ change de part et d'autre — il n'y a ni maître à promouvoir
-    ni index à renuméroter, ce qui est précisément pourquoi toutes les
-    occurrences sont égales.
-
-    ``data`` (lot 1b, L7) : des champs de contenu (:data:`UPDATE_FIELDS`)
-    écrits dans la MÊME écriture que le détachement — l'outil
-    ``update_hearing`` du connecteur détache une occurrence ET la déplace
-    (ou la corrige) d'un seul commit, si bien qu'aucun lecteur ne la voit
-    jamais à mi-chemin : déplacée vers un autre dossier mais encore dans sa
-    série. Une clé hors de :data:`UPDATE_FIELDS` est refusée comme par
-    :func:`update_hearing`. ``expected_etag`` (mot-clé) : le contrat de
-    :func:`update_hearing` — une version périmée n'écrit rien. Sans les deux,
-    l'appel d'avant, octet pour octet (la route web « Détacher »).
+    Toutes les occurrences étant égales, seuls ``serie_id`` et ``serie_rule``
+    sont effacés. ``data`` (:data:`UPDATE_FIELDS`) et ``expected_etag``
+    permettent au connecteur de détacher et modifier en un seul commit.
     """
     existing = get_hearing(hearing_id)
     if not existing:
@@ -1684,24 +1541,17 @@ def unlink_hearing(
     )
 
 
-# ── Summary ──────────────────────────────────────────────────────────────
+# Summary
 
 
 def get_hearing_summary(
     dossier_id: str, today: Optional[date] = None
 ) -> dict:
-    """Return hearing counts for a dossier (the MCP ``get_dossier``
-    ``summaries.hearings``).
+    """Return hearing counts for a dossier, splitting ``upcoming`` and ``past``
+    by civil day (:func:`occurrence_day` against Montréal *today*).
 
-    « Upcoming » and « past » are split by CIVIL day (:func:`occurrence_day`
-    against the Montréal *today*), the rule every « from today on » surface
-    reads by since lot 1a. The counts compared ``start_datetime`` with the
-    instant « now »: an all-day hearing — stored at midnight UTC, 20:00/19:00
-    the evening BEFORE in Montréal — was counted « past » from the evening
-    before its own day, while the dossier « Calendrier » tab, ``get_agenda``
-    and the dashboard list it as today's. A row with no readable start is in
-    neither count (as before); a cancelled one is never « upcoming »; a
-    « terminée » one is always « past ».
+    Unreadable starts are omitted; cancelled rows are never ``upcoming``;
+    ``terminée`` rows are always ``past``.
     """
     hearings = list_hearings(dossier_id=dossier_id)
     today = today or deadlines.today_mtl()
@@ -1721,9 +1571,6 @@ def get_hearing_summary(
         "upcoming": upcoming,
         "past": past,
     }
-
-
-# ── RFC-5545 VEVENT serialization ─────────────────────────────────────────
 
 
 # What hearing_to_vevent puts between the notes and the metadata lines, and
@@ -1759,13 +1606,9 @@ def dav_description_suffix(hearing: dict) -> str:
             "Modalité: "
             f"{MODALITE_LABELS.get(hearing['modalite'], hearing['modalite'])}"
         )
-    # The video link ALSO goes in DESCRIPTION, not only in the RFC 7986
-    # CONFERENCE property: VEVENTs sync to the device CALENDAR (Google
-    # Calendar via DavX5), whose Android CalendarContract has no conferencing
-    # field — DavX5 drops CONFERENCE and the link never shows. Google Calendar
-    # renders a bare URL in the description as a tappable link (user report
-    # 2026-07-24, Pixel 10 Pro). CONFERENCE is kept for standards-aware
-    # clients.
+    # Video link also travels in DESCRIPTION because Android CalendarContract /
+    # DavX5 drops RFC 7986 CONFERENCE, whereas calendar apps render URLs in
+    # DESCRIPTION as tappable links; CONFERENCE stays for standards clients.
     if (hearing.get("modalite") == "visioconférence"
             and hearing.get("conference_uri")):
         lines.append(f"Visioconférence: {hearing['conference_uri']}")
@@ -1777,33 +1620,11 @@ def dav_description_suffix(hearing: dict) -> str:
 
 
 def strip_dav_description_suffix(data: dict, existing: dict) -> dict:
-    """Take the serializer's metadata lines back off an incoming DESCRIPTION.
+    """Strip serializer metadata lines built from *existing* off incoming DESCRIPTION.
 
-    ``vevent_to_hearing`` reads DESCRIPTION whole into ``notes``, and the
-    phone sends back the text it was served — metadata lines included.
-    Stored as notes, those lines came back once more on the next GET, so
-    every edit made on the phone (of ANY field) grew the notes by one
-    « Dossier:/Type:/Modalité:/… » block, until the 2000-character ceiling
-    truncated the lawyer's own text.
-
-    Exactly the serializer's output is removed, and nothing else: the block
-    built from *existing* (what the phone was last served), wherever it
-    stands as a run of WHOLE lines — in LF or CRLF form
-    (``utils.dav_text.remove_served_block``). Every occurrence goes, which
-    also heals the blocks legacy edits already accumulated (each one the
-    serializer's own output). It used to be removed only as the exact TAIL,
-    so text the lawyer typed AFTER it on the phone (the natural place: the
-    phone shows the block at the end) stored the block inside the notes for
-    good (finitions, sync-7). Any other text, a retouched line included, is
-    left untouched. A *data* without ``notes`` is returned unchanged
-    (non-effacement: an absent key must stay absent). The conference link
-    stays in the DESCRIPTION the phone is SERVED; only its echo is kept out
-    of the notes.
-
-    Called by the DAV PUT UPDATE branch, and by the CREATE branch against
-    the hearing the moved resource says it was served as
-    (``dav.dossier_collections._strip_served_hearing_suffix``). Mutates
-    *data*; returns it.
+    Removes every whole-line block match via ``utils.dav_text.remove_served_block``
+    while keeping user-authored notes intact; returns *data* unchanged if
+    ``notes`` is absent (non-effacement).
     """
     suffix = dav_description_suffix(existing)
     text = data.get("notes")
@@ -1860,15 +1681,8 @@ def hearing_to_vevent(hearing: dict) -> str:
     start = hearing.get("start_datetime")
     end = hearing.get("end_datetime")
     if hearing.get("all_day"):
-        # DTEND is EXCLUSIVE for a DATE value (RFC 5545 §3.8.2.2), so a
-        # one-day event ends on the NEXT day. Emitting end.date() raw was
-        # wrong in both directions: create_hearing defaults end to
-        # start + 1 h, which for a midnight-UTC all-day gives 01:00 the SAME
-        # day, so DTEND equalled DTSTART (a zero-length all-day event, which
-        # RFC 5545 forbids); and a genuine multi-day span dropped its last
-        # day on the phone. utils/graph_miroir._dates_journee has patched
-        # this on the Outlook side since the mirror shipped — the DAV side
-        # never was, and a series multiplies the defect by N.
+        # DTEND is exclusive for VALUE=DATE (RFC 5545 §3.8.2.2), so a one-day
+        # event ends on the next day rather than emitting DTEND == DTSTART.
         if start and hasattr(start, "date"):
             debut = start.date()
             event.add("dtstart", debut)
@@ -2086,12 +1900,8 @@ def vevent_to_hearing(ical_str: str) -> dict:
             if ht in VALID_HEARING_TYPES:
                 data["hearing_type"] = ht
 
-        # Modalité / CONFERENCE — NON-EFFACEMENT rule (spec §4.3): OMIT the
-        # key when the property is absent from the incoming VEVENT, never
-        # write "". A client (jtx/DavX5) that drops these on a plain time
-        # edit would otherwise wipe the stored conference link, because
-        # update_hearing merges {**existing, **data} — a present-but-empty
-        # key overwrites, an absent key survives.
+        # Non-effacement: omit absent properties (never write "") so DAV clients
+        # stripping X- props/CONFERENCE do not wipe stored conference links.
         if "X-PALLAS-MODALITE" in component:
             m = str(component.get("x-pallas-modalite"))
             if m in VALID_MODALITES:

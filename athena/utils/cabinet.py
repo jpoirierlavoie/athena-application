@@ -1,26 +1,12 @@
-"""Firm info in the Phase H catalog shape (``cabinet.*`` resolvers).
+"""Single authority for firm metadata in the ``cabinet.*`` template catalog shape.
 
-One authority for the dict the template catalog's ``cabinet.*`` fields
-resolve from — previously duplicated verbatim in ``routes/invoices.py`` and
-``routes/doc_templates.py`` (and about to grow a third copy for the
-note-print flow, which is what forced the hoist).
+Reads live values from ``settings/cabinet`` via fail-open ``get_cabinet``,
+falling back to ``Config.FIRM_*``, so callers always receive a complete dict and
+never raise. Stored phones are E.164 for validation and formatted to local
+display form here once for client-facing surfaces.
 
-THE LIVE VALUES NOW COME FROM FIRESTORE (``models/settings.py``, the
-``settings/cabinet`` singleton), with ``Config.FIRM_*`` demoted to a seed and
-a fallback. ``get_cabinet`` fails open, so this function keeps its old
-contract: it always returns a complete dict and never raises.
-
-THE PHONE FORMAT IS DECIDED HERE, and that is deliberate. Values are stored
-E.164 (``+15147372525``) so they can be validated, but four surfaces print
-the result and two of them do no stripping at all — ``utils/budget_pdf``'s
-footer and every gabarit's ``{{cabinet.telephone}}``, both client-facing. So
-the local display form (``(514) 737-2525``) is produced once, here, which
-keeps every generated document byte-identical to what it printed when the
-values lived in ``app.yaml`` as pre-formatted strings.
-
-``organisation`` is the FIRM's name; ``nom`` is the LAWYER's. A consumer
-needing a firm designation may fall back from ``organisation`` to ``nom``,
-never the reverse — an organisation does not sign a KYC verification.
+``organisation`` is the firm's name; ``nom`` is the lawyer's. Fall back from
+``organisation`` to ``nom``, never the reverse.
 """
 
 from utils.validators import format_phone_display
@@ -43,15 +29,7 @@ CABINET_KEYS: tuple[str, ...] = (
 
 
 def display_phone(e164: str) -> str:
-    """E.164 -> the local display form, tolerating an unnormalized value.
-
-    ``format_phone_display`` returns a non-``+`` input unchanged, so a legacy
-    or hand-edited value survives as typed. The ``+1 `` prefix is dropped
-    because that is what the firm's own stationery, the budget-PDF footer and
-    the accusé bordereau have always shown; ``routes/taches_portail`` used to
-    carry two ``.removeprefix("+1 ")`` calls for a case that could never fire
-    while the value was a display string, and they are gone with this change.
-    """
+    """E.164 -> local display form, keeping unnormalized non-``+`` inputs as typed."""
     if not e164:
         return ""
     try:

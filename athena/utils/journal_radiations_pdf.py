@@ -1,26 +1,14 @@
-"""« Journal des radiations et intérêts » — the write-off journal's sheet.
+"""« Journal des radiations et intérêts » PDF renderer (legal landscape).
 
-Lot 3c of « Factures : retard, radiation, intérêts » (the lawyer's decision
-B of 2026-11-11): legal paper, landscape, a SIBLING of the « Journal des
-honoraires » (``utils/journal_pdf.py``) and of the same proven shape — one
-row per write-off event of the period, every cell a plain string that never
-wraps, money in fr-CA, a totals row that sums exactly the money columns
-printed. Its columns are ``models/financial_statements.JOURNAL_COLUMNS``,
-which the route hands over (this module imports no model): the ORDER and
-the labels live there alone, the geometry here (:data:`GEOMETRY`, keyed by
-column; a test pins the two together). Above the headings, a band names
-the side of the entry each money column stands on, « Débit » or
-« Crédit »: the entry's structure is what this journal shows.
+Shares the non-wrapping plain-string layout of ``utils/journal_pdf.py``.
+Column order and labels come from ``models/financial_statements.JOURNAL_COLUMNS``
+(passed by callers so this module imports no model), matched against
+:data:`GEOMETRY` here. Only the client name may clip; write-off reasons stay off
+the sheet.
 
-Only the client's name may be ellipsised: a date, a number or an amount
-cut short is a FALSE one in a book of account, so their columns are budgeted
-past the widest value they can hold (a test measures that). The write-off's
-reason, free text, never reaches the sheet — as the fee journal prints none.
-
-Font trap (documented in export_pdf.py): importing utils.export_pdf is what
-registers NotoSerif; SimpleDocTemplate needs ``initialFontName``, and the
-page callbacks must call ``canvas.setFont`` explicitly, or the deploy
-gate's « no Helvetica » assertion fires.
+Font trap (see ``export_pdf.py``): importing ``utils.export_pdf`` registers
+NotoSerif; ``SimpleDocTemplate`` needs ``initialFontName`` and page callbacks
+must call ``canvas.setFont`` explicitly to avoid Helvetica fallback.
 """
 
 import io

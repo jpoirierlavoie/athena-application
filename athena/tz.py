@@ -1,10 +1,4 @@
-"""Timezone helpers for Pallas Athena.
-
-All Firestore timestamps are stored as UTC.  The single user works from
-Montréal, so every datetime shown in the UI or serialised to CalDAV must
-be converted to Eastern Time (``America/Toronto``, the canonical IANA zone
-for Montréal — ``America/Montreal`` is a deprecated backward alias).
-"""
+"""Timezone helpers for Pallas Athena (stored UTC, displayed America/Toronto)."""
 
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -15,11 +9,7 @@ TORONTO = MTL
 
 
 def to_mtl(dt: datetime | None) -> datetime | None:
-    """Convert a UTC (or naive) datetime to Eastern Time (Montréal).
-
-    Returns *None* unchanged so Jinja2 filters can be applied
-    unconditionally.
-    """
+    """Convert UTC (or naive) datetime to Montréal time; pass None/dates through."""
     if dt is None:
         return None
     if not isinstance(dt, datetime):
@@ -33,11 +23,7 @@ to_toronto = to_mtl
 
 
 def mtl_to_utc(dt: datetime | None) -> datetime | None:
-    """Interpret a naive datetime as Montreal local time and convert to UTC.
-
-    Used when parsing HTML form inputs, which carry no timezone but are
-    entered by the user in Montreal time.
-    """
+    """Interpret naive HTML form datetime as Montréal local time and return UTC."""
     if dt is None:
         return None
     if dt.tzinfo is None:

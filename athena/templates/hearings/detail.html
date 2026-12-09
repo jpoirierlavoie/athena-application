@@ -29,10 +29,7 @@
     </div>
   </div>
 
-  {# ── Bandeaux d'une action renvoyée ici (suppression refusée,
-     « Détacher » refusé : ?erreur= ; série sans rien à supprimer :
-     ?message=, rien n'a changé — ambre, jamais le vert d'une réussite) :
-     texte libre assaini, échappé, la forme des bandeaux du calendrier. #}
+  {# ── Bandeaux d'action / refus (?message= reste ambre si rien n'a changé) ─ #}
   {% if succes %}
   <div role="status" class="mb-4 bg-green-50 border border-green-200 text-green-800 text-sm rounded-lg px-4 py-3 wrap-anywhere">{{ succes }}</div>
   {% endif %}
@@ -123,8 +120,7 @@
           <dt class="text-gray-500">Date</dt>
           <dd class="text-gray-900 font-medium">
             {% set month_names = ['', 'janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'] %}
-            {# The civil day: an all-day hearing is stored at midnight UTC, which
-               to_mtl reads as the evening BEFORE (models.hearing.occurrence_day). #}
+            {# All-day hearings sit at UTC midnight (to_mtl shifts backward; use occurrence_day). #}
             {% set hday = hearing.start_datetime if hearing.all_day else (hearing.start_datetime|to_mtl) %}
             {{ hday.strftime('%d') }} {{ month_names[hday.month] }} {{ hday.strftime('%Y') }}
           </dd>
@@ -182,9 +178,7 @@
           <dd class="text-gray-900">{{ modalite_labels.get(hearing.modalite, hearing.modalite) }}</dd>
         </div>
         {% endif %}
-        {# Visioconférence link. The scheme is guaranteed http/https by
-           _validate on every write path (form + CalDAV PUT), so the href is
-           safe; rel="noopener noreferrer" + target=_blank as defense-in-depth. #}
+        {# http/https enforced by _validate on all write paths. #}
         {% if hearing.modalite == 'visioconférence' and hearing.conference_uri %}
         <div>
           <dt class="text-gray-500 mb-0.5">Visioconférence</dt>
@@ -591,9 +585,7 @@
       <div class="p-6">
         <h3 class="text-base font-semibold text-gray-900 mb-2">Supprimer cette audience ?</h3>
         {% if hearing.serie_id %}
-        {# Une portée par formulaire — la forme du dialogue de suppression
-           d'un dossier de classement. Aucune portée n'atteint le passé :
-           une occurrence tenue est le constat de ce qui a eu lieu. #}
+        {# Une portée par formulaire ; les occurrences déjà passées ne sont jamais supprimées. #}
         <p class="text-sm text-gray-600 mb-6">
           Cette audience fait partie d'une série. Les occurrences déjà passées ne
           sont jamais supprimées.

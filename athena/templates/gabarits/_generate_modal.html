@@ -1,8 +1,4 @@
-{# Generation popup — step 1 (modal shell), swapped into #gabarit-modal.
-   Server owns the selection state: changing the template or picking a
-   dossier reloads this partial with the new context (hx-include of the
-   .gabarit-ctx inputs carries the current state; set_* params carry a
-   new selection from a clicked search result). #}
+{# Generation popup — step 1 (#gabarit-modal); server owns selection via .gabarit-ctx hx-include. #}
 <div x-data
      @keydown.escape.window="$el.parentElement.innerHTML = ''"
      class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
@@ -66,8 +62,7 @@
       </div>
       {% endif %}
 
-      {# ── Dossier slot (chip persists even before a template is
-            chosen — the entry-point prefill must never be dropped) ──── #}
+      {# ── Dossier slot (kept even before a template is chosen) ─────── #}
       {% if dossier or (template and 'dossier' in slots_required) %}
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1">Dossier</label>

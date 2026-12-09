@@ -1,38 +1,19 @@
-"""One-way SharePoint mirroring service (Athena -> 3 SharePoint Libraries Option A).
+"""One-way SharePoint mirroring service (Athena -> 3 SharePoint libraries).
 
-Mirrors Athena client dossiers (``Dossiers`` library: ``Actifs/{file_number}/...``
-and ``Archives/{file_number}/...`` using bare ``file_number`` only, never dossier
-titles), Admin/Trust receipts & completed reconciliation statements (``Cabinet``
-library: ``Comptabilité/...``), and active FR/EN Word templates & models
-(``Bibliothèque`` library: ``Gabarits/{FR|EN}/...`` and ``Modèles/{FR|EN}/...``)
-across three dedicated read-only SharePoint document libraries via
-``Sites.Selected``, while keeping Firestore + Firebase Storage as the sole
-source of truth.
+Mirrors dossier trees (``Dossiers``: ``Actifs|Archives/{file_number}/...``, bare
+``file_number`` only), Admin/Trust receipts & completed statements (``Cabinet``),
+and FR/EN templates/models (``Bibliothèque``). Firestore + Firebase Storage
+remain the sole source of truth.
 
-Collections
------------
-``onedrive_miroir``
-    Top-level bookkeeping collection (Architecture Rule 7 exception: no user
-    provenance stamps, no ``etag``, no DAV UID) mapping each mirrored Athena
-    entity (keyed ``{kind}:{id}``) to its target ``drive_id`` / ``library``,
-    SharePoint driveItem id, parent id, filename, content hash, generation,
-    pending chunked upload checkpoint, or pending deletion flag. Also stores the
-    singleton ``_curseur_sync`` incremental ``updated_at`` watermark and
-    rolling orphan cursor.
+Collection ``onedrive_miroir`` (Architecture Rule 7 exception: keyed
+``{kind}:{id}``, no ``etag``, provenance, or DAV UID) tracks mirrored items and
+the ``_curseur_sync`` watermark/orphan cursor.
 
-Security & privacy boundaries
------------------------------
-* Strictly gated behind ``Config.MIROIR_ONEDRIVE_ACTIF`` and
-  ``Config.miroir_onedrive_configured()`` (all three
-  ``Config.MIROIR_SHAREPOINT_*_DRIVE_ID`` values non-empty).
-* Identity-verification files uploaded on contacts (under
-  ``users/*/parties/...``) and transient ``staging/...`` blobs are NEVER
-  mirrored: every Storage read validates against an explicit allowlist of
-  object path prefixes before any byte is fetched.
-* Reconciliation bank statements are mirrored ONLY when
-  ``status == "complétée"`` — draft reconciliations (``"brouillon"``) are
-  never mirrored.
-* Never logs filenames, dossier titles, client names, or dollar amounts.
+Security boundaries:
+- Gated behind ``Config.MIROIR_ONEDRIVE_ACTIF`` and configured drive IDs.
+- Storage reads allowlist-exclude ``parties/``, ``identite/``, and ``staging/``.
+- Draft reconciliations (``status != "complétée"``) are never mirrored.
+- Never logs filenames, dossier titles, client names, or amounts.
 """
 
 from __future__ import annotations
@@ -148,16 +129,8 @@ def _tasks_client():
     return tasks_v2.CloudTasksClient()
 
 
-# ── Optional asynchronous Cloud Tasks dispatch (admin/on-demand endpoint) ─────
-
-
 def enqueue_event(action: str, **payload: Any) -> bool:
-    """Enqueue an asynchronous mirror task onto Cloud Tasks.
-
-    Kept for on-demand administrative triggers; models rely on scheduled
-    incremental catch-up plus :func:`mark_deleted` tombstones rather than
-    firing per-write tasks.
-    """
+    """Enqueue an asynchronous mirror task onto Cloud Tasks."""
     if action not in _SUPPORTED_ACTIONS:
         logger.warning("miroir_onedrive: unsupported action %r ignored", action)
         return False
@@ -271,9 +244,6 @@ def _is_allowed_storage_path(path: Any, kind: str) -> bool:
     if kind == "trust_statement":
         return len(parts) == 6 and parts[2] == "fideicommis" and parts[3] == "conciliations"
     return False
-
-
-# ── Pure naming, path-length & hash helpers ──────────────────────────────────
 
 
 def _item_key(kind: str, *parts: str) -> str:
@@ -524,9 +494,6 @@ def _same_effective_name(
     return False
 
 
-# ── Per-run SharePoint session cache & Graph wrappers ────────────────────────
-
-
 class _MirrorSession:
     """In-memory per-invocation cache targeting the three SharePoint drives."""
 
@@ -703,13 +670,7 @@ class _MirrorSession:
         return DOSSIERS_ARCHIVES_DIR if status in CLOSED_DOSSIER_STATUSES else DOSSIERS_ACTIFS_DIR
 
     def ensure_dossier_root_with_outcome(self, dossier: dict[str, Any]) -> tuple[dict[str, Any], str]:
-        """Ensure ``{Actifs|Archives}/{file_number}`` inside the ``Dossiers`` library.
-
-        Moves or renames the existing folder via ``PATCH`` whenever the dossier
-        transitions between active and closed/archived status or changes ``file_number``.
-        Returns ``(drive_item, outcome)`` where *outcome* is ``created``, ``updated``,
-        or ``unchanged``.
-        """
+        """Ensure ``{Actifs|Archives}/{file_number}`` inside ``Dossiers``, moving/renaming if needed."""
         dossier_id = str(dossier.get("id") or "")
         file_number = str(dossier.get("file_number") or "").strip()
         if not dossier_id or not file_number:
@@ -805,7 +766,6 @@ class _MirrorSession:
         return od_item, ("created" if created_flag else "updated")
 
     def ensure_dossier_root(self, dossier: dict[str, Any]) -> dict[str, Any]:
-        """Ensure ``{Actifs|Archives}/{file_number}`` exists and return it."""
         od_item, _outcome = self.ensure_dossier_root_with_outcome(dossier)
         return od_item
 
@@ -1016,9 +976,6 @@ class _MirrorSession:
         return rows
 
 
-# ── Bookkeeping persistence (``onedrive_miroir``) ─────────────────────────────
-
-
 def _get_mirror_record(key: str) -> Optional[dict[str, Any]]:
     snap = db.collection(MIROIR_COLLECTION).document(key).get()
     return {**(snap.to_dict() or {}), "id": snap.id} if snap.exists else None
@@ -1064,9 +1021,6 @@ def _item_owned_by_other_mirror(
         ):
             return True
     return False
-
-
-# ── Storage download, ranged streaming & Graph upload helpers ────────────────
 
 
 def _open_verified_blob(storage_path: str, *, kind: str) -> tuple[Any, int, Any]:
@@ -1383,7 +1337,6 @@ def _sync_large_blob(
     deadline: Optional[float] = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[Optional[dict[str, Any]], str, str, Optional[str]]:
-    # 1) Resume in-progress chunked upload if metadata matches
     if record and record.get("has_pending_upload"):
         pu = record.get("pending_upload")
         if _can_resume_pending(
@@ -1430,7 +1383,6 @@ def _sync_large_blob(
     if deadline is not None and clock() >= deadline:
         return None, "deferred", "", None
 
-    # 2) Existing item at old or matching location when content/generation changed
     replace_name: Optional[str] = None
     if existing_item is not None and existing_item.get("id"):
         od_id = str(existing_item["id"])
@@ -1723,9 +1675,6 @@ def _move_or_rename_item(
         )
 
 
-# ── Dossier folder sync & delete ─────────────────────────────────────────────
-
-
 def _load_dossier_folders(dossier_id: str) -> dict[str, dict[str, Any]]:
     folders: dict[str, dict[str, Any]] = {}
     for snap in (
@@ -1796,7 +1745,6 @@ def _sync_folder_chain(
     *,
     folders_by_id: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Ensure the dossier root and every ancestor folder exist in SharePoint."""
     item, _segments = _folder_chain_segments(
         session, dossier, folder_id, folders_by_id=folders_by_id
     )
@@ -2076,9 +2024,6 @@ def _delete_dossier_internal(
     return "deleted" if deleted_any else "skipped_unmapped"
 
 
-# ── Dossier document sync & delete ───────────────────────────────────────────
-
-
 def _resolve_document_target_name(
     session: _MirrorSession,
     doc: dict[str, Any],
@@ -2232,9 +2177,6 @@ def _delete_document_internal(
     if record is not None:
         _delete_mirror_record(mirror_key)
     return "deleted" if target_id else "skipped_unmapped"
-
-
-# ── Templates (``Bibliothèque/{Gabarits|Modèles}/{FR|EN}/{category}/...``) ──
 
 
 def _sync_template_stream(
@@ -2427,9 +2369,6 @@ def _delete_template_internal(session: _MirrorSession, template_id: str) -> str:
         if rec is not None:
             _delete_mirror_record(mirror_key)
     return "deleted" if deleted_any else "skipped_unmapped"
-
-
-# ── Accounting receipts & completed reconciliations (``Cabinet`` library) ───
 
 
 def _sync_receipt_internal(
@@ -2682,9 +2621,6 @@ def _sync_reconciliation_internal(
         pending_delete=False,
     )
     return outcome
-
-
-# ── Event dispatcher & incremental cron sweep ────────────────────────────────
 
 
 _ACTION_LOG_EVENTS: dict[str, str] = {
@@ -3050,7 +2986,7 @@ def executer_rattrapage_cron(
     bootstrap_started: dict[str, Any] = cursor["bootstrap_started"]
     orphan_cursor: str = cursor["orphan_cursor"]
 
-    # 1a. Tombstoned files/receipts/templates/statements first (frees colliding names)
+    # Tombstoned files/receipts/templates/statements first to free colliding names.
     pending_deletes = [
         (snap.id, snap.to_dict() or {})
         for snap in db.collection(MIROIR_COLLECTION)
@@ -3076,7 +3012,7 @@ def executer_rattrapage_cron(
                 type(exc).__name__,
             )
 
-    # 2. Resume in-progress chunked uploads before scanning new items
+    # Resume in-progress chunked uploads before scanning new items.
     if not stats["truncated"] and not _hit_cap():
         for p_snap in (
             db.collection(MIROIR_COLLECTION)
@@ -3119,7 +3055,6 @@ def executer_rattrapage_cron(
                     type(exc).__name__,
                 )
 
-    # 3. Incremental updated_at watermark sweep across source collections
     def _coerce_ts(val: Any) -> Optional[datetime]:
         if isinstance(val, datetime):
             return _utc_datetime(val)
@@ -3276,9 +3211,8 @@ def executer_rattrapage_cron(
     _run_collection("admin_reconciliations", _make_statement_handler("admin"), bucket="statements")
     _run_collection("trust_reconciliations", _make_statement_handler("trust"), bucket="statements")
 
-    # 1b. Tombstoned folders/dossiers AFTER moved survivor documents synced out cleanly
+    # Tombstoned folders/dossiers delete only after moved survivor documents sync cleanly.
     if container_deletes and not stats["truncated"] and stats["errors"] == 0 and not _hit_cap():
-        # Folders deepest/id first, dossiers last
         container_deletes.sort(
             key=lambda pair: 1 if pair[1].get("entity_type") == "dossier" else 0
         )
@@ -3296,7 +3230,6 @@ def executer_rattrapage_cron(
                     type(exc).__name__,
                 )
 
-    # 4. Bounded rolling orphan sweep (25 rows/run, server-side document-ID cursor)
     if not stats["truncated"] and not _hit_cap():
         miroir_ref = db.collection(MIROIR_COLLECTION)
         fetch_limit = ORPHAN_SWEEP_BATCH + 2

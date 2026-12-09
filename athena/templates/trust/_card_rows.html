@@ -1,7 +1,4 @@
-{# The carte-client's rows — newest first, one page at a time (2026-11-10).
-   Rendered inside #card-rows by card.html, and alone for the pager's htmx
-   page turns. Each « Solde » is the client's balance AFTER that entry,
-   stored on the row, so the top row carries the latest one. #}
+{# Carte-client rows (newest first; Solde = client balance after that entry). #}
 {% if truncated %}
 <div class="mb-3 p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
   La carte a été tronquée : les écritures les plus récentes n'y figurent pas.

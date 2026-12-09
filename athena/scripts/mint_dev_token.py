@@ -1,16 +1,4 @@
-"""Mint a local-development MCP bearer token (Phase I).
-
-Creates a dev ``oauth_clients`` record plus an access/refresh pair and
-prints the raw access token ONCE. Hard-refuses to run in production.
-
-Run from the athena/ directory:
-
-    python -m scripts.mint_dev_token [--hours N] [--write]
-
-``--write`` adds the ``athena:write`` scope so the note-write tools can be
-exercised locally; without it the token is read-only, exactly like a
-consent flow where the « autoriser l'écriture » box was left unticked.
-"""
+"""Mint a local-development MCP bearer token (`--hours N`, `--write`; refused in prod)."""
 
 import argparse
 import os
@@ -20,16 +8,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _load_env() -> None:
-    """Load the repo-root .env — config.py resolves required env vars at
-    import time, and ``python -m scripts.X`` doesn't go through Flask's
-    dotenv loading."""
+    """Load repo-root .env because config.py resolves required vars at import time."""
     try:
         from dotenv import find_dotenv, load_dotenv
 
         load_dotenv(find_dotenv(usecwd=True))
     except ImportError:
-        # python-dotenv is optional (dev-only convenience); when it isn't
-        # installed, skip .env loading and rely on the ambient environment.
+        # python-dotenv is optional; rely on ambient environment variables.
         pass
 
 

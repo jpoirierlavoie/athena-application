@@ -1,68 +1,19 @@
-"""Invoice → note-d'honoraires context builder (Phase H.2).
+"""Invoice, credit-note, and overdue-interest-notice ``.docx`` context builder.
 
-Pure function — no Firestore, no Flask (the caller loads the invoice and
-line items). Maps a stored ``invoices/{id}`` document + its line items to:
+Pure (no Firestore, no Flask). Maps a stored invoice + line items to
+``.values`` (``facture.*`` plus catalog headers), ``.rows`` (table regions),
+and ``.conditions`` (``si_*``). Reads stored money without tax arithmetic
+(exact integer-cent summation only for disbursement subtotals and
+``W - TPS - TVQ`` on credit notes).
 
-* ``.values``     — scalar fields: ``facture.*`` (§6.2) plus the Phase H
-                    header namespaces (``destinataire.*``/``dossier.*``/
-                    ``cabinet.*``/``date.*``) resolved through the field
-                    catalog, so the note reuses the same header fields as
-                    letters and procedures;
-* ``.rows``       — ``region -> list[row dict]`` for the three tables (§6.3);
-* ``.conditions`` — ``si_*`` flags driving conditional-region removal (§5.4).
-
-Every money figure is READ from the invoice and only *formatted* — the
-builder performs no tax arithmetic (§7.2). Its only arithmetic is integer
-addition of line-item cents for the two derived disbursement subtotals
-(§6.4), which is exact.
-
-The payments (2026-11-08) join only when the caller passes them
-(:class:`InvoicePayments`; ``services/note_honoraires`` does so only for a
-template that PRINTS them, :func:`prints_payments`): the region
-``ligne_paiement`` — the provision of an imported invoice, then each
-standing encaissement imputed on the invoice, then each standing write-off
-of its remainder —, its flag ``si_paiements`` and ``facture.solde_restant``.
-Without them the context holds exactly the keys every earlier template was
-filled with, so its fingerprint
-(``services.note_honoraires.fill_fingerprint``) does not move. The balance
-arrives computed (``models.invoice.balance_of``, its one authority); the
-payment rows are read and formatted, never summed here.
-
-A write-off (« radiation », lot 3a of « Factures : retard, radiation,
-intérêts ») is a forgiveness SHOWN TO THE CLIENT — the lawyer's decision D2
-of 2026-11-11, refined by his decision 8 of 2026-11-12: a price reduction
-documented by a credit note. Each one that stands prints as a row of its
-own, source « Note de crédit <its number> » (lot 3b — « Radiation » until
-then), its amount taxes included, and brings the printed balance to zero. A
-cancelled one prints neither row, its nor its cancellation's (the caller
-passes ``models.invoice.standing_write_offs``). The row is the template's
-own ``ligne_paiement`` row, filled once more: no new part, no new field.
-
-So does the client's trust balance, ``facture.solde_fideicommis``
-(2026-11-08): given only for a template that prints it
-(:func:`prints_trust_balance`), computed by the trust model
-(``models.trust.client_book_balance``), formatted here.
-
-THE CREDIT NOTE (lot 3d — the lawyer's decision 8 of 2026-11-12): the Word
-document of one standing radiation, filled from the « actif » gabarit of
-kind « note_credit » (``services/note_credit``).
-:func:`build_credit_note_context` gives it the SAME header fields as the
-note d'honoraires (``dossier.*``, ``destinataire.*`` — the invoice's
-client —, ``cabinet.*``, ``date.*`` and their flat aliases: one resolution,
-:func:`_header_values`), its own ``nc.*`` (:data:`CREDIT_NOTE_FIELDS`) read
-from the event, and a few of the invoice's fields
-(``utils.template_fields.CREDIT_NOTE_INVOICE_FIELDS``): those the note
-d'honoraires reads from the invoice alone (:func:`_facture_values`), and
-the balance after the credit, which arrives computed
-(``models.invoice.balance_of``). No row, no condition. Its one arithmetic,
-the amount before taxes, is the exact integer subtraction W − TPS − TVQ of
-the event's own stored figures — no tax is computed here either.
+Optional ``payments`` (``InvoicePayments``) and ``trust_balance_cents`` are
+supplied only when a template prints them, keeping fill fingerprints stable for
+templates that do not. Standing write-offs render as ``Note de crédit <num>``
+payment rows (cancelled write-offs and cancellations are excluded).
 
 Declared exception to « one source per list »: :data:`PAYMENT_SOURCE_LABELS`
-words ``models.admin_ledger.VALID_METHODS`` for a CLIENT document (the
-register's « Autre » reads « Paiement » there). Its keys are that
-vocabulary exactly, pinned by ``tests/test_invoice_lifecycle.py`` — this
-pure module may not import ``models``.
+adapts ``models.admin_ledger.VALID_METHODS`` for client-facing documents
+(pinned by ``tests/test_invoice_lifecycle.py`` so this module imports no models).
 """
 
 from dataclasses import dataclass, field
@@ -97,28 +48,19 @@ from utils.template_fields import (
 _GST_SCALE = 100
 _QST_SCALE = 1000
 
-# ── Payments (2026-11-08) ──────────────────────────────────────────────────
+# ── Payments ───────────────────────────────────────────────────────────────
 PAYMENT_REGION = "ligne_paiement"
 PAYMENT_FLAG = "si_paiements"
-#: The row-scoped fields of ``ligne_paiement`` — exactly the keys of every
-#: row :func:`_payment_rows` emits (pinned by tests/test_invoice_docx.py).
+#: Row-scoped fields of ``ligne_paiement`` emitted by :func:`_payment_rows`.
 PAYMENT_ROW_FIELDS = ("p.date", "p.source", "p.montant")
-#: The invoice's live balance, as printed — on the note d'honoraires after
-#: its payment rows, on the credit note (lot 3d) after the credit.
+#: Live balance printed after payment rows on notes or after credit on credit notes.
 BALANCE_FIELD = "facture.solde_restant"
-#: The fields whose presence in a template's placeholder inventory makes
-#: the note read and print the payments (:func:`prints_payments`). The
-#: markers ``{{#ligne_paiement}}`` and ``{{?si_paiements}}`` never enter the
-#: inventory (``docx_fill.PLACEHOLDER_RE`` excludes them): the fields do.
+#: Presence of any of these triggers loading and rendering payments
+#: (:func:`prints_payments`; block markers are excluded by PLACEHOLDER_RE).
 PAYMENT_FIELDS = PAYMENT_ROW_FIELDS + (BALANCE_FIELD,)
-#: ``p.source`` of a payment drawn from trust — a fee payment's encaissement
-#: (``trust_transaction_id`` set) — and of an imported invoice's provision.
+#: ``p.source`` for trust-drawn encaissements and imported-invoice provisions.
 PAYMENT_SOURCE_TRUST = "Fidéicommis"
-#: ``p.source`` of a standing write-off of the invoice's remainder
-#: (« radiation », lot 3a): a forgiveness shown to the client (D2) as a price
-#: reduction documented by a credit note (decision 8, lot 3b) — this
-#: wording, a space, then the credit note's number (« Note de crédit
-#: 2026-NC001 »: :func:`_write_off_source`).
+#: ``p.source`` prefix for standing write-offs, followed by credit-note number.
 PAYMENT_SOURCE_CREDIT_NOTE = "Note de crédit"
 #: ``p.source`` of every other encaissement, by its ``method`` (the module
 #: docstring declares this vocabulary). A method outside it prints the
@@ -148,10 +90,8 @@ PAYMENT_SOURCE_LABELS_EN = {
 #: (:func:`prints_trust_balance`).
 TRUST_BALANCE_FIELD = "facture.solde_fideicommis"
 
-# ── The credit note (lot 3d) ───────────────────────────────────────────────
-#: The credit note's own fields — exactly the nc.* keys
-#: :func:`build_credit_note_context` emits (pinned against the guide by
-#: tests/test_gabarits_placeholders_doc.py).
+# ── Credit note ────────────────────────────────────────────────────────────
+#: ``nc.*`` keys emitted by :func:`build_credit_note_context`.
 CREDIT_NOTE_FIELDS = (
     "nc.numero",
     "nc.date",
@@ -184,15 +124,11 @@ class InvoiceContext:
 
 @dataclass(frozen=True)
 class InvoicePayments:
-    """What the note prints of the invoice's payments.
+    """Standing payments and write-offs printed on an invoice.
 
-    ``receipts`` — the STANDING encaissements imputed on the invoice
-    (``models.admin_ledger.list_invoice_receipts_strict``, kept by
-    ``receipt_stands``), oldest first; ``balance_cents`` — its live balance
-    (``models.invoice.balance_of``). The caller has checked that the two
-    agree (``models.invoice.payments_print_defect``). ``write_offs`` — its
-    STANDING write-offs (lot 3a, ``models.invoice.standing_write_offs``),
-    in stored order: never a cancelled one, never a cancellation.
+    ``receipts`` holds standing encaissements oldest-first; ``balance_cents`` is
+    the pre-verified live balance (``models.invoice.balance_of``); ``write_offs``
+    holds standing write-offs only (never cancelled entries or cancellations).
     """
 
     receipts: list[dict]
@@ -230,12 +166,9 @@ def _date_str(value, lang: str = "fr") -> str:
 
 
 def _partie_from_billing_address(billing: dict) -> dict:
-    """Synthetic partie from the invoice's ``billing_address`` snapshot (§6.6).
+    """Synthetic organization partie from the invoice's ``billing_address`` snapshot.
 
-    Used when the client partie was deleted — the invoice is the record of
-    what was billed, so its snapshot must still render. Typed as an
-    organization so ``destinataire.nom_complet`` resolves to the snapshot name
-    and the address fields feed ``destinataire.adresse_complete``.
+    Fallback when the client partie was deleted so document generation never fails.
     """
     billing = billing or {}
     return {
@@ -254,7 +187,7 @@ def _partie_from_billing_address(billing: dict) -> dict:
 def _facture_values(
     invoice: dict, line_items: list[dict], *, lang: str = "fr"
 ) -> dict[str, str]:
-    """The ``facture.*`` scalar fields (§6.2). All figures read, not computed."""
+    """Build ``facture.*`` scalar fields from stored invoice values (no tax math)."""
     is_en = normalize_lang(lang) == "en"
     fmt_cents = format_cents_en if is_en else format_cents_fr
     fmt_cents_parens = format_cents_en_parens if is_en else format_cents_fr_parens
@@ -266,7 +199,7 @@ def _facture_values(
     taxable = [e for e in expenses if e.get("taxable", True)]
     non_taxable = [e for e in expenses if not e.get("taxable", True)]
 
-    # Derived subtotals — exact integer-cent addition (§6.4).
+    # Derived subtotals — exact integer-cent addition.
     st_tx = sum(int(e.get("amount", 0) or 0) for e in taxable)
     st_ntx = sum(int(e.get("amount", 0) or 0) for e in non_taxable)
 
@@ -344,7 +277,7 @@ def _payment_source(receipt: dict, *, lang: str = "fr") -> str:
 
 
 def _write_off_source(write_off: dict, *, lang: str = "fr") -> str:
-    """« Note de crédit 2026-NC001 » / « Credit note 2026-NC001 »."""
+    """Format ``« Note de crédit <num> »`` / ``« Credit note <num> »``."""
     prefix = (
         PAYMENT_SOURCE_CREDIT_NOTE_EN
         if normalize_lang(lang) == "en"
@@ -360,19 +293,10 @@ def _payment_rows(
     *,
     lang: str = "fr",
 ) -> list[dict[str, str]]:
-    """The ``ligne_paiement`` rows, oldest first.
+    """Build ``ligne_paiement`` rows, oldest first.
 
-    First the provision of an imported invoice (``retainer_applied``, the
-    « Avances en fidéicommis » deducted when it was issued — dated the
-    invoice's date, drawn from trust), so that the region REPLACES the
-    Avances line and TOTAL APRÈS TAXES less the rows gives the balance;
-    then each standing encaissement, in the caller's ``(date, sequence)``
-    order; then each standing write-off (lot 3a), « Note de crédit <its
-    number> » (lot 3b), its amount
-    taxes included, dated the day it was recorded — it wrote off what the
-    encaissements left. The sort is stable on the calendar day: the
-    provision stays first on its day, the register's order holds within a
-    day, and a write-off follows the encaissements of its day. Dates are the
+    Orders imported-invoice provision (``retainer_applied``), standing
+    encaissements, and standing write-offs (``Note de crédit <num>``) stably by
     UTC calendar day (date-only values at UTC midnight, never ``to_mtl``).
     """
     is_en = normalize_lang(lang) == "en"
@@ -415,16 +339,11 @@ def _header_values(
     today: date,
     lang: str = "fr",
 ) -> dict[str, str]:
-    """The header fields of a document an invoice fills — the note
-    d'honoraires and, since lot 3d, the credit note: ONE resolution.
+    """Resolve shared document headers via the template field catalog.
 
-    ``destinataire`` is the client partie; when ``None`` (partie deleted) the
-    billing_address snapshot is used so generation never fails (§6.6). Header
-    namespaces via the Phase H catalog — both CANONICAL names and the flat
-    ALIASES the procedures/letters gabarits use, so a note template can use
-    the identical placeholders ({{numero_dossier}} as well as
-    {{dossier.numero_cour}}). Resolving the whole set is cheap and pure;
-    unused fields are ignored by the fill engine.
+    Uses ``billing_address`` fallback if ``destinataire`` is ``None``, resolving
+    both canonical names and flat aliases so notes, credit notes, and letters
+    share one resolution path.
     """
     dest = destinataire or _partie_from_billing_address(invoice.get("billing_address") or {})
     return resolve_values(
@@ -451,14 +370,10 @@ def build_invoice_context(
     trust_balance_cents: Optional[int] = None,
     lang: str = "fr",
 ) -> InvoiceContext:
-    """Build the note-d'honoraires context from a stored invoice (§6).
+    """Build the note-d'honoraires context from a stored invoice.
 
-    ``destinataire`` is the client partie (:func:`_header_values`). Header
-    fields are resolved through the Phase H catalog by canonical name.
-    ``payments`` adds the payment region, its flag and
-    ``facture.solde_restant``; ``trust_balance_cents`` adds
-    ``facture.solde_fideicommis`` (module docstring). Left ``None``, each
-    leaves the context exactly as it was before it.
+    Optional ``payments`` and ``trust_balance_cents`` populate payment rows and
+    trust balance when present; omitting them leaves earlier contexts untouched.
     """
     is_en = normalize_lang(lang) == "en"
     fmt_cents = format_cents_en if is_en else format_cents_fr
@@ -466,9 +381,7 @@ def build_invoice_context(
                             dossier=dossier, today=today, lang=lang)
     values.update(_facture_values(invoice, line_items, lang=lang))
 
-    # Hourly rate: prefer the uniform billed rate; when the line items are
-    # mixed or rateless, fall back to the dossier's configured rate so the
-    # note still shows a rate (§6.2).
+    # Fall back to dossier hourly rate when billed items have mixed/no rates.
     if not values.get("facture.taux_horaire") and dossier and dossier.get("hourly_rate"):
         values["facture.taux_horaire"] = fmt_cents(int(dossier["hourly_rate"]))
 
@@ -500,20 +413,11 @@ def build_credit_note_context(
     balance_cents: int,
     lang: str = "fr",
 ) -> InvoiceContext:
-    """Build the credit note's context (lot 3d, module docstring) for one
-    radiation *write_off* of *invoice* — an event the model validated
-    (``models.invoice.write_off_events``), standing.
+    """Build the credit note context for one standing *write_off* of *invoice*.
 
-    The header fields of the note d'honoraires (:func:`_header_values`);
-    the credit note's own :data:`CREDIT_NOTE_FIELDS` — its number, its date
-    (the radiation's, a date-only value: its UTC calendar day, never
-    ``to_mtl``), its reason as recorded ('' prints nothing), the amount
-    before taxes (W − TPS − TVQ), the TPS and the TVQ it carries (0 when the
-    radiation claims none) and its total W, taxes included —; and the
-    invoice's ``CREDIT_NOTE_INVOICE_FIELDS``: those read from the invoice
-    alone by :func:`_facture_values`, never restated, and *balance_cents*,
-    its balance after the credit (``models.invoice.balance_of``). No row and
-    no condition: the note d'honoraires' tables are not the credit note's.
+    Resolves shared headers, ``CREDIT_NOTE_INVOICE_FIELDS``, *balance_cents*
+    after credit, and ``CREDIT_NOTE_FIELDS`` (date-only UTC day, exact
+    ``W - TPS - TVQ`` pre-tax amount). No table rows or conditions.
     """
     is_en = normalize_lang(lang) == "en"
     fmt_cents = format_cents_en if is_en else format_cents_fr
@@ -549,9 +453,7 @@ def build_interest_notice_context(
     balance_cents: int,
     lang: str = "fr",
 ) -> InvoiceContext:
-    """Build the overdue interest notice's context (lot 4a) for one standing
-    ``avis_interets`` event of *invoice*.
-    """
+    """Build the overdue interest notice context for one standing ``avis_interets`` event."""
     is_en = normalize_lang(lang) == "en"
     fmt_cents = format_cents_en if is_en else format_cents_fr
     fmt_rate = format_rate_en if is_en else format_rate_fr

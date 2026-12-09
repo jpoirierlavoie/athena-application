@@ -1,23 +1,7 @@
-"""A reconciliation's bank statement — the web side, both registers (2026-11-10).
+"""Reconciliation bank statement web handlers for both registers.
 
-Each register's blueprint (``routes/trust.py``, ``routes/admin_ledger.py``)
-serves the same four URLs under its own prefix, each a one-line call here:
-
-* ``POST …/conciliations/<id>/releve/televersement`` — open the upload
-  (JSON ``{name, size}``): 200 ``{url, objet}``, else the refusal;
-* ``POST …/conciliations/<id>/releve`` — attach the uploaded object
-  (JSON ``{objet}``): 200 ``{ok, suivant}``, else the refusal;
-* ``POST …/conciliations/<id>/releve/retirer`` — a brouillon's « Retirer »
-  (a form): back to the worksheet, its outcome a closed code — a notice in
-  ``?releve=`` (``retire``, ``aucun``), an error in ``?releve_erreur=``;
-* ``GET …/conciliations/<id>/releve`` — « Consulter »: a 302 to a
-  15-minute signed URL, minted on the click, never embedded in a page.
-
-Every rule is ``models/releve_conciliation``'s; this module only maps its
-closed outcome codes to answers. The JSON endpoints carry the CSRF token in
-the ``X-CSRFToken`` header (the blueprints are never exempted), as the
-proofs of identity do (``routes/parties``). Not a blueprint: no route of
-its own, so no prefix or exemption to keep in step.
+Shared by ``routes/trust.py`` and ``routes/admin_ledger.py`` (CSRF-protected;
+JSON endpoints carry ``X-CSRFToken``). Rules stay in ``models/releve_conciliation``.
 """
 
 from __future__ import annotations
@@ -36,7 +20,6 @@ from utils import storage_identity
 from utils.format_fr import format_date_fr
 from utils.logging_setup import log_unexpected, sanitize_log_value
 
-#: register → the blueprint whose endpoints serve it.
 BLUEPRINTS = {rc.TRUST: "trust", rc.ADMIN: "admin_ledger"}
 _JSON_STATUS = {
     rc.CODE_FORME: 400,
@@ -47,12 +30,9 @@ _JSON_STATUS = {
 _RETRY_SECONDS = 2
 _FALLBACK = "Opération refusée."
 
-#: The closed ``?releve=`` codes the worksheet shows — any other shows
-#: nothing (a hand-made link never reaches the page as text).
+# Closed query-string notice/error maps so tampered parameters never echo to UI.
 NOTICES = {
     "retire": "Le relevé a été retiré.",
-    # A neutral notice, never an alert: a double tap on « Retirer » lands
-    # here after the first one worked (the review of 2026-11-10).
     "aucun": rc.NOTHING_TO_REMOVE,
 }
 ERRORS = {
@@ -93,17 +73,13 @@ def _size_label(size: object) -> str:
 
 
 def _attached_day(value: object) -> str:
-    """« 10 novembre 2026 » — the attachment's Montréal day (Rule 5: an
-    instant); ``""`` when the stored value is not one."""
+    """Format attachment timestamp in Montréal date (Architecture Rule 5)."""
     if not isinstance(value, datetime):
         return ""
     return format_date_fr(to_mtl(value).date())
 
 
 def worksheet_view(register: str, rec: dict) -> dict:
-    """What ``components/_releve_conciliation.html`` renders for *rec*: its
-    state (from the model's predicates), the closed notice or error the
-    query string names, and the URLs — the script's in ``config``."""
     rec_id = rec.get("id") or ""
     joint = rc.has_statement(rec)
     return {
@@ -134,8 +110,7 @@ def worksheet_view(register: str, rec: dict) -> dict:
                 rec_id=rec_id),
             "suivant": _worksheet(register, rec_id),
             "incertain": rc.FILING_UNCERTAIN,
-            # A completed reconciliation's catch-up FREEZES what it
-            # attaches: the script asks « Joindre et figer » first.
+            # Completed reconciliations freeze whatever statement gets attached.
             "figer": rc.statement_missing(rec),
         },
     }
@@ -147,13 +122,9 @@ def _payload() -> dict:
 
 
 def _json_refusal(outcome: rc.Outcome) -> Response:
-    """A JSON endpoint's answer to a non-success code — the model's French
-    sentence, the code's status."""
     body = {"erreur": " ".join(outcome.errors) or _FALLBACK}
     if outcome.code == rc.CODE_INCERTAIN:
-        # Both objects were KEPT: one more finalization — idempotent through
-        # the reserved id and the create-only copy — settles it only when
-        # the store answers.
+        # Both objects kept so one retry can idempotently settle once the store answers.
         body["incertain"] = True
     resp = jsonify(body)
     resp.status_code = _JSON_STATUS.get(outcome.code, 500)
@@ -170,17 +141,12 @@ def _request_uid() -> tuple[Optional[str], Optional[Response]]:
 
 
 def session(register: str, rec_id: str) -> Response:
-    """Open the browser's DIRECT upload of the statement. 200
-    ``{url, objet}`` — ``url`` a write capability, handed to the uploading
-    script only, never logged —; 422 a refusal; 503 a store failure or a uid
-    that cannot name a Storage prefix."""
+    """Open direct GCS resumable upload URL (never logged)."""
     payload = _payload()
     user_id, refused = _request_uid()
     if refused is not None:
         return refused
-    # The session's CORS origin is the PAGE's; in production TLS ends
-    # upstream and request.scheme reads « http » — https is FORCED there
-    # (the rule of routes/documents and routes/parties).
+    # Force https in production where TLS terminates upstream so CORS origin matches.
     scheme = "https" if Config.ENV == "production" else (request.scheme or "http")
     name = payload.get("name")
     outcome = rc.open_statement_upload(
@@ -193,11 +159,7 @@ def session(register: str, rec_id: str) -> Response:
 
 
 def finalize(register: str, rec_id: str) -> Response:
-    """Attach the uploaded staging object. 200 ``{ok, suivant}`` when the
-    statement is attached — by this call or already (a replay); 400 a
-    staging name that is not the module's shape; 422 a refusal; 503 a
-    store failure, or ``incertain`` (``"incertain": true`` and
-    ``Retry-After``: the script re-posts once)."""
+    """Attach the staged statement object to the reconciliation."""
     payload = _payload()
     user_id, refused = _request_uid()
     if refused is not None:
@@ -211,8 +173,7 @@ def finalize(register: str, rec_id: str) -> Response:
 
 
 def remove(register: str, rec_id: str) -> Response:
-    """« Retirer » — a brouillon's statement; back to the worksheet, the
-    outcome a closed code (Rule 8: ``redirect_after_post``)."""
+    """Remove a draft reconciliation's statement (Architecture Rule 8)."""
     outcome = rc.remove_statement(register, rec_id)
     if outcome.code == rc.CODE_RETIRE:
         return redirect_after_post(_worksheet(register, rec_id, releve="retire"))
@@ -229,8 +190,7 @@ def remove(register: str, rec_id: str) -> Response:
 
 
 def consult(register: str, rec_id: str) -> Response:
-    """« Consulter » — a 302 to the signed URL; every failure lands back on
-    the worksheet with its own French sentence, logged (ids only)."""
+    """Redirect 302 to a short-lived signed Storage URL."""
     ids = {"register": register, "reconciliation_id": sanitize_log_value(rec_id)}
     try:
         rec = rc.get_reconciliation_strict(register, rec_id)
@@ -253,8 +213,7 @@ def consult(register: str, rec_id: str) -> Response:
                        exc_info=False, **ids)
         return redirect(_worksheet(register, rec_id, releve_erreur="fichier"))
     except Exception as exc:
-        # The reload or the signing: their text can name the object — the
-        # class only, never a traceback.
+        # Log class name only so object names cannot reach logs.
         log_unexpected("reconciliation statement: signing failed",
                        exc_info=False, error_type=type(exc).__name__, **ids)
         return redirect(_worksheet(register, rec_id, releve_erreur="consultation"))
@@ -262,14 +221,9 @@ def consult(register: str, rec_id: str) -> Response:
 
 
 def missing_count(recs: list) -> int:
-    """How many of *recs* are completed without their statement — the
-    « Relevés manquants » banner (one authority: ``rc.statement_missing``)."""
     return sum(1 for r in recs if rc.statement_missing(r))
 
 
-#: The reconciliations list's ``?releve=`` filter (Security Rules: a
-#: query-string filter is checked against its vocabulary; any other value
-#: is no filter).
 VALID_RELEVE_FILTERS = ("", "manquant")
 
 

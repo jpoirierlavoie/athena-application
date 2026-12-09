@@ -6,9 +6,7 @@
      x-data="{ deleteOpen: false, moveOpen: false, zoom: 1 }">
 
   {# ── Back + actions ──────────────────────────────────────── #}
-  {# On mobile (375 px) the four action buttons + back link don't fit on a
-     single row, so we stack: back link on top, actions wrapping below.
-     On `sm:` and up they sit side-by-side as before. #}
+  {# Stack back link above wrapping actions on 375 px; side-by-side from sm:. #}
   <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-6">
     <a href="{{ return_to or url_for('documents.document_list', dossier_id=document.dossier_id, folder_id=document.folder_id or '') }}"
        class="inline-flex items-center justify-center min-h-[44px] min-w-[44px] p-2.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 self-start"
@@ -82,10 +80,7 @@
                 title="Régime de protection — il commande ce qui peut être transmis">
             {{ prot.get(niv, ('','Non déterminé'))[1] }}
           </span>
-          {#- Lot 2A (T8) : le niveau d'une COPIE est repris de l'original, pas
-              qualifié — rien ne le dirait sinon (la carte d'analyse ne
-              s'affiche qu'avec une sous-nature). Il tombe quand le juriste
-              qualifie la copie. #}
+          {#- Niveau repris de l'original tant que la copie n'est pas qualifiée. #}
           {%- if (document.analyse or {}).declenche_par == 'copie' %}
           <span class="text-xs text-gray-400" title="Niveau repris du document d'origine (copie) — présumé : à vérifier en qualifiant la copie (Modifier)">repris de l'original</span>
           {%- endif %}
@@ -127,11 +122,7 @@
     <div role="alert" class="text-red-600 text-sm mb-4 wrap-anywhere">{{ erreur }}</div>
     {% endif %}
 
-    {#- D15 (lot 2A) : une catégorie que Claude a posée HORS analyse reste
-        PRÉSUMÉE tant que le juriste ne l'a pas confirmée — ou changée au
-        formulaire, ce qui en fait aussi sa détermination. Le bouton porte
-        l'etag de la version affichée : confirmer, c'est dire « j'ai vu
-        CETTE version ». #}
+    {#- Catégorie posée par Claude hors analyse : reste présumée jusqu'à confirmation (etag vérifié). #}
     {% if document.category_source == 'mcp' %}
     {% from "components/_edit_conflict.html" import etag_field %}
     <div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-800">
@@ -152,8 +143,7 @@
     {% endif %}
     {% include "documents/_analyse.html" %}
 
-  {# Provenance du portail — champs DISTINCTS depuis le 2026-08-27.
-     Elle squattait `description`, le seul champ libre offert au juriste. #}
+  {# Provenance portail (champs distincts des notes internes). #}
   {% if document.portail_invitation_id or document.portail_sha512 %}
   <div class="bg-white rounded-xl border border-gray-200 p-4 mb-4">
     <dl class="grid grid-cols-1 gap-2 text-xs">
@@ -183,9 +173,7 @@
 
   {# Description & tags #}
     {% if document.genere_depuis %}
-    {# Provenance MACHINE — ni le texte du juriste, ni celui du modèle.
-       Elle squattait `description` jusqu'au 2026-08-31, où ce champ a été
-       retiré : un document porte deux textes, pas trois. #}
+    {# Provenance machine (distincte des notes internes). #}
     <div class="mb-4">
       <p class="text-xs text-gray-400 mb-1">Provenance</p>
       <p class="text-sm text-gray-700">{{ document.genere_depuis }}</p>
@@ -218,19 +206,10 @@
     </div>
   </div>
 
-  {# ── Preview area ── la carte se rend toujours ; les branches inline
-     exigent EN PLUS l'URL signé (routes/documents.py ne le mint que pour
-     les types prévisualisables), donc ZIP/.eml/.msg — et tout échec de
-     signature — tombent sur le repli Télécharger. #}
+  {# Aperçu inline disponible uniquement avec une URL signée pour les types supportés. #}
   <div class="bg-white rounded-xl border border-gray-200 overflow-hidden mb-4">
     {% if document.file_type == 'application/pdf' and signed_url %}
-    {# ⚠ Un <iframe> ne rend PAS un PDF sur téléphone : ni iOS Safari ni
-       Chrome Android ne le font, et le cadre reste blanc — sans erreur, sans
-       repli (le contenu d'un <iframe> ne s'affiche que si l'élément lui-même
-       n'est pas supporté, ce qui n'est jamais le cas). Ce lien est donc le
-       SEUL chemin qui marche sur un téléphone, et il est visible partout
-       plutôt que caché derrière une variante responsive : l'artefact compilé
-       n'en contient aucune. #}
+    {# Lien externe requis sur mobile où les <iframe> PDF restent blancs. #}
     <div class="p-3 border-b border-gray-100">
       <a href="{{ signed_url }}" target="_blank" rel="noopener"
          class="text-sm text-indigo-600">Ouvrir le PDF dans un nouvel onglet</a>
@@ -264,9 +243,7 @@
           Réinitialiser
         </button>
       </div>
-      {# bg-paper scheme-light : une feuille blanche dans TOUS les thèmes — un
-         scan PNG transparent à l'encre foncée disparaîtrait sur un fond
-         sombre, et une image de l'utilisateur ne s'inverse jamais. #}
+      {# bg-paper scheme-light garde un fond blanc pour les scans transparents quel que soit le thème. #}
       <div class="overflow-auto max-h-[80vh] border border-gray-100 rounded-lg bg-paper scheme-light p-2">
         <img :style="'transform: scale(' + zoom + '); transform-origin: top left;'"
              src="{{ signed_url }}"
@@ -298,10 +275,7 @@
       <form method="post"
             action="{{ url_for('documents.document_move', document_id=document.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        {#- Déplacer, c'est reclasser CETTE version (plan, règle 11) : le
-            connecteur reclasse désormais un document (update_document,
-            move_documents), et une fiche restée ouverte ne doit pas le
-            renvoyer, en silence, là où elle l'avait vu. #}
+        {#- Concurrence optimiste sur le déplacement du document. #}
         {% from "components/_edit_conflict.html" import etag_field %}
         {{ etag_field(document) }}
         <div class="p-6">

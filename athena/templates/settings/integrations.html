@@ -2,9 +2,7 @@
 {% block title %}Intégrations — Pallas Athena{% endblock %}
 
 {% block content %}
-{# POST + redirection, jamais htmx : `/parametres` n'est sous aucun préfixe
-   exempté d'App Check, et un fragment d'erreur en 4xx ne paraîtrait jamais
-   (htmx n'échange que les 2xx). Aucun attribut hx-*, aucun script. #}
+{# POST + redirection sans HTMX (aucun script). #}
 <div class="max-w-2xl mx-auto px-4 py-6">
 
   <h1 class="text-lg font-semibold text-gray-900 mb-6">Paramètres</h1>
@@ -28,9 +26,7 @@
   {% endif %}
 
   {% if not lisible %}
-  {# Le bouton est désactivé ET le POST refuse côté serveur : un bouton
-     désactivé n'est pas une garde, les outils de développement le
-     réactivent. #}
+  {# Bouton désactivé + refus côté serveur (store illisible). #}
   <div class="bg-amber-50 border border-amber-200 rounded-xl p-4 mb-6">
     <p class="text-sm text-amber-800">
       Les valeurs affichées viennent du <strong>déploiement</strong> : le

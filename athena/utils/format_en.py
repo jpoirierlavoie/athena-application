@@ -1,7 +1,7 @@
 """English-language formatting helpers for bilingual `.docx` generation.
 
 Pure — no Firestore, no Flask, no models — matching :mod:`utils.format_fr`
-for English-language templates and billing notices (Lot D, feature 1i).
+for English-language templates and billing notices.
 """
 
 from datetime import date, datetime
@@ -19,7 +19,7 @@ WEEKDAYS_EN = (
 
 
 def format_date_en(value: date) -> str:
-    """Format a date in North-American English long form (``November 24, 2026``)."""
+    """Format a date in North-American English long form (``Month D, YYYY``)."""
     return f"{_ENGLISH_MONTHS[value.month - 1]} {value.day}, {value.year}"
 
 

@@ -149,8 +149,7 @@ def register() -> tuple[Response, int]:
             ),
             400,
         )
-    # The single check that makes open DCR harmless (D-2): only Claude's
-    # callback URLs (and localhost outside production) may register.
+    # Allowlist check neutralizing open DCR: Claude callback URLs (and localhost outside prod).
     if not all(redirect_uri_allowed(u) for u in redirect_uris):
         return (
             jsonify(
@@ -320,9 +319,7 @@ def authorize() -> Any:
     except _RedirectError as exc:
         redirect_uri = _param(request.args, "redirect_uri")
         return _redirect_with_error(redirect_uri, exc, _param(request.args, "state"))
-    # What the screen describes is ASSEMBLED from the disclosure registry
-    # (mcp/disclosure.py) — the same source INSTRUCTIONS come from — so the
-    # page the lawyer reads cannot drift from the families actually granted.
+    # Consent screen content derives from mcp/disclosure so UI matches granted scopes.
     return render_template(
         "mcp/consent.html",
         error_message=None,
@@ -352,10 +349,7 @@ def authorize_decision() -> Any:
             params["redirect_uri"], _RedirectError("access_denied"), params["state"]
         )
 
-    # The ONLY path to a write grant — the accounting tools included since
-    # 2026-10-05: an explicit tick on the screen the user just read. Absent
-    # field → read only (fail closed), which is also what an early submit
-    # before Alpine boots produces.
+    # Grant write scope only on explicit consent checkbox (fail closed on absent/early submit).
     granted_scope = params["scope"]
     if request.form.get("grant_write") == "on":
         granted_scope = f"{granted_scope} {SCOPE_WRITE}"

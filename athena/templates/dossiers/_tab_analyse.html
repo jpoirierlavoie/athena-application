@@ -1,9 +1,4 @@
-{# Tab: Analyse — the dossier's single « Théorie de la cause » note.
-   Empty state: an idempotent init button (POST, HTMX) seeds the 8-block
-   template. Populated: the note rendered as Markdown (.note-content — the
-   compiled-CSS class notes/detail.html uses; NEVER apply the markdown
-   filter twice). The note is hidden from the Notes views on purpose; it
-   syncs to DavX5 as a dateless VJOURNAL (a jtx Board *Note*). #}
+{# Tab: Analyse — single « Théorie de la cause » note (.note-content; never apply markdown twice; dateless VJOURNAL in DavX5). #}
 {% if errors %}
 <div class="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg">
   {% for error in errors %}
@@ -17,8 +12,7 @@
   <div class="flex items-center justify-between mb-3">
     <h3 class="text-sm font-semibold text-gray-900">{{ analyse_note.title }}</h3>
     <div class="flex items-center gap-3">
-      {# POST navigateur ordinaire depuis le fragment HTMX : la réponse est
-         une pièce jointe .docx, la page du dossier reste en place. #}
+      {# POST navigateur vers .docx en pièce jointe ; la page du dossier reste en place. #}
       <form method="post" action="{{ url_for('notes.note_gabarit_docx', note_id=analyse_note.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button type="submit"

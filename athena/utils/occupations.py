@@ -1,4 +1,4 @@
-"""A natural person's occupation — the ONE vocabulary (2026-10-30).
+"""Pure vocabulary for a natural person's occupation.
 
 The *Règlement sur la comptabilité et les normes d'exercice professionnel
 des avocats* (RLRQ, c. B-1, r. 5, art. 14 al. 1 (1) d)) requires the lawyer

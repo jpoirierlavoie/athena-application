@@ -1,4 +1,4 @@
-{# Confirmation ou report confirmé d'un rendez-vous Teams (portail Lot 2). #}
+{# Confirmation ou report confirmé d'un rendez-vous Teams (portail). #}
 {% extends "reception/_courriel_cadre.html" %}
 {% set _en = (lang is defined and lang == 'en') %}
 {% block email_kicker %}{{ 'Appointment confirmed' if _en else 'Rendez-vous confirmé' }}{% endblock %}

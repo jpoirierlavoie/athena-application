@@ -1,9 +1,4 @@
-{# Les suggestions d'un champ de contrepartie (routes/_helpers
-   .counterparty_suggestions, lot 6 du 2026-11-11) : chaque rang est un
-   bouton de 44 px qui porte le nom à inscrire et, pour un fournisseur ou un
-   professionnel, sa catégorie de dépense habituelle. Le nom aussi sur le
-   <li> : une page rendue avant ce lot le lit là. Une lecture en échec dit
-   « indisponibles », jamais « aucun ». #}
+{# Suggestions de contrepartie (routes/_helpers.counterparty_suggestions) ; lecture en échec = « indisponibles ». #}
 {% if unavailable %}
 <p class="px-3 py-3 text-sm text-gray-500">Suggestions indisponibles — saisissez le nom.</p>
 {% elif rows %}

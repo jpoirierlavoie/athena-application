@@ -1,11 +1,4 @@
-{# The three ventilation inputs — the CONTENT of #ventilation-fields, rendered
-   at form load and re-rendered by GET /administration/ventilation (the
-   « Ventiler depuis le montant » button) with values prefilled by the ONE
-   Python implementation of the gross split (extract_taxes_from_gross — no JS
-   re-derivation of the rounding). The fields stay editable: real receipts
-   carry tips, exempt items and partial TPS. Blank fields mean « re-default »
-   (net = montant, taxes 0 — aucune CTI/RTI réclamée).
-   Context: net_amount / gst_amount / qst_amount, cents ints or None. #}
+{# Contenu de #ventilation-fields (prérempli par extract_taxes_from_gross) ; champs vides = aucune CTI/RTI réclamée. #}
 <div class="grid grid-cols-3 gap-4">
   <div>
     <label class="block text-sm font-medium text-gray-700 mb-1">Net</label>

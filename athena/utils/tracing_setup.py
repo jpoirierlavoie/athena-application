@@ -715,7 +715,7 @@ def firestore_span(
     """Wrap a Firestore call in a span with standardized attributes.
 
     Use sparingly — only on hot paths or where the call is the canonical
-    next step in a DAV request.  See ``OBSERVABILITY.md`` for the
+    next operation in a DAV request.  See ``OBSERVABILITY.md`` for the
     standard attribute set.
     """
     attrs: dict[str, Any] = {

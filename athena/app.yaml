@@ -1,52 +1,23 @@
 runtime: python313
 instance_class: F2
 automatic_scaling:
-  # min_instances: 0 — an instance stops after about 15 idle minutes, and
-  # the first request after that waits while a new one starts (about 8 s
-  # measured in November 2026, when two gunicorn workers booted together:
-  # Flask, firebase_admin and OTel imports, the secrets, the Firestore
-  # clients). Until
-  # 2026-11-12 the crons, every 10 to 15 minutes, kept one instance up
-  # around the clock, so this saved nothing; they now run from 9 h to
-  # 17 h only (cron.yaml): warm during office hours, asleep outside them
-  # but for real use. min_instances: 1
-  # removes cold starts at the cost of one always-on F2 instance
-  # (DEPLOYMENT.md §3).
+  # min_instances: 0 sleeps idle instances outside office-hour crons (~8 s cold start); use 1 to keep warm.
   min_instances: 0
   max_instances: 2
-  # 0.9 since 2026-11-12 (0.65 before; the lawyer's choice): a second
-  # instance starts later. It is billed at least 15 minutes and is ready
-  # only after a start, usually once the heavy request that triggered it
-  # (Finances, a PDF) has finished — a saving, never a speed-up. Measure
-  # it by the request log's pendingTime and instance count.
+  # Delay spinning up a second instance (15-min minimum billing) for burst requests.
   target_cpu_utilization: 0.9
-  # Option 2A: keep concurrency to 5 (matches gunicorn --threads 5) and hold
-  # bursts in App Engine's pending queue for 5–10s instead of spinning up a
-  # second instance immediately. max_instances: 2 remains as an emergency cap.
+  # Match gunicorn --threads 5; queue bursts 5-10s before scaling (emergency cap: 2).
   max_concurrent_requests: 5
   min_pending_latency: 5.0s
   max_pending_latency: 10.0s
 
 service_account: athena-pallas@appspot.gserviceaccount.com
 
-# Ask App Engine to send /_ah/warmup to an instance it starts AHEAD of
-# traffic — a deploy, a second instance (handled in main.py: both
-# Firestore channels, the Firebase modules, the first templates). It is
-# never sent when the service wakes from zero: the first request itself
-# then waits for the start.
+# Pre-warms new scaled/deployed instances via /_ah/warmup (not sent on wake-from-zero).
 inbound_services:
   - warmup
 
-# Explicit worker/thread/timeout sizing: gunicorn's defaults (1 sync worker,
-# 30 s timeout) cap the whole app at ~2 concurrent requests across instances
-# and SIGKILL slow DAV/dashboard requests. Threads overlap Firestore I/O.
-# ONE worker × 8 threads since 2026-11-12 (2 × 4 before): the same 8
-# concurrent requests, one copy of the app to start on F2's CPU share —
-# two used to boot together, most of an instance's ~8 s start —, about
-# half the memory, and every per-process cache (rate limits, Réception
-# badge, bearer tokens, App Check keys) shared by all requests; the
-# warmup reaches the only worker. If that process dies, the requests in
-# flight fail and gunicorn starts it again.
+# Single worker + threads overlaps Firestore I/O while sharing per-process caches and limiting cold-start memory.
 entrypoint: gunicorn -b :$PORT --workers 1 --threads 5 --timeout 60 --graceful-timeout 30 main:app
 
 env_variables:
@@ -55,13 +26,9 @@ env_variables:
   FIREBASE_APP_ID: "1:1073430388324:web:6d60d0d67d74ce1b730971"
   FIREBASE_STORAGE_BUCKET: "athena-pallas.firebasestorage.app"
   AUTHORIZED_USER_EMAIL: "jason@poirierlavoie.ca"
-  # Firm identity — compliance signer (prefixed "Me " if absent), invoice
-  # header, and the budget-PDF footer (public coordinates — not secrets).
-  # GST_NUMBER/QST_NUMBER stay unset until invoicing needs them.
+  # Firm defaults (public coordinates; GST/QST stay unset until invoicing needs them).
   FIRM_NAME: "Me Jason Poirier Lavoie"
-  # Support channel shown to a stuck portal client (invitation email + portal
-  # footer) — a client who exhausts the resend cap gets no distinct message
-  # (anti-enumeration), so a reachable number is the fallback that matters.
+  # Fallback support number shown in portal footer/emails (anti-enumeration errors give no detail).
   FIRM_PHONE: "(514) 737-2525"
   FIRM_STREET: "4970, chemin de la Côte-des-Neiges"
   FIRM_UNIT: "suite 9"
@@ -71,85 +38,33 @@ env_variables:
   FIRM_FAX: "(514) 737-6565"
   RECAPTCHA_ENTERPRISE_SITE_KEY: "6LeR9Y0sAAAAAJhkKWa_wYdbproZUQFjEO7FkfEb"
   REQUIRE_MFA: "true"
-  # MCP connector (Phase I): MCP_CANONICAL_ORIGIN defaults to
-  # https://athena.poirierlavoie.ca in config.py. There is NO kill switch
-  # any more — MCP_ENABLED, MCP_WRITE_ENABLED and MCP_COMPTABILITE_ENABLED
-  # were removed on 2026-10-05 (the lawyer's decision). To stop the
-  # connector, revoke every token: python -m scripts.revoke_mcp_tokens.
-  # Cloud Trace resource labels (instance, zone, service). Since OTel SDK
-  # 1.42 (PR #5145) resource detectors are loaded ONLY when this is set —
-  # Google's migration guide still claims the GCP detector is picked up
-  # automatically, which is FALSE on 1.42+, and the failure is silent (no
-  # GCP labels, no error). Unset here until 2026-07-30, so traces carried
-  # no GCP resource attributes at all.
+  # MCP_CANONICAL_ORIGIN defaults to https://athena.poirierlavoie.ca (config.py); to disable, revoke via scripts.revoke_mcp_tokens.
+  # Required on OTel SDK 1.42+ for GCP Cloud Trace resource labels (fails silently if unset).
   OTEL_EXPERIMENTAL_RESOURCE_DETECTORS: "gcp"
-  # OTLP export deadline, in SECONDS (the SDK reads this one directly, unlike
-  # OTEL_EXPORTER_OTLP_PROTOCOL which only applies under `opentelemetry-
-  # instrument`). The default is 10 s and the exporter retries up to 6 times
-  # with exponential backoff, so a telemetry.googleapis.com outage could hold
-  # the batch thread well past gunicorn's 30 s --graceful-timeout during a
-  # shutdown — App Engine would SIGKILL the instance mid-flush. Tracing is
-  # best-effort; serving is not.
+  # Cap OTLP flush below gunicorn's 30s graceful-timeout so telemetry outages don't trigger SIGKILL.
   OTEL_EXPORTER_OTLP_TIMEOUT: "5"
-  # Microsoft Graph — outbound email (portail client L1; reused by phase J).
-  # Non-secret identifiers; GRAPH_CLIENT_SECRET comes from Secret Manager
-  # (graph-client-secret). MAIN SERVICE ONLY — never in portail.yaml.
+  # Microsoft Graph (main service only; never copy into portail.yaml).
   GRAPH_TENANT_ID: "4c5c39a5-2e63-4b04-8408-973c58cd88c7"
   GRAPH_CLIENT_ID: "988bf117-3aef-463b-8062-7dac226e50d9"
   GRAPH_SENDER_UPN: "reception@poirierlavoie.ca"
-  # Nom d'affichage du from — sans lui, les clients voient le nom d'annuaire
-  # de la boîte hôte de l'alias (« Jason Poirier Lavoie »). Si Exchange
-  # réécrit ce nom malgré tout, voir la note dans config.py (boîte partagée).
+  # Display name for send-as alias (see config.py if Exchange rewrites it).
   GRAPH_SENDER_NAME: "Réception — Poirier Lavoie, avocat"
-  # Bookings sync (phase L2) — imports « Bookings with me » reservations from
-  # this mailbox as hearings gated behind confirmation="à_confirmer". Same
-  # Graph app registration (Calendars.ReadWrite added in Entra).
-  # BOOKINGS_JURISTE_UPN is the polled mailbox (the juriste's, NOT the
-  # reception@ send-as alias).
-  #
-  # One keyword per published Bookings service. Bookings names the event
-  # « {Customer} - {Service} », so the keyword must END the subject: the
-  # predicate is ANCHORED on « {séparateur} {mot-clé} », not a substring.
-  # That anchor is load-bearing — the polled mailbox is the juriste's own, so
-  # every event he creates himself carries the same organizer as a real
-  # reservation, and the keyword is the ONLY discriminant. A substring match
-  # on « Réunion » would pull « Réunion d'équipe » into the review queue,
-  # where refusing CANCELS the real Outlook meeting.
-  # Each keyword also needs an entry in Config.BOOKINGS_TYPE_PAR_MOT_CLE, or
-  # the import falls back to « consultation » (logged, never silent).
-  # ⚠️ An EMPTY value disables the predicate entirely — the sync then imports
-  # nothing and the absence loop flags existing reservations as cancelled.
+  # Bookings sync: BOOKINGS_SUBJECT_KEYWORDS must match the exact trailing service name;
+  # empty disables the predicate entirely and marks existing reservations as cancelled.
   BOOKINGS_JURISTE_UPN: "jason@poirierlavoie.ca"
   BOOKINGS_JURISTE_OBJECT_ID: "1f98a3fb-bb35-4a7e-8de0-7e99eb69079c"
   BOOKINGS_SUBJECT_KEYWORDS: "Consultation,Rencontre"
-  # Retired in Lot 2 (native portal RDV replaces « Bookings with me » polling;
-  # route/cron_schedule remain in place until MCP is updated in Lot 3).
+  # Bookings polling retired in favor of native portal RDV.
   BOOKINGS_SYNC_ACTIVE: "false"
-  # Miroir Outlook — pousse les audiences confirmées d'Athéna dans le
-  # calendrier PRINCIPAL du juriste (elles bloquent alors les créneaux
-  # « Bookings with me »). Unidirectionnel, Athéna fait autorité ; anti-boucle
-  # par propriété étendue + catégorie « Pallas Athéna » (utils/graph_miroir).
-  # "false" gèle les miroirs en place (aucun nettoyage automatique).
+  # One-way Outlook mirror for confirmed hearings ("false" freezes existing mirrors).
   MIROIR_OUTLOOK_ACTIF: "true"
-  # Microsoft Teams meetings (Lot 1) — création de réunions Teams avec ordre du
-  # jour minuté et transcription. Permissions Entra et politiques Teams
-  # appliquées le 2026-11-20 ; activer/désactiver au besoin via ce coupe-circuit.
+  # Teams meetings with agenda and transcription.
   TEAMS_REUNIONS_ACTIF: "true"
-  # Portail rendez-vous (Lot 2) — projection des disponibilités Graph/Athéna
-  # vers le portail client, prise de rendez-vous et report/annulation autonome.
+  # Native client portal appointment booking.
   PORTAIL_RDV_ACTIF: "true"
-  # Factures échues (2026-11-11) — chaque jour à 9 h, heure de Montréal
-  # (cron.yaml), le balayage routes/taches_factures marque « en retard »
-  # chaque facture envoyée dont l'échéance, reportée au jour ouvrable suivant
-  # sur le calendrier civil, est passée. LIVRÉ ÉTEINT : il ne passe à "true"
-  # que par un commit d'une ligne, une fois l'aperçu en lecture seule
-  # (python -m scripts.apercu_factures_echues) revu par l'avocat
-  # (DEPLOYMENT.md §15). "false" : le cron répond {"actif": false}, sans rien
-  # lire ni écrire.
+  # Daily 09:00 Montreal overdue-invoice sweep (cron.yaml).
   FACTURES_RETARD_ACTIF: "true"
-  # Courrier module (Outlook + OneDrive intake). Dedicated Entra app
-  # registration (Application mode, zero Mail.Send) + Exchange Online RBAC
-  # (AthenaCourrierScope); Phase 6 live § 11 acceptance tests passed 2026-11-20.
+  # Courrier module (dedicated Entra app without Mail.Send + Exchange Online RBAC).
   COURRIER_ACTIF: "true"
   COURRIER_GRAPH_CLIENT_ID: "32925bdd-6028-4f4a-8a91-5f951bd205d7"
   COURRIER_UPN: "jason@poirierlavoie.ca"
@@ -162,29 +77,13 @@ env_variables:
   FEATURE_INTAKE: "true"
   PIP_REQUIRE_HASHES: "1"
   PIP_NO_DEPS: "1"
-  # google-cloud-storage >= 3.11 starts, on a Client's first blob
-  # operation per bucket, a background GET of the bucket's metadata to
-  # label OpenTelemetry spans — even with its tracing off. Not needed
-  # here, and portail-svc (object-create only) would get a 403 per worker.
+  # Skip GCS client's background bucket-metadata GET for OTel labels (avoids 403 on object-create buckets).
   DISABLE_GCS_PYTHON_CLIENT_OTEL_BUCKET_METADATA: "true"
-  # Secrets are pulled from Google Cloud Secret Manager at runtime — see
-  # config.py. The line below is the INVENTORY, and it is pinned: a test
-  # reads the `_secret(...)` calls in config.py and fails if this list
-  # disagrees, in either direction.
+  # Secrets loaded at runtime via Secret Manager (config.py); pinned by test_deployment_inventory.py:
   # SECRET-MANAGER-BACKED: SECRET_KEY, FIREBASE_API_KEY, DAV_PASSWORD_HASH,
   #   CF_ORIGIN_SECRET, GRAPH_CLIENT_SECRET, COURRIER_GRAPH_CLIENT_SECRET
-  # It named FOUR until 2026-09-12, and the one it left out was the edge
-  # origin check's — the value whose absence disables that whole layer in
-  # perfect silence (`security.py`: `if not secret: return None`, no log, no
-  # metric). Which is precisely the one an inventory must not forget.
 
-# Static handlers bypass Flask's after_request security headers, so each one
-# repeats the baseline. The rule is deliberately TOTAL — every handler carries
-# `secure: always` + nosniff + HSTS, with no "HTML and scripts only" carve-out.
-# An exception list is a list that decays: /sw.js and /manifest.json sat
-# without HSTS or `secure: always` for months precisely because they fell
-# outside one. tests/test_security_headers.py now derives the inventory from
-# this file and enforces it, so a new handler cannot quietly skip the baseline.
+# Static handlers bypass Flask's after_request; every handler must enforce secure: always + nosniff + HSTS.
 handlers:
   - url: /manifest.json
     static_files: manifest.json
@@ -266,12 +165,7 @@ handlers:
       Strict-Transport-Security: "max-age=63072000; includeSubDomains; preload"
       Content-Security-Policy: "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
-  # Vendored fonts need an explicit MIME type: .woff2 is absent from the
-  # runtime's default map (it would serve as application/octet-stream) and
-  # every static handler sets nosniff, so the browser would refuse the font.
-  # mime_type cannot go on the static_dir handler below (it would force ONE
-  # type onto the CSS/JS too) — hence this handler, which MUST stay ABOVE
-  # /static/vendor (first match wins).
+  # Explicit font/woff2 MIME type (nosniff rejects default octet-stream); MUST stay above /static/vendor.
   - url: /static/vendor/(.*\.woff2)$
     static_files: static/vendor/\1
     upload: static/vendor/.*\.woff2$
@@ -282,9 +176,7 @@ handlers:
       X-Content-Type-Options: nosniff
       Strict-Transport-Security: "max-age=63072000; includeSubDomains; preload"
 
-  # Vendored assets carry their version/hash in the filename and are therefore
-  # immutable: cache for a year. HARD RULE — a changed asset MUST get a new
-  # filename; never edit a vendor file in place.
+  # Version-hashed vendor assets: immutable 1-yr cache (never edit in place).
   - url: /static/vendor
     static_dir: static/vendor
     secure: always
@@ -293,8 +185,7 @@ handlers:
       X-Content-Type-Options: nosniff
       Strict-Transport-Security: "max-age=63072000; includeSubDomains; preload"
 
-  # Other static files (icons, owl.png, legal pages) are NOT version-named, so
-  # they get a moderate lifetime instead of immutable.
+  # Unversioned static files: 24-h cache.
   - url: /static
     static_dir: static
     secure: always

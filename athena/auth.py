@@ -110,14 +110,13 @@ def revoke_current_session() -> None:
             if floor_ns > existing_ns:
                 _min_session_iat_ns[user_id] = floor_ns
         elif login_time is not None:
-            # Legacy pre-deploy session carrying login_time without sid/iat_ns.
             _revoked_sessions.add((user_id, login_time, expires_at))
 
     if current_app.config.get("ENV") == "production":
         try:
             firebase_auth.revoke_refresh_tokens(user_id)
         except Exception:
-            # Best-effort server-side revocation; local session revocation above already stands.
+            # Local session revocation above already stands.
             pass
 
 
@@ -132,32 +131,17 @@ _AUTH_SESSION_KEYS = (
 
 
 def clear_inactive_auth_session() -> None:
-    """Clear stale authentication fields while preserving pre-login CSRF state.
-
-    When an authenticated session expires or is revoked, ``session.clear()``
-    wipes all session state. When no authentication keys are present (an
-    unauthenticated browser holding only ``session["csrf_token"]``), leaving
-    the session untouched prevents a second tab hitting ``@login_required``
-    or ``/auth/login`` from invalidating an already-open login tab's CSRF
-    token.
-    """
+    """Clear stale auth fields without wiping pre-login CSRF state for open tabs."""
     if any(k in session for k in _AUTH_SESSION_KEYS):
         session.clear()
 
 
 def login_required(f: Callable[..., Any]) -> Callable[..., Any]:
-    """Decorator that ensures the request has a valid, non-expired session.
-
-    Redirects to login with a ``next`` query parameter so the user is
-    returned to the originally-requested page after authenticating.
-    """
+    """Ensure a valid, non-expired session; redirect to login preserving ``next``."""
 
     @wraps(f)
     def decorated(*args: Any, **kwargs: Any) -> Any:
-        # Preserve the query string so parameterized deep links (filtered
-        # lists, /oauth/authorize?client_id=...) survive the login
-        # round-trip; security.safe_internal_redirect re-validates the value
-        # on the way back (routes/auth_routes.verify_token).
+        # Preserve query string for deep links; re-validated by safe_internal_redirect.
         return_to = request.full_path if request.query_string else request.path
 
         if not is_session_active():
@@ -169,38 +153,28 @@ def login_required(f: Callable[..., Any]) -> Callable[..., Any]:
     return decorated
 
 
-# A token must have been minted by a *fresh* interactive sign-in to create a
-# session; older (but still unexpired) ID tokens are refused to limit replay.
+# Limit replay of captured ID tokens by requiring a recent interactive sign-in.
 _MAX_TOKEN_AGE_SECONDS = 10 * 60
 
 
 def verify_and_create_session(id_token: str) -> tuple[bool, str]:
-    """Verify a Firebase ID token and establish a server-side session.
-
-    Returns a tuple of (success: bool, error_message: str).
-    On success error_message is empty.
-    """
+    """Verify a Firebase ID token and create a session; return (ok, error_message)."""
     from utils.logging_setup import log_auth_event
 
     try:
-        # check_revoked: reject tokens minted before a revocation/disable
-        # event so a console-side compromise response takes effect.
         decoded = firebase_auth.verify_id_token(
             id_token, check_revoked=True, clock_skew_seconds=10
         )
     except Exception as exc:
-        # Never log the token or any claim — only the failure class.
+        # Never log token or claims — error class only.
         log_auth_event(
             "auth_failure", "failure",
             reason="token_invalid", error_type=type(exc).__name__,
         )
         return False, "Jeton invalide."
 
-    # Defense in depth (portail client, spec L1 §1.2): accounts minted by the
-    # client portal carry the custom claim ``portail: True`` and must never
-    # open a session on the main service, even if the allowlist below were
-    # ever misconfigured. Refused before the email check so the two guards
-    # stay independent.
+    # Portal tokens carry ``portail: True`` and must never open a main session,
+    # enforced independently before the email allowlist.
     if decoded.get("portail") is True:
         log_auth_event("auth_failure", "failure", reason="portail_claim")
         return False, "Accès non autorisé."
@@ -209,7 +183,7 @@ def verify_and_create_session(id_token: str) -> tuple[bool, str]:
     authorized_email = current_app.config["AUTHORIZED_USER_EMAIL"]
 
     if email.lower() != authorized_email.lower():
-        # The attempted email is attacker-controlled PII — do not log it.
+        # Attacker-controlled email PII — do not log.
         log_auth_event("auth_failure", "failure", reason="unauthorized_email")
         return False, "Accès non autorisé."
 
@@ -217,15 +191,11 @@ def verify_and_create_session(id_token: str) -> tuple[bool, str]:
         log_auth_event("auth_failure", "failure", reason="email_unverified")
         return False, "Accès non autorisé."
 
-    # Replay guard: only tokens from a recent interactive authentication may
-    # establish a session (a captured ID token is otherwise valid ~1 h).
     now_ts = datetime.now(timezone.utc).timestamp()
     if not _is_fresh_auth_time(decoded.get("auth_time"), now_ts, _MAX_TOKEN_AGE_SECONDS):
         log_auth_event("auth_failure", "failure", reason="token_stale")
         return False, "Session expirée. Veuillez vous reconnecter."
 
-    # MFA strictness check: if REQUIRE_MFA is enabled, ensure the token
-    # was issued after MFA verification (contains a valid sign_in_second_factor).
     if current_app.config.get("REQUIRE_MFA", False):
         firebase_claim = decoded.get("firebase") or {}
         if not firebase_claim.get("sign_in_second_factor"):

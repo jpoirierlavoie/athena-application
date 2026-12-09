@@ -1,14 +1,4 @@
-"""Break-glass: revoke every MCP token (Phase I).
-
-Marks every document in ``oauth_tokens`` revoked; Claude's next call gets a
-401 until the user re-authorizes the connector. Optionally purges OAuth
-clients as well (``--purge-clients`` removes stale never-used registrations;
-``--purge-all-clients`` removes every client, forcing a fresh DCR).
-
-Run from the athena/ directory:
-
-    python -m scripts.revoke_mcp_tokens [--purge-clients | --purge-all-clients]
-"""
+"""Break-glass: revoke every MCP token (and optionally purge OAuth clients)."""
 
 import argparse
 import os
@@ -18,16 +8,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _load_env() -> None:
-    """Load the repo-root .env — config.py resolves required env vars at
-    import time, and ``python -m scripts.X`` doesn't go through Flask's
-    dotenv loading."""
+    """Load repo-root .env because config.py resolves required vars at import time."""
     try:
         from dotenv import find_dotenv, load_dotenv
 
         load_dotenv(find_dotenv(usecwd=True))
     except ImportError:
-        # python-dotenv is optional; skip .env loading when it isn't installed
-        # (env vars must then already be present in the environment).
+        # python-dotenv is optional; rely on ambient environment variables.
         pass
 
 

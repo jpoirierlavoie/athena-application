@@ -1,8 +1,6 @@
 {# Task list rows — grouped by status #}
 
-{# Rebond d'erreur de task_toggle (2xx + ?erreur= — la règle htmx :
-   un fragment 4xx ne serait jamais échangé). Se dissipe à la
-   navigation, comme la bannière de documents/_browser.html. #}
+{# Rebond d'erreur de task_toggle (2xx + ?erreur= pour HTMX). #}
 {% if erreur %}
 <div class="text-red-600 text-sm mb-4 wrap-anywhere">{{ erreur }}</div>
 {% endif %}
@@ -38,10 +36,7 @@
        @touchmove="dx = $event.touches[0].clientX - startX"
        @touchend="if (dx > 80) { $refs.toggleBtn{{ loop.index }}.click() }; dx = 0"
        :style="dx > 0 ? 'transform: translateX(' + Math.min(dx, 100) + 'px); background: var(--color-green-100)' : ''">
-    {# Checkbox — posts the state it was rendered to reach (never « flip »):
-       a stale list asking for what is already true writes nothing. The
-       field is `target`, not `status`: the list's status FILTER travels
-       in the same request through hx-include. #}
+    {# Explicit `target` state (never flip); filter values travel via hx-include. #}
     <button hx-post="{{ url_for('tasks.task_toggle', task_id=task.id) }}"
             hx-target="#task-content"
             hx-swap="innerHTML"
@@ -104,9 +99,7 @@
 </div>
 {% endif %}
 
-{# ── Completed tasks — shown ONLY under the « Terminée » status filter,
-     expanded (the collapsed disclosure was removed 2026-07-23; the
-     default view fetches active groups only). ─────────────────── #}
+{# ── Completed tasks (fetched only under status_filter == 'terminée') ─ #}
 {% if completed_tasks and status_filter == 'terminée' %}
 <div class="mb-4">
   <h2 class="text-sm font-semibold text-gray-500 mb-3">

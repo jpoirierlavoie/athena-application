@@ -1,12 +1,8 @@
 """MCP tool registry, subset JSON-Schema validator, and output helpers.
 
-The registry maps tool names to their metadata and handler name (resolved
-lazily against :mod:`mcp.handlers` to avoid a circular import). Every tool
-is read-only (``readOnlyHint``) **except the members of** :data:`WRITE_TOOLS`,
-which require the ``athena:write`` scope — the accounting writes
-(:data:`ACCOUNTING_WRITE_TOOLS`) included since 2026-10-05, when the lawyer
-removed their separate ``athena:comptabilite`` scope and every MCP kill
-switch. Every schema sets ``additionalProperties: false``.
+Maps tool names to schemas and lazy handler lookups (avoids circular imports).
+Every tool defaults to ``readOnlyHint`` unless listed in :data:`WRITE_TOOLS` (``athena:write``).
+Every input schema enforces ``additionalProperties: false``.
 """
 
 import base64
@@ -20,8 +16,7 @@ from mcp import SCOPE_READ, SCOPE_WRITE
 from mcp import coverage, disclosure
 from mcp.output_schemas import OUTPUT_SCHEMAS
 from tz import to_mtl
-# Pure module (no Firestore at import) — safe to derive enums from, unlike
-# models.* (see the literal-enum comment below).
+# Pure module (no Firestore client at import) so enums can be derived safely.
 from utils import analyse_taxonomies as _tax
 from utils import cron_schedule as _cron
 from utils import docx_templatize as _templatize
@@ -32,7 +27,6 @@ from utils import occupations as _occupations
 from utils import phases
 from utils import recurrence
 
-# ── Money / date formatting (§10.1 conventions) ─────────────────────────
 
 _NBSP = " "
 
@@ -42,24 +36,10 @@ DEFAULT_REFUSAL_REASON = "argument_refused"
 
 
 class ToolArgumentError(Exception):
-    """Argument-level failure a handler detects beyond the schema
-    (bad date string, mutually exclusive params). Maps to JSON-RPC -32602.
+    """Argument-level handler refusal (JSON-RPC -32602).
 
-    The MESSAGE goes to the client and nowhere else: it describes
-    user-supplied content (a note's text, a party's name), so it is kept
-    out of spans and logs. ``reason`` is what the refusal is LOGGED under
-    (``mcp_write_refused``) — a machine-stable snake_case code, never text.
-    Keyword-only, so every existing one-message raise is unchanged and
-    logs as :data:`DEFAULT_REFUSAL_REASON`.
-
-    ``keep_claim`` (fixups of lot 3) — the one raise that is NOT a promise
-    that nothing was written: the model's write RAISED, and a raise out of
-    a commit does not prove the commit did not land
-    (``models.invoice.CREATE_OUTCOME_UNCERTAIN``). ``run_write`` then KEEPS
-    the call's idempotency claim pending instead of releasing it, so a
-    same-key retry is refused (in flight, then « interrompu », which asks
-    for a re-read) and can never write a second time. The message says the
-    outcome is uncertain; it never says « nothing was written ».
+    ``client_message`` goes only to the caller (never spans/logs); ``reason`` is a stable code logged on refusal.
+    ``keep_claim=True`` leaves the idempotency claim pending when a write raised with uncertain outcome.
     """
 
     def __init__(
@@ -73,29 +53,10 @@ class ToolArgumentError(Exception):
 
 
 class CommittedWriteError(Exception):
-    """A write COMMITTED, then a later step of the same call failed.
+    """Post-commit failure raised after :func:`models.provenance.note_commit` recorded writes.
 
-    Raised by :func:`mcp.write_support.run_write` when ``execute`` fails
-    AFTER a model noted a commit (``models.provenance.note_commit``) — a
-    CTag bump, the re-read of a cascaded step, the payload builder. Before
-    it existed that exception reached the endpoint's blanket ``except`` and
-    came back as a retryable « internal error », so a caller retried and the
-    write happened twice. This one says the opposite, loudly: the write is
-    there, do NOT retry, re-read it.
-
-    Deliberately NOT a :class:`ToolArgumentError`: a refusal is a -32602
-    that promises nothing was written; this is a tool RESULT (``isError``)
-    saying something WAS. Every field is an id, a collection name or a
-    count — never content — because the endpoint logs them
-    (``mcp_write_partial``) and the message reaches the client verbatim.
-    ``replay`` is true when the error is re-raised from a stored ``partial``
-    idempotency record rather than from this call's own failure.
-
-    The endpoint answers with :attr:`client_message` — the sentence built
-    here from those fields — and never ``str(exc)`` (2026-09-30): the text a
-    client reads is the server's own, whatever an exception's string ever
-    becomes, and CodeQL's py/stack-trace-exposure no longer has an exception
-    rendering to follow into the response.
+    Surfaced as an ``isError`` tool result carrying server-authored ``client_message`` (never ``str(exc)``)
+    so callers re-read rather than retrying blindly. All fields are ids, collection names, or counts.
     """
 
     def __init__(
@@ -147,15 +108,7 @@ _ID_SHAPE = re.compile(
 
 
 def loggable_id(value: Any) -> Optional[str]:
-    """*value* when it is shaped like an id, else None.
-
-    For any identifier that is about to reach a log line or a stored record
-    without having been proven to be one: a refused call's ``dossier_id`` is
-    still the caller's string (the schema bounds it to 64 characters and
-    nothing more), and a title or a party name pasted into it must not reach
-    a log the RedactionFilter does not scrub for names. ``fullmatch``, never
-    ``match`` + ``$``: ``$`` also matches before a trailing newline.
-    """
+    """Return *value* if UUIDv4-shaped, else None (``fullmatch`` prevents trailing-newline leaks into logs/spans)."""
     if isinstance(value, str) and _ID_SHAPE.fullmatch(value):
         return value
     return None
@@ -220,22 +173,12 @@ def _jsonable(value: Any) -> Any:
     return str(value)
 
 
-# ── Image results (2026-11-10) ──────────────────────────────────────────
-#
-# The lawyer decided that Claude may SEE a photographed pièce justificative:
-# ``get_admin_receipt`` hands the picture back as an MCP ``image`` content
-# item, AFTER the JSON text item — never inside the payload, so neither the
-# text block nor ``structuredContent`` carries bytes, and ``outputSchema``
-# describes the metadata alone. The handler returns the image under
-# :data:`IMAGE_RESULT_KEY`; the endpoint takes it out (:func:`split_image`)
-# before the payload is serialized. Only the tools of
-# :data:`IMAGE_RESULT_TOOLS` may: any other — a write above all — raising
-# there becomes « internal error », never an image.
+# Image results: handler attaches bytes via IMAGE_RESULT_KEY; endpoint strips via split_image for IMAGE_RESULT_TOOLS only.
 
 IMAGE_RESULT_TOOLS = frozenset({"get_admin_receipt"})
 IMAGE_RESULT_KEY = "_image"
 IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png"})
-#: utils/receipt_image.OUTPUT_MAX_BYTES, as a literal (tests pin the two).
+#: Literal copy of ``utils.receipt_image.OUTPUT_MAX_BYTES`` (no model/service import here).
 RECEIPT_IMAGE_MAX_BYTES = 700 * 1024
 
 
@@ -269,14 +212,9 @@ def split_image(tool_name: str, payload: Any) -> tuple[Any, Optional[ImageAttach
 
 def tool_result(payload: Any, protocol_version: str = "", *,
                 image: Optional[ImageAttachment] = None) -> dict:
-    """Wrap a handler payload in the MCP tools/call result envelope.
+    """Wrap payload in MCP ``tools/call`` result envelope (compact JSON + optional base64 image item).
 
-    The text block is COMPACT JSON (no indent, no space after a separator):
-    every byte is paid in the conversation's context. ``outputSchema`` and
-    duplicate ``structuredContent`` were retired on the wire (aligned with
-    MCP-Socle) while ``OUTPUT_SCHEMAS`` stays enforced server-side in pytest.
-    An *image* (:func:`split_image`) follows the text item, base64, and
-    nowhere else.
+    Omits wire ``outputSchema``/``structuredContent``; server-side contracts stay validated via ``OUTPUT_SCHEMAS``.
     """
     _ = protocol_version
     clean = _jsonable(payload)
@@ -305,42 +243,15 @@ def error_result(message: str) -> dict:
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
-# ── Subset JSON-Schema validator (§10.2) ────────────────────────────────
 
 def validate_args(schema: dict, args: Any) -> list[str]:
-    """Validate a value against a subset JSON Schema; return error strings.
+    """Validate *value* against subset JSON Schema and return error strings (empty = valid).
 
-    Supported keywords: ``type`` (object, string, integer, number, boolean,
-    array, null — or a LIST of those for nullable fields), ``properties``,
-    ``required``, ``enum``, ``minimum``, ``maximum``, ``maxLength``,
-    ``minLength``, ``minItems``, ``maxItems``, ``items`` (a single schema,
-    applied to every element — recursively, so an object inside an array is
-    validated in full), ``anyOf``, ``additionalProperties: false``. Empty
-    list = valid.
-
-    Despite the name, this validates OUTPUT payloads too: the conformance
-    tests run every handler and check its real payload against the declared
-    ``outputSchema`` with this same validator, so a schema the validator
-    cannot express cannot be declared — the contract and its enforcement
-    use one grammar.
-
-    ⚠ An UNLISTED keyword is not an error: it is silently ignored. That is
-    how ``minItems``/``maxItems`` sat declared on the bulk phase tools,
-    advertised to the client and enforced by nothing but the handler,
-    until 2026-09-25. Implement a keyword here before a schema relies on it.
-    The same holds for three FORMS of listed keywords: an unknown ``type``
-    name accepts any value, an ``additionalProperties`` SCHEMA (anything
-    but ``false``) is ignored, and a tuple-form ``items`` list crashes the
-    walk. ``tests/test_mcp_tools.py`` refuses all of these in every
-    declared schema.
-
-    A field below the top level is named by its PATH — ``entries[12].hours``,
-    ``adjustment.label`` — never by its bare key. Until 2026-09-30 an array
-    item's fields came back bare (« `hours` is required »), which on a batch
-    CREATOR left the caller no way to find the row: a new row has no id, so
-    its index is the only handle, and the handler that adds one never runs
-    when this check refuses first (``endpoint._tools_call`` runs it before
-    the handler). Top-level arguments stay bare (« `days` must be … »).
+    Used for both inputs and ``OUTPUT_SCHEMAS`` conformance. Supports ``type`` (including union lists for
+    nullable outputs), ``properties``, ``required``, ``enum``, ``minimum``, ``maximum``, ``minLength``/``maxLength``,
+    ``minItems``/``maxItems``, ``items`` (single schema), ``anyOf``, and ``additionalProperties: false``.
+    Unlisted keywords, unknown types, tuple ``items``, and non-false ``additionalProperties`` are ignored.
+    Nested failures report dotted/indexed paths (e.g. ``entries[12].hours``); top-level keys stay bare.
     """
     return _validate_value(schema, args, "arguments", root=True)
 
@@ -368,14 +279,7 @@ def _type_ok(expected: Any, value: Any) -> bool:
 
 
 def _nearest_argument(key: str, properties: dict) -> str:
-    """The supported name a bad one was probably meant to be, or "".
-
-    Deliberately narrow — a prefix relation either way, case-folded. That
-    covers the shapes actually observed (a spurious suffix, a truncation,
-    a case slip) without the false confidence of an edit-distance guess:
-    naming the WRONG neighbour would send the caller off to fix a field it
-    never meant.
-    """
+    """Return closest supported argument name via narrow case-folded prefix match, or ""."""
     plie = key.casefold()
     candidats = [
         nom for nom in properties
@@ -383,23 +287,12 @@ def _nearest_argument(key: str, properties: dict) -> str:
     ]
     if not candidats:
         return ""
-    # Ne suggérer QUE si les candidats forment une chaîne — le plus long
-    # étend tous les autres. Sinon ils divergent, et le plus long n'est
-    # qu'un frère parmi d'autres : « dossier » propose alors
-    # `dossier_status` là où l'appelant voulait `dossier_id`, et suivre la
-    # suggestion pose un filtre qui RÉTRÉCIT la portée en silence. Sur les
-    # 2 755 cas de suffixe parasite du corpus cette règle ne perd rien, et
-    # elle éteint les 24 cas divergents.
+    # Require a single prefix chain so divergent matches (e.g. dossier -> dossier_status vs dossier_id) stay silent.
     long = max(candidats, key=len)
     plie_long = long.casefold()
     if not all(plie_long.startswith(c.casefold()) for c in candidats):
         return ""
-    # Et, quand c'est la CLÉ qui est plus courte, n'accepter que si le
-    # candidat la prolonge à une frontière de mot. Sans cela `id` propose
-    # `idempotency_key` — un nom sans rapport dont `id` n'est le préfixe que
-    # par accident de lettres, et que la garde de sécurité épinglée refuse
-    # précisément (un `id` fourni sur un outil d'écriture est une tentative
-    # d'écraser un document, pas une faute de frappe).
+    # Require word-boundary extension when key is shorter so `id` never suggests `idempotency_key`.
     if len(plie) < len(plie_long) and plie_long[len(plie)] != "_":
         return ""
     return long
@@ -411,20 +304,11 @@ def _validate_value(
     errors: list[str] = []
 
     def _field(key: str) -> str:
-        # The path of a property of THIS value: bare at the top level (the
-        # caller's own argument names), prefixed below it — see validate_args.
+        # Top-level errors stay bare; nested paths keep prefixes.
         return key if root else f"{name}.{key}"
 
     if "anyOf" in schema:
-        # Valid when ANY branch accepts the value. Used by output schemas
-        # whose payload has several shapes (found/not-found, global/dossier);
-        # branches discriminate on an `enum` so a wrong-shape payload cannot
-        # accidentally satisfy the other branch.
-        #
-        # OUTPUT schemas only. Sibling keywords are deliberately ignored on
-        # a match (standard JSON Schema applies them conjunctively), so an
-        # INPUT schema combining anyOf with `additionalProperties: false`
-        # would silently skip that security control — never write one.
+        # Output schemas only: anyOf ignores sibling keywords on match (never use with additionalProperties: false on inputs).
         for branch in schema["anyOf"]:
             if not _validate_value(branch, value, name, root=root):
                 return errors
@@ -478,9 +362,7 @@ def _validate_value(
             )
 
     if isinstance(value, str) and "minLength" in schema:
-        # Needed by the write tools: an empty title/content otherwise passes
-        # the schema and fails deep in the model with a French string that
-        # reads to the client model like a server fault.
+        # Catch empty strings at schema gate before deep model refusals.
         if len(value.strip()) < schema["minLength"]:
             errors.append(
                 f"`{name}` doit contenir au moins {schema['minLength']} "
@@ -488,10 +370,7 @@ def _validate_value(
             )
 
     if isinstance(value, list):
-        # Counted BEFORE the items are walked, and a count violation ends
-        # the check: an oversized array would otherwise be validated item by
-        # item and its per-item errors echoed back in one refusal — work and
-        # a response both proportional to what the caller chose to send.
+        # Check array length before element recursion to bound work and error volume.
         count_errors: list[str] = []
         if "minItems" in schema and len(value) < schema["minItems"]:
             count_errors.append(
@@ -541,7 +420,6 @@ def _validate_value(
     return errors
 
 
-# ── Schema fragments ────────────────────────────────────────────────────
 
 def _limit(default: int) -> dict:
     return {
@@ -563,7 +441,7 @@ def _date(description: str) -> dict:
 
 
 def _write_protocol_props() -> dict:
-    """idempotency_key — the shared write protocol (WP15)."""
+    """Shared write-protocol arguments (``idempotency_key``)."""
     return {
         "idempotency_key": {
             "type": "string",
@@ -578,27 +456,8 @@ def _write_protocol_props() -> dict:
     }
 
 
-# The CONCURRENCY policy of an edit tool (plan rule 3) — declared per tool as
-# the ``"concurrency"`` spec key, beside ``"idempotency"``, and read by the
-# guards in tests/test_mcp_framework_guards.py. Every member of EDIT_TOOLS
-# declares one; a read tool declares none.
-#
-# * ``optional`` — ``expected_etag`` is accepted, not demanded. When the
-#   caller omits it, the handler still compare-and-sets against the etag it
-#   has just read, so a write landing between that read and the commit is
-#   refused rather than overwritten. The tool names, in ``"etag_readers"``,
-#   the read tools whose rows carry the etag it expects.
-# * ``required`` — ``expected_etag`` is demanded (content replacement,
-#   outbound actions — plan rule 3), and listed in the input schema's
-#   ``required``. ``decide_rendez_vous`` (the outbound one) declares it since
-#   lot 1b. ``update_note`` and ``edit_analyse`` stay ``optional`` at the
-#   spec level because only SOME of their calls replace content: their
-#   handlers demand the etag exactly when they do (a note's ``content``,
-#   the théorie's ``operations``/``full``) and refuse its absence.
-# * ``exempt`` — the tool accepts no ``expected_etag``; ``"concurrency_reason"``
-#   says why, in one sentence a reviewer can check. A BATCH may still carry
-#   its rows' versions under another name — ``clear_register_entries``'
-#   ``expected_etags``, one per ``tx_ids`` item — and its reason says so.
+# Concurrency policy per edit tool (``optional``, ``required``, or ``exempt`` + ``concurrency_reason``).
+# ``update_note``/``edit_analyse`` stay ``optional`` at registry level and enforce etag inside handlers on content replacement.
 CONCURRENCY_OPTIONAL = "optional"
 CONCURRENCY_REQUIRED = "required"
 CONCURRENCY_EXEMPT = "exempt"
@@ -608,16 +467,7 @@ CONCURRENCY_POLICIES: tuple[str, ...] = (
 
 
 def _expected_etag_prop(readers: tuple[str, ...]) -> dict:
-    """``expected_etag`` — the optimistic-concurrency argument of an edit.
-
-    Named ``expected_etag``, never ``etag``: a property literally called
-    ``etag`` is forbidden on every write (test_mcp_tools), since it reads as
-    « set the stored etag ». No ``minLength``: ``''`` is what the rows carry
-    for a legacy record that never had an etag, and it must be sendable
-    back. *readers* are the tools whose rows expose the etag — the same
-    tuple the spec declares as ``"etag_readers"``, so the text a model reads
-    and the contract the guards check cannot disagree.
-    """
+    """Optimistic-concurrency ``expected_etag`` argument (omits ``minLength`` so legacy ``""`` etags remain passable)."""
     return {
         "expected_etag": {
             "type": "string",
@@ -663,7 +513,7 @@ def _expected_etag_only_for(readers: tuple[str, ...], which: str) -> dict:
 
 
 def _offset() -> dict:
-    """Offset paging for the fully-materialized list tools (G07)."""
+    """Offset paging argument for materialized list tools."""
     return {
         "type": "integer",
         "minimum": 0,
@@ -709,219 +559,81 @@ _WRITE_ANNOTATIONS = {
     "openWorldHint": False,
 }
 
-# Which tools mutate. DERIVED from the disclosure registry
-# (mcp/disclosure.FAMILIES): a write tool belongs to exactly one family, and
-# the family is what describes it — in INSTRUCTIONS and on the consent
-# screen — so a new write tool cannot ship without declaring itself AND
-# being disclosed. Enforcement (mcp/endpoint.py) and advertisement
-# (list_tool_descriptors) both derive from this set. The literal pin in
-# tests/test_mcp_tools.test_write_tools_set_is_pinned stays as a second
-# tripwire, and tests/test_mcp_framework_guards (b) checks that membership
-# and each tool's declared scope are the same fact.
+# Derived from mcp.disclosure.FAMILIES (single authority for mutations and scope gating).
 WRITE_TOOLS: frozenset[str] = disclosure.write_tools()
 
-# Writes that REPLACE a stored value rather than adding one. Lot Q ended the
-# era where destructiveHint could be a family constant: « destructive » in
-# the MCP spec means « may perform destructive updates », which is exactly
-# what an edit does. Under-warning here is worse than over-warning — a
-# client uses the hint to decide whether to confirm with the user first.
-# Derived into the annotations below, never restated per tool.
+# Tools that replace or irreversibly mutate stored state (drives MCP destructiveHint).
 EDIT_TOOLS: frozenset[str] = frozenset({
-    # Il REMPLACE la catégorie stockée du document — et cette catégorie
-    # est ce que l'explorateur affiche et ce sur quoi le juriste filtre.
-    # Le journal garde la précédente, mais un remplacement reste un
-    # remplacement : sous-avertir est le mauvais côté de l'erreur.
+    # Replaces stored explorer/filter category (audit log keeps history only).
     "record_document_analysis",
     "update_partie", "update_dossier",
     "update_time_entry", "update_expense",
-    # import_invoice ne remplace aucune valeur, mais il BASCULE N sources à
-    # « facturée » — après quoi les deux modèles refusent toute modification
-    # ET toute suppression, jusqu'à l'annulation de la facture
-    # (update_invoice depuis le lot 3b, ou l'application), qui ne rend
-    # jamais son numéro : sous-avertir ici serait le pire endroit.
+    # Marks billed sources invoiced and locks them until voided.
     "import_invoice",
-    # Un reclassement REMPLACE le code stocké. Qu'il ne puisse pas déplacer
-    # un montant ne le rend pas additif : le client se sert de l'indice pour
-    # décider s'il confirme, et sous-avertir reste le mauvais côté de
-    # l'erreur.
+    # Replaces stored phase code (not additive).
     "set_time_entry_phase_bulk", "set_expense_phase_bulk",
-    # complete_task REPLACES a task's stored status — and, through the
-    # model's cascade, the linked protocol step's, up to closing the whole
-    # protocol. It was left out while it was « the only status change »,
-    # which under-warned: a client uses the hint to decide whether to
-    # confirm with the user first (plan lot 0a, disclosure step).
+    # Replaces task status and cascades to linked protocol step/protocol.
     "complete_task",
-    # Lot 1b — the agenda edits. Each REPLACES a stored value: a task's
-    # fields, a task's status (and, by the cascade, its step's and
-    # protocol's), a note's fields or whole body, blocs of the théorie de la
-    # cause. The replaced prose of a note is kept (revisions); the rest is
-    # not — which is why the hint matters.
+    # Agenda edits replace stored status, fields, or note/analysis sections.
     "update_task", "reopen_task", "update_note", "edit_analyse",
-    # Lot 1b (L6) — the protocol edits. Each REPLACES a stored value: a
-    # protocol's fields or status (and, by a new start date, the template
-    # deadlines and the linked tasks' due dates), a step's fields or
-    # status (and, by the cascade, its task's and its protocol's). The
-    # two creators (create_protocol, add_protocol_step) replace nothing.
+    # Protocol/step edits replace fields/status and recalculate cascaded task deadlines.
     "update_protocol", "update_protocol_step",
-    # Lot 1b (L7) — the calendar. update_hearing REPLACES an event's fields
-    # (its slot, its status — annulée removes the Outlook copy —, its
-    # notes, which are not kept) and can move it or take it out of its
-    # series — on a CONFIRMED Bookings rendez-vous only its dossier and its
-    # notes (D10, 2026-09-27). decide_rendez_vous REPLACES a Bookings
-    # request's decision gate, and its refusal cancels the client's Outlook
-    # meeting: the one write here whose effect leaves the building
-    # (OUTBOUND_TOOLS below).
+    # Calendar mutations replace slots/statuses (cancelling Outlook mirror/client meetings on decision).
     "update_hearing", "decide_rendez_vous", "decide_meeting_transcript",
-    # Lot 2A (T7) — FILES. update_document REPLACES a document's filing
-    # fields (its name, date, tags, folder, a presumed category) — none kept;
-    # move_documents REPLACES each row's folder; manage_folder REPLACES a
-    # folder's name or parent (its create replaces nothing, but one tool
-    # carries one hint, and under-warning is the wrong side).
+    # File/folder edits replace filing metadata or parent folder names.
     "update_document", "move_documents", "manage_folder",
-    # Lot 2A (T9) — finalize_upload's gabarit « replace » mode REPLACES a
-    # stored template's file (the version in force: every future letter is
-    # printed from it — the previous one is KEPT, restorable in the
-    # application). Its document branch replaces nothing; one tool carries
-    # one hint, and under-warning is the wrong side (review of lot 2).
+    # Gabarit replace mode installs a new active version (previous versions remain archived).
     "finalize_upload",
-    # Lot 2A (T10) — update_template REPLACES a template's name,
-    # description, category or kind (none kept), or its file in force (the
-    # previous version KEPT, restorable). create_template replaces nothing.
+    # Replaces template metadata or installs a new active version.
     "update_template",
-    # Lot 3b — BILL. create_invoice replaces no value, but it CONSUMES the
-    # year's next number for ever and freezes its sources (the import_invoice
-    # reason, plus a number no void gives back). update_invoice REPLACES a
-    # draft's fields or the invoice's status — its void releases every
-    # source and retires the number. create_budget_version SUPERSEDES the
-    # reference budget, whose « Estimation » is a client document (every
-    # earlier version kept).
+    # Consumes permanent invoice numbers, freezes sources, or supersedes client-facing budget versions.
     "create_invoice", "update_invoice", "create_budget_version",
-    # Lot 4b — DOSSIERS. set_dossier_status REPLACES the stored status — and
-    # with it the phone's view of the dossier (its DavX5 collection drained
-    # or restored) and its place in the prescription alerts.
-    # update_dossier_party REPLACES a party's roles or lawyer, DETACHES a
-    # party (a link — the contact stays) or rewrites name snapshots.
+    # Replaces dossier status (draining/restoring DavX5 collection) or detaches/updates party links.
     "set_dossier_status", "update_dossier_party",
-    # Lot 4b — CONTACTS. update_partie_mandataire REPLACES a representation's
-    # kind or notes, or DETACHES it (a link — the mandataire stays).
-    # record_kyc_status REPLACES a check's stored status (and appends to its
-    # notes) — presumed, never over the lawyer's attestation, yet a
-    # replacement all the same: under-warning is the wrong side.
+    # Replaces representation metadata/links or presumed KYC status.
     "update_partie_mandataire", "record_kyc_status",
-    # Lot 5b — ACCOUNTING. Every register write is PERMANENT (an entry is
-    # never deleted, only reversed — the pair stays for good) and moves
-    # stored money figures: the account's and the client's balances and —
-    # a fee payment, an encaissement, their reversals — an invoice's
-    # recorded payment and status. update_admin_entry REPLACES an entry's
-    # fields; clear_register_entries REPLACES a status (and, at trust,
-    # releases the client's funds); reverse_register_entry turns an entry
-    # annulée or mints its counter-movement. The two recorders replace no
-    # field of their own, but each writes a balance, and possibly a
-    # payment, that no call takes back: under-warning here is the worst
-    # place.
+    # Permanent register entries/reversals alter ledger balances and linked invoice payment state.
     "record_trust_entry", "record_admin_entry", "update_admin_entry",
     "clear_register_entries", "reverse_register_entry",
-    # Courrier Phase 4 — déplacement et étiquetage Outlook sous Archive > Dossiers.
+    # Moves and tags Outlook messages under Archive > Dossiers.
     "move_courriels",
 })
 
-# Writes with an effect OUTSIDE the practice's own records — a message a
-# third party receives. MCP's openWorldHint is DERIVED from this set in
-# list_tool_descriptors, never restated per tool (the override is refused
-# by tests/test_mcp_framework_guards (d)). decide_rendez_vous's refusal
-# cancels the Outlook meeting of a « Bookings with me » request, which
-# notifies the client: the connector's first outbound effect (plan D10).
-# A member must also declare idempotency AND concurrency « required »
-# (plan rules 3 and 7), and the guards derive membership from the code: a
-# tool whose closure reaches an outbound call is a member, and a member
-# that reaches none is refused as a false alarm.
+# Writes with third-party effects outside practice records (drives openWorldHint; requires required idempotency + concurrency).
 OUTBOUND_TOOLS: frozenset[str] = frozenset({"decide_rendez_vous"})
 
-# Names that PROMISE an edit. A tool whose name starts with one of these must
-# be in EDIT_TOOLS (destructiveHint) unless exempted with a reason in
-# tests/test_mcp_framework_guards (c); an EDIT_TOOLS member without such a
-# name (record_document_analysis, import_invoice, complete_task) is declared
-# there with the reason it replaces or irreversibly flips a stored value.
-# Deliberately NOT « complete_ » — complete_dossier fills empty fields only.
+# Prefixes expected in EDIT_TOOLS (excludes complete_dossier, which fills empty fields only).
 EDIT_NAME_PREFIXES: tuple[str, ...] = (
     "update_", "set_", "replace_", "rewrite_", "move_", "void_", "reopen_",
     "remove_", "reverse_", "clear_", "cancel_", "refuse_", "confirm_",
     "reschedule_", "unlink_", "detach_", "edit_",
 )
 
-# The idempotency POLICY of a write tool — declared per tool as the
-# ``"idempotency"`` spec key and read by mcp.write_support.run_write, never
-# passed by the handler, so the registry and the protocol cannot disagree.
-#
-# * ``optional`` — an ``idempotency_key`` is accepted, not demanded. The
-#   store fails OPEN: a Firestore blip on the claim must not block a
-#   legitimate first write. Every write tool but the 13 below is
-#   ``optional``.
-# * ``required`` — the key is demanded (a call without one is refused), and
-#   the store fails CLOSED: an unreadable claim refuses the call rather than
-#   risk a second write, and a failure before any commit keeps the claim
-#   ``pending`` so a same-key retry is refused until the caller re-reads.
-#   Reserved for money, outbound and series tools (plan rule 7): since lot
-#   1b ``create_hearing_series`` (a series) and ``decide_rendez_vous`` (the
-#   outbound one) declare it, since lot 3b ``create_invoice`` (a permanent
-#   number), since lot 5b the five accounting writes (a register entry is
-#   never deleted), the two bulk creators ``create_time_entries_bulk``
-#   and ``create_expenses_bulk`` (money: a second batch the next invoice
-#   sweeps), ``save_courriels`` (external OneDrive writes and permanent
-#   document/registry rows), ``move_courriels`` (Outlook folder/category
-#   writes and permanent classification state), and
-#   ``decide_meeting_transcript`` (permanent note/document filing, staged
-#   WebVTT purge and optional OneDrive upload). Such a tool must also list
-#   ``idempotency_key`` in its input schema's ``required`` (pinned by
-#   test_mcp_framework_guards).
+# Idempotency policy per write tool: ``optional`` (store fails open) or ``required`` (key mandatory, store fails closed).
+# Reserved for series, outbound, permanent-number, accounting-register, bulk-billing, courriel, and transcript tools.
 IDEMPOTENCY_OPTIONAL = "optional"
 IDEMPOTENCY_REQUIRED = "required"
 IDEMPOTENCY_POLICIES: tuple[str, ...] = (IDEMPOTENCY_OPTIONAL, IDEMPOTENCY_REQUIRED)
 
 
 def idempotency_policy(name: str) -> str:
-    """The declared idempotency policy of write tool *name*.
-
-    Absent → ``optional`` (the historical posture). A value outside
-    :data:`IDEMPOTENCY_POLICIES` — a typo in the registry — reads as
-    ``required``: when the declaration cannot be trusted, the protocol
-    takes the side that can never write twice. (The registry guard fails
-    the build on such a typo long before it could matter.) An unregistered
-    *name* raises ``KeyError``: run_write is keyed by the tool's own
-    registered name, and a handler that is not is a bug to surface, not a
-    default to guess.
-    """
+    """Return idempotency policy for write tool *name* (unlisted defaults to ``optional``; unknown value fails closed to ``required``)."""
     value = TOOLS[name].get("idempotency", IDEMPOTENCY_OPTIONAL)
     return value if value in IDEMPOTENCY_POLICIES else IDEMPOTENCY_REQUIRED
 
 
-# Per-call content ceiling, deliberately far below models.note's
-# CONTENT_MAX_LENGTH (100_000). Two reasons: an oversized write is refused
-# LOUDLY here (-32602) instead of being silently truncated by
-# security.sanitize, and the gap leaves room for several appends before a
-# note is full. ~20 000 chars ≈ a 3 500-word memo.
+# Per-call append cap below models.note.CONTENT_MAX_LENGTH to refuse cleanly rather than truncating.
 CONTENT_MAX_CHARS = 20_000
 NOTE_TITLE_MAX_CHARS = 200
 
-# A full REPLACEMENT of a note body (update_note) or of the théorie de la
-# cause (edit_analyse `full`) must carry the whole note, so it gets the
-# note's own scale — but strictly BELOW models.note.CONTENT_MAX_LENGTH
-# (100 000): the handler prepends a one-line dated provenance stamp, and the
-# assembled string is what must fit, never a truncated one (pinned by
-# tests/test_mcp_agenda_writes.py). 99 000 characters at the worst JSON
-# escaping (6 bytes) is ~594 KB — under the 1 MB /mcp request cap.
+# Full replacement cap strictly under 100 000 chars to leave room for server provenance headers within 1 MB /mcp limit.
 NOTE_REPLACE_MAX_CHARS = 99_000
 # At most one operation per zone of the théorie (the entête + blocs A to H).
 ANALYSE_OPERATIONS_MAX = 9
 
-# Phase N — get_document_text: per-call character ceiling. The model PAGES
-# through a long document (page_range + next_page) instead of receiving
-# megabytes; 40 000 chars ≈ 15-20 dense pages per call.
+# Page character ceiling for get_document_text.
 DOCUMENT_TEXT_MAX_CHARS = 40_000
-# Copied exactly from models.note.VALID_CATEGORIES (they are French).
-# tests/test_mcp_tools.py pins the two lists against each other. Kept as a
-# literal (not derived) because importing models.* runs firestore.Client()
-# at module load — see models/__init__.py.
+# Copied from models.note.VALID_CATEGORIES (avoids Firestore init at import).
 _NOTE_CATEGORIES = [
     "rencontre", "consultation", "analyse", "recherche",
     "stratégie", "vacation", "autre",
@@ -929,9 +641,7 @@ _NOTE_CATEGORIES = [
 
 # Enum values copied exactly from the data model (they are French).
 _DOSSIER_STATUSES = ["actif", "en_attente", "fermé", "archivé"]
-# Derived, not hand-copied: mcp.coverage is pure (it imports no model), so
-# importing it here costs nothing and the enum can never drift from the
-# checks that actually run.
+# Derived directly from pure mcp.coverage.
 _COVERAGE_CODES = coverage.ALL_CODES
 _INVOICE_STATUSES = ["brouillon", "envoyée", "payée", "en_retard", "annulée"]
 _TASK_STATUSES = ["à_faire", "en_cours", "terminée", "annulée"]
@@ -941,37 +651,25 @@ _DOCUMENT_CATEGORIES = [
     "procès_verbal_signification", "procès_verbal_audience",
     "transcription", "mandat", "autre",
 ]
-# Copied exactly from models.doc_template.VALID_KINDS / VALID_CATEGORIES
-# (French). A gabarit's category is its OWN narrow taxonomy — never the
-# documents one above. tests/test_mcp_template_reads.py pins both pairs; a
-# literal, not an import, because importing models.* runs firestore.Client()
-# at load.
+# Literal copies of models.doc_template enums (avoids importing Firestore client at load).
 _TEMPLATE_KINDS = ["gabarit", "note_honoraires", "note_credit", "avis_interets", "note", "modele"]
 _TEMPLATE_CATEGORIES = ["procédure", "correspondance", "autre"]
 # How many folders list_documents(include_folders) returns — a dossier holds
 # tens; the cap only bounds a pathological tree (folders_truncated says so).
 FOLDER_TREE_MAX = 200
-# Lot 2A (T7) — the document and folder edits. Literals copied from the
-# models (an import would run firestore.Client() at load);
-# tests/test_mcp_file_writes.py pins each against its model constant.
+# Literal limits copied from document/folder models (avoids Firestore init at import).
 DOCUMENT_NAME_MAX_CHARS = 300      # models.document.DISPLAY_NAME_MAX
 DOCUMENT_TAG_MAX_CHARS = 200       # models.document.TAG_MAX
-# BELOW models.document.TAGS_MAX_ITEMS (30): the connector's list is the
-# lawyer's filing vocabulary, and twenty is already more than a screen shows.
+# Narrower tag ceiling than model max for practical connector filing.
 DOCUMENT_TAGS_MAX = 20
 DOCUMENT_MOVE_MAX = 50             # models.document.MOVE_BULK_MAX
 FOLDER_NAME_MAX_CHARS = 100        # models.folder.MAX_NAME_LENGTH
-# The categories an EDIT may set: the vocabulary minus the legacy
-# « procès_verbal », still readable and filterable but no longer offered at
-# entry (models.document.CATEGORY_CHOICES).
+# Excludes retired legacy « procès_verbal » from edits.
 _DOCUMENT_CATEGORY_CHOICES = [c for c in _DOCUMENT_CATEGORIES if c != "procès_verbal"]
-# A document's etag is on its list_documents row; a folder's on the
-# list_documents `folders` tree (include_folders).
+# Document and folder etags live on list_documents results.
 _DOCUMENT_ETAG_READERS = ("list_documents",)
 _FOLDER_ETAG_READERS = ("list_documents",)
-# Lot 2A (T8) — the generations. Literals copied from their sources
-# (services/gabarit_champs and models/document import the Firestore client
-# at load); tests/test_mcp_generation.py pins each against its source.
+# Literal limits copied from gabarit_champs/document models (avoids Firestore init at import).
 BLOCS_MAX_ITEMS = 12                  # services.gabarit_champs.BLOCS_MAX_ITEMS
 CHAMPS_MANUELS_MAX_ITEMS = 12         # …CHAMPS_MANUELS_MAX_ITEMS
 BLOC_MAX_CHARS = 20_000               # …BLOC_MAX_CHARS
@@ -984,24 +682,17 @@ MARKDOWN_DOCUMENT_MAX_CHARS = 60_000
 DOCUMENT_TITLE_MAX_CHARS = 200
 _CREATE_DOCUMENT_SOURCES = ["markdown", "copy", "invoice_note"]
 
-# ── Lot 3b — BILL ───────────────────────────────────────────────────────
-# Hand-copied from the models (importing a model here would build a
-# Firestore client at load); tests/test_mcp_billing_writes.py pins each
-# against its source, so none can drift.
+# Literal limits copied from billing models (avoids Firestore init at import).
 INVOICE_SOURCES_MAX = 200               # each list, and both together
 INVOICE_NOTES_MAX_CHARS = 1500          # models.invoice.DRAFT_NOTES_MAX_LENGTH
 VOID_REASON_MAX_CHARS = 500             # …VOID_REASON_MAX_LENGTH
-# The statuses update_invoice can SET — « annulée » is the void, never a bare
-# status write. Never « payée » (only a recorded payment says so) nor
-# « brouillon » (an issued invoice is corrected by voiding it).
+# update_invoice excludes « payée » (set only by atomic register payments) and « brouillon ».
 _INVOICE_TARGET_STATUSES = ["envoyée", "en_retard", "annulée"]
 _INVOICE_ETAG_READERS = ("get_invoice",)
 BUDGET_HISTORY_MAX = 50
 BUDGET_NOTE_MAX_CHARS = 2000            # models.budget._sanitize_data's cap
 _BUDGET_MODES = ["replace", "merge"]
-# DERIVED from the pure phase module (the _PHASE_CODES precedent): every
-# sub-code a budget may carry — ADM and HOR are withdrawn from the client
-# quote (D-14), so they are not in the enum at all.
+# Derived from pure utils.phases (excludes non-budgetable ADM/HOR sub-codes).
 _BUDGET_SOUS_PHASE_CODES = sorted(
     code for code in phases.SOUS_CODES
     if phases.phase_of(code) not in phases.PHASES_NON_FACTURABLES
@@ -1036,9 +727,7 @@ def _invoice_selection_props() -> dict:
         "due_date": _date("Échéance AAAA-MM-JJ, >= `date` (défaut : date + 1 mois "
                           "civil)."),
     }
-# Lot 2A (T9) — the upload ticket. Literals copied from the models (an
-# import would run firestore.Client() at load); tests/test_mcp_upload.py
-# pins each against its source.
+# Literal limits copied from upload/document/template/ledger models.
 UPLOAD_FILENAME_MAX_CHARS = 200                    # models.upload_ticket.MAX_FILENAME_CHARS
 UPLOAD_DOCUMENT_MAX_BYTES = 200 * 1024 * 1024      # models.document.MAX_FILE_SIZE
 UPLOAD_TEMPLATE_MAX_BYTES = 10 * 1024 * 1024       # models.doc_template.MAX_TEMPLATE_SIZE
@@ -1049,37 +738,27 @@ TEMPLATE_NAME_MAX_CHARS = 120                      # models.doc_template.NAME_MA
 TEMPLATE_DESCRIPTION_MAX_CHARS = 2_000             # models.doc_template.DESCRIPTION_MAX
 _UPLOAD_PURPOSES = ["document", "gabarit", "piece_justificative"]
 _TEMPLATE_MODES = ["create", "replace"]
-# Lot 2A (T10) — a template's etag is on its list_templates row (list mode
-# and detail mode alike: both render _template_summary).
+# Template etags live on list_templates rows.
 _TEMPLATE_ETAG_READERS = ("list_templates",)
-# Lot 2B — templatizing. DERIVED from the pure engine (no Firestore at
-# import), never copied: the schema and the engine cannot drift.
+# Derived from pure template engine (avoids Firestore init at import).
 TEMPLATIZE_SUBSTITUTIONS_MAX = _templatize.MAX_SUBSTITUTIONS
 TEMPLATIZE_LITERAL_MIN_CHARS = _templatize.MIN_LITERAL_CHARS
 TEMPLATIZE_LITERAL_MAX_CHARS = _templatize.MAX_LITERAL_CHARS
 # A name, or the same name written {{name}}.
 TEMPLATIZE_PLACEHOLDER_MAX_CHARS = _templatize.MAX_PLACEHOLDER_CHARS + 4
 TEMPLATIZE_EXPECTED_MAX = _templatize.MAX_EXPECTED_OCCURRENCES
-# The contact roles — the one vocabulary of utils/contact_roles.py, which
-# models/partie.py reads too (tests/test_contact_roles.py pins them).
+# Contact roles derived from pure utils/contact_roles.
 _CONTACT_ROLES = list(_contact_roles.ROLES)
 _PARTIE_TYPES = ["individual", "organization"]
 
-# Lot Q. Language, gender and pronouns are declared in models/partie.py and
-# NEVER checked by its _validate — the web form constrains them with a
-# <select>, the model does not. On the connector's path the schema enum is
-# therefore the ONLY guard: without it « gender: banana » persists silently
-# onto a vCard. The title and the occupation are checked by the model too
-# (2026-10-30); their enums derive from the pure vocabularies.
+# Schema enums enforce gender/language/pronouns/title/occupation since models leave several unchecked.
 _PARTIE_PREFIXES = list(_civilite.PREFIXES)
 _PARTIE_OCCUPATIONS = list(_occupations.OCCUPATIONS)
 _PARTIE_LANGUAGES = ["fr", "en", "es"]
 _PARTIE_GENDERS = ["M", "F", "O", "N", "U"]
 _PARTIE_PRONOUNS = ["il/lui", "elle", "iel", "he/him", "she/her", "they/them"]
 
-# The six keys of ONE address block. They travel together or not at all —
-# see _require_address_bloc in the handlers for why a partial block silently
-# relocates a contact.
+# All 6 address fields travel together (see handlers._require_address_bloc).
 _ADDRESS_KEYS = ("street", "unit", "city", "province", "postal_code", "country")
 _ADDRESS_KEY_FR = {
     "street": "rue",
@@ -1298,8 +977,7 @@ def _legacy_ref_prop() -> dict:
         }
     }
 
-# WP16 write-tool enums — literals for the same firestore-at-import reason,
-# each pinned against its model by tests/test_mcp_tools.py.
+# Literal enums mirrored from dossier model constants (no Firestore init at import).
 _TASK_PRIORITIES = ["haute", "normale", "basse"]
 _TASK_CATEGORIES = [
     "rédaction", "recherche", "correspondance", "dépôt",
@@ -1316,10 +994,7 @@ _EXPENSE_CATEGORIES = [
     "signification", "expertise", "transcription", "deplacement",
     "photocopie", "timbre_judiciaire", "autre",
 ]
-# Lot 1b (L6) — the protocol vocabularies, copied from models.protocol
-# (VALID_PROTOCOL_TYPES, VALID_STATUSES, STEP_STATUS_TARGETS) for the same
-# firestore-at-import reason; pinned against it by
-# tests/test_mcp_protocol_writes.py.
+# Literal enums mirrored from models.protocol.
 _PROTOCOL_TYPES = [
     "cq_simplifié",
     "cs_ordinaire",
@@ -1330,11 +1005,7 @@ _PROTOCOL_TYPES = [
 _PROTOCOL_STATUSES = ["brouillon", "actif", "complété", "suspendu"]
 _STEP_STATUS_TARGETS = ["complété", "à_venir"]
 
-# Lot 1b (L7) — the calendar vocabularies, copied from models.hearing
-# (VALID_MODALITES, VALID_STATUSES, VALID_REMINDER_MINUTES) for the same
-# firestore-at-import reason; pinned against it by
-# tests/test_mcp_hearing_writes.py. The series frequencies and ceiling are
-# DERIVED from utils/recurrence (pure), the phase precedent.
+# Literal enums mirrored from models.hearing; recurrence options derived from pure utils/recurrence.
 _HEARING_MODALITES = ["présentiel", "visioconférence", "téléphonique"]
 _HEARING_STATUSES = [
     "confirmée", "à_confirmer", "reportée", "annulée", "terminée",
@@ -1347,22 +1018,14 @@ _SERIES_FREQUENCIES = list(recurrence.VALID_FREQUENCIES)
 _SERIES_MAX = recurrence.MAX_SERIE_OCCURRENCES
 _RENDEZ_VOUS_ACTIONS = ["confirmer", "refuser"]
 
-# Lot 4b — CONTACTS. The kinds of representation: a hand LITERAL (models.*
-# may not be imported here — models/__init__ builds the Firestore client),
-# pinned against models.partie.MANDATAIRE_KIND_LABELS by
-# tests/test_mcp_contact_writes.py.
+# Literal copy of models.partie.MANDATAIRE_KIND_LABELS.
 _MANDATAIRE_KINDS = [
     "mandataire", "tuteur", "curateur", "représentant_légal", "autre",
 ]
-# The compliance statuses — DERIVED from utils/kyc (pure: no model import,
-# the utils.phases precedent): identity's, then conflict's own, in order.
-# The handler refuses a value outside the chosen check's vocabulary.
+# Derived from pure utils/kyc (no model import); handler checks check-specific vocabulary.
 _KYC_STATUSES = list(dict.fromkeys(
     _kyc.IDENTITY_STATUSES + _kyc.CONFLICT_STATUSES))
-# record_kyc_status's check names, its per-check statuses with the labels the
-# fiche shows, and its decided list — DERIVED as well (one source per list),
-# so its description can never name a status the vocabulary dropped
-# (« exempté », 2026-11).
+# Derived dynamically from utils/kyc so descriptions stay current.
 _KYC_CHECK_NAMES = list(_kyc.CHECK_FIELDS)
 _KYC_STATUS_TEXT = " ".join(
     f"{check}: "
@@ -1373,44 +1036,20 @@ _KYC_STATUS_TEXT = " ".join(
 _KYC_DECIDED_TEXT = ", ".join(dict.fromkeys(
     _kyc.DECIDED[_kyc.FIELD_IDENTITY] + _kyc.DECIDED[_kyc.FIELD_CONFLICT]))
 
-# Analyse documentaire — DÉRIVÉS eux aussi, du même précédent.
-# `utils/analyse_taxonomies` est pur (aucun import de modèle, aucun client
-# Firestore au chargement), donc l'enum ne peut pas dériver du vocabulaire
-# que le modèle valide. ⚠ La CATÉGORIE n'est PAS un paramètre : elle est
-# dérivée de la sous-nature par `nature_of()`. L'ajouter ici rouvrirait
-# exactement ce que l'écart assumé avec la §5.3 rend supportable.
+# Derived from pure utils/analyse_taxonomies; category derives server-side from sub-nature.
 _SOUS_NATURE_CODES = sorted(_tax.VALID_SOUS_NATURES)
 _PRIVILEGE_CODES = sorted(_tax.VALID_PRIVILEGES)
-# Annexe C — les deux axes du droit de la preuve. L'ORDRE de la table est
-# conservé (art. 2811 d'abord) : il se lit comme la disposition, et un tri
-# alphabétique mettrait « AVEU » avant « ECRIT » sans raison.
+# Preserve Civil Code article order from Annexe C.
 _MOYEN_PREUVE_CODES = list(_tax.MOYENS_PREUVE)
 _QUALIFICATION_ECRIT_CODES = list(_tax.QUALIFICATIONS_ECRIT)
 _QUALITE_RECONNAISSANCE = list(_tax.QUALITES_RECONNAISSANCE)
 
-# Phase O — DERIVED, not hand-copied (the _COVERAGE_CODES precedent):
-# utils/phases.py is pure (no model import, no Firestore at load), so the
-# enum can never drift from the vocabulary the models validate against.
-# "" is deliberately EXCLUDED from the input enums: an MCP caller either
-# phases the entry or omits the parameter — passing "" would be noise.
+# Derived from pure utils/phases ("" excluded: callers either classify or omit).
 _PHASE_CODES = [c for c in phases.VALID_PHASES if c]
 _SOUS_PHASE_CODES = [c for c in phases.VALID_SOUS_PHASES if c]
 
-# The phase pair shared by every phased write tool.
-# Concise on purpose (2026-09-30): repeated on twelve tools, beside enums
-# that are the input contract and stay whole. « Optionnel : omis = non
-# renseignée » left the SHARED text — it was the creators' truth only: on
-# an update an omitted pair leaves the classification ALONE, and the
-# reclassifiers refuse a call with neither key. So what omitting BOTH keys
-# does is said PER TOOL: ``_phase_props(on_omit=…)``, keyword-only and
-# without a default, so a new phased tool cannot forget to decide it. A
-# creator stores the record UNCLASSIFIED — never the protocol's current
-# phase, which is what the web forms offer (routes/tasks, routes/
-# time_expenses → models/protocol.get_current_phase_for_dossier; no
-# handler calls it), so a model that saw the form would otherwise expect
-# it here. ``None`` = the tool's own description already says it (update_
-# task, update_time_entry). tests/test_mcp_tools.py checks that every
-# phased tool states it somewhere, and the one of the three that fits.
+# Shared phase/sous_phase properties; callers must pass explicit on_omit behaviour matching the tool contract.
+# Creators leave phase unclassified rather than guessing protocol current phase.
 _PHASE_DESCRIPTION = (
     "Code phase du litige (axe 1 — libellés : get_reference_vocabulary "
     "kind phases ; déduit de `sous_phase` si omis)."
@@ -1652,7 +1291,7 @@ def _entry_bulk_items(label: str, fields: dict, required: list[str]) -> dict:
 
 
 def _substitutions_prop(*, expected_required: bool) -> dict:
-    """The `substitutions` array of lot 2B."""
+    """Placeholder ``substitutions`` array for ``create_template``."""
     expected: dict = {
         "type": "integer", "minimum": 1, "maximum": TEMPLATIZE_EXPECTED_MAX,
         "description": (
@@ -1700,32 +1339,16 @@ def _substitutions_prop(*, expected_required: bool) -> dict:
     }
 
 
-# ── Lot 5b — ACCOUNTING (scope athena:write since 2026-10-05) ────────────
-# Hand-copied from models.trust / models.admin_ledger (importing a model here
-# would build the Firestore client at load); tests/test_mcp_accounting.py
-# pins each against its source, so none can drift.
+# Accounting enums mirrored from trust/admin_ledger models (no Firestore init at import).
 _REGISTERS = ["trust", "admin"]
 _TRUST_DIRECTIONS = ["recette", "déboursé"]
-# models.trust.VALID_PURPOSES minus the two the MODEL reserves: « correction »
-# (a reversal mints it, nothing else may) and « virement_inter_dossiers »
-# (decision D24, 2026-09-29: only the two-leg transfer writes it —
-# trust.create_inter_dossier_transfer, which the connector never reaches;
-# moving one client's funds to another client stays in the application).
+# Excludes system-reserved « correction » and inter-dossier transfers (web-only).
 _TRUST_ENTRY_PURPOSES = [
     "avance_honoraires", "dépôt_client", "règlement", "virement_honoraires",
     "remise_client", "déboursé_tiers", "intérêts", "frais_bancaires", "autre",
 ]
 _TRUST_METHODS = ["chèque", "virement", "traite", "dépôt_direct", "comptant"]
-# models.admin_ledger: the kinds a create may carry (VALID_KINDS but the
-# correction; paiement_carte through its own two-leg writer), the kinds an
-# edit may keep or become (_EDITABLE_KINDS — a change of kind moves only
-# along KIND_MOVES, the model's table, which the handler repeats through
-# services/comptabilite), and every kind a row may show, in VALID_KINDS
-# order (correction: minted by a reversal only). The natures outside the
-# firm's results (NON_RESULT_KINDS: the lawyer's prélèvement and apport, a
-# virement interne either way — 2026-10-07 —, a TPS/TVQ remittance or
-# refund — 2026-11-07 —, a client's advance received here — 2026-11-08) and
-# the refund of an expense (REFUND_KINDS, 2026-11-08) are in all three.
+# Editable admin kinds exclude system/card-payment kinds; VALID_ADMIN_KINDS retains full display order.
 _ADMIN_ENTRY_KINDS = [
     "dépense", "recette_autre", "encaissement_facture", "prélèvement",
     "apport", "virement_interne_sortant", "virement_interne_entrant",
@@ -1771,11 +1394,7 @@ COUNTERPARTY_MAX_CHARS = 300
 REGISTER_REFERENCE_MAX_CHARS = 200
 REGISTER_DESCRIPTION_MAX_CHARS = 2000     # both models' _sanitize_data cap
 ADMIN_LEDGER_WINDOW_DAYS = 90
-# get_financial_statements: the periods one call may ask for (two years of
-# months), the sections of the statements — a literal of
-# models/financial_statements.SECTION_TITLES, in its order (pinned by
-# tests/test_mcp_financial_statements.py) — and the ids and refs one « point
-# à vérifier » carries before it says `truncated`.
+# Financial statement limits and literal section order mirrored from models/financial_statements.SECTION_TITLES.
 STATEMENT_PERIODS_MAX = 24
 _STATEMENT_SECTIONS = [
     "resultats", "flux", "bilan", "avoir", "taxes", "redressements",
@@ -1830,7 +1449,6 @@ def _register_text_props(counterparty_rule: str = "") -> dict:
     }
 
 
-# ── Registry ────────────────────────────────────────────────────────────
 
 TOOLS: dict[str, dict] = {
     "get_agenda": {
@@ -1907,16 +1525,7 @@ TOOLS: dict[str, dict] = {
     "get_dossier": {
         "title": "Détail d'un dossier",
         "description": (
-            # ≤ 2 048 characters: Claude Code cuts a description there
-            # (tests/test_mcp_descriptor_budget.py). Tightened 2026-09-30
-            # from 2 154 — every rule kept, the wording shortened; « exactly
-            # one » of the two ids is said by both input properties. The
-            # INDICATIVE warning moved from the end (past the cut) to the
-            # front, and was made TRUE on the way: it said « interruption/
-            # suspension are not computed », while this very payload's
-            # prescription_status / prescription_date_effective derive both
-            # from the recorded prescription_events (derive_prescription —
-            # arts. 2892/2896, 2904 C.c.Q.).
+            # Kept <= 2 048 chars for truncating clients; prescription fields derive from recorded events.
             (
             "Fiche complète d'un dossier par `dossier_id` ou `file_number` : "
             "`sommaire`, données judiciaires, recours et prescription, plus "
@@ -2227,12 +1836,7 @@ TOOLS: dict[str, dict] = {
                 ),
                 "limit": _limit(25),
             },
-            # `dossier_id` is deliberately NOT in `required` any more: cabinet
-            # scope has no dossier. Relaxing `required` is additive on the
-            # wire (a schema that demands less accepts strictly more), and the
-            # HANDLER re-imposes it outside cabinet scope — so an omitted
-            # dossier_id still fails loudly instead of silently becoming a
-            # firm-wide scan.
+            # `dossier_id` stays optional in schema for cabinet scope; handler enforces it outside cabinet scope.
             "additionalProperties": False,
         },
         "handler": "list_documents",
@@ -2767,14 +2371,7 @@ TOOLS: dict[str, dict] = {
             "properties": {
                 "entity_type": {
                     "type": "string",
-                    # Kept in step with VALID_ENTITY_TYPES minus
-                    # CONNECTOR_HIDDEN_ENTITY_TYPES (D7), both in
-                    # models/audit_event (hand-mirrored — the models/*
-                    # import ban): a hidden type is never offered here, and
-                    # list_deletions drops its rows. Additive
-                    # input-enum growth is safe; the OUTPUT schema types
-                    # entity_type as a plain string, so new values never
-                    # violate the structuredContent contract.
+                    # Mirrors models.audit_event.VALID_ENTITY_TYPES minus CONNECTOR_HIDDEN_ENTITY_TYPES.
                     "enum": [
                         "task", "hearing", "note", "document", "expense",
                         "time_entry", "invoice", "partie", "protocol",
@@ -2976,7 +2573,6 @@ TOOLS: dict[str, dict] = {
         },
         "handler": "get_trust_snapshot",
     },
-    # ── Write tools (require athena:write) ──────────────────────────────
     "create_note": {
         "title": "Créer une note dans un dossier",
         "description": (
@@ -3704,12 +3300,7 @@ TOOLS: dict[str, dict] = {
     },
     "update_hearing": {
         "title": "Modifier un événement du calendrier",
-        # NOT idempotentHint, unlike update_task / update_note: values
-        # already stored write nothing, but `notes_append` appends AGAIN on
-        # every identical call — so « calling repeatedly with the same
-        # arguments has no additional effect » would be false for one of its
-        # arguments, and the hint is what a client trusts before a blind
-        # retry. The family default (false) is the honest one here.
+        # Not idempotentHint: repeated calls append notes_append each time.
         "description": (
             f"ÉCRITURE — REMPLACE les champs nommés (omis = intact ; identique = sans écriture). Reporter : `date`/`start_time`/`end_time` (Montréal ; heure/durée gardées si omises). `status=\"annulée\"` retire de `get_agenda` et d'Outlook au prochain cycle ({_cron.cadence_fr('outlook')}, Montréal ; téléphone mis à jour aussitôt). `dossier_id` DÉPLACE (`\"\"` = « Général » ; série : exige `detach_from_series: true`). Bookings en attente/refusé = refusé (`decide_rendez_vous`). Bookings CONFIRMÉ : seuls `dossier_id`, `notes`, `notes_append` sont admis ici (reporter ou annuler se fait dans Outlook ; toute autre modification à l'application — seul ce connecteur est restreint). Notes sans historique."
         ),
@@ -4439,7 +4030,6 @@ TOOLS: dict[str, dict] = {
             "transaction."
         ),
     },
-    # ── Lot 3b — BILL ───────────────────────────────────────────────────
     "create_invoice": {
         "title": "Émettre une facture",
         "description": (
@@ -5011,11 +4601,7 @@ TOOLS: dict[str, dict] = {
         "concurrency": CONCURRENCY_OPTIONAL,
         "etag_readers": _PARTIE_ETAG_READERS,
     },
-    # ════════════════════════════════════════════════════════════════════
-    # Lecture du CONTENU d'un document (2026-08). L'écran de consentement
-    # nomme le fait que le contenu intégral d'une pièce transite par
-    # claude.ai — c'est la divulgation qui rend cet outil acceptable.
-    # ════════════════════════════════════════════════════════════════════
+    # Document text extraction (disclosure on consent screen covers full-document transit).
     "get_document_text": {
         "title": "Texte d'un document",
         "description": (
@@ -5166,11 +4752,7 @@ TOOLS: dict[str, dict] = {
                         "true si seule une partie du texte a été lue."
                     ),
                 },
-                # ── Annexe C — the two axes of evidence law ──────────
-                # These four were readable and editable but had NO input
-                # property, so the model could not supply them and they
-                # stayed empty on every analysis. Spotted in production
-                # 2026-08-27 on a TAL decision.
+                # Evidence-law axes from Civil Code Annexe C.
                 "moyen_preuve": {
                     "type": "string",
                     "enum": _MOYEN_PREUVE_CODES,
@@ -5206,16 +4788,11 @@ TOOLS: dict[str, dict] = {
         },
         "scope": SCOPE_WRITE,
         "idempotency": IDEMPOTENCY_OPTIONAL,
-        # Optional (finitions, contracts-6): the exemption this replaced
-        # promised « adopts expected_etag with the document edit tools
-        # (plan lot 2) », which lot 2 never did — and a lawyer's edit or
-        # confirmation of the analysis landing mid-analysis was overwritten.
-        # Omitted, the handler compare-and-sets against its own read.
+        # Optional expected_etag; handler compare-and-sets against its own read when omitted.
         "concurrency": CONCURRENCY_OPTIONAL,
         "etag_readers": ("list_documents",),
         "handler": "record_document_analysis",
     },
-    # ── Lot 2A (T7) — FILES: the document and folder edits ─────────────
     "update_document": {
         "title": "Classer un document",
         "annotations": {
@@ -5397,7 +4974,6 @@ TOOLS: dict[str, dict] = {
         "concurrency": CONCURRENCY_OPTIONAL,
         "etag_readers": _FOLDER_ETAG_READERS,
     },
-    # ── Lot 2A (T8) — FILES: new Word documents, never a changed one ────
     "fill_gabarit": {
         "title": "Remplir un gabarit",
         "description": (
@@ -5588,11 +5164,7 @@ TOOLS: dict[str, dict] = {
         "scope": SCOPE_WRITE,
         "idempotency": IDEMPOTENCY_OPTIONAL,
     },
-    # ── Lot 2A (T9) — FILES: the upload ticket (plan D4) ────────────────
-    # begin_upload's `upload_url` is the ONE capability URL a tool output
-    # carries (the documented exception to « no signed URL in output »):
-    # its persist/rehydrate hooks (mcp/handlers.py) keep it out of
-    # mcp_idempotency, and a replay re-opens a session for the SAME ticket.
+    # begin_upload returns the sole permitted capability URL (write-only staging URI, stripped before replay storage).
     "begin_upload": {
         "title": "Ouvrir un téléversement",
         "description": (
@@ -5787,9 +5359,6 @@ TOOLS: dict[str, dict] = {
             "to pass."
         ),
     },
-    # ── Lot 2B — TEMPLATIZE a document already in a dossier (READ) ──────
-    # Interpretation B (plan D5): its literals become {{…}} fields. This
-    # read counts; create_template's `substitutions` writes.
     "preview_templatize": {
         "title": "Aperçu d'une transformation en gabarit",
         "description": (
@@ -5826,10 +5395,6 @@ TOOLS: dict[str, dict] = {
         },
         "handler": "preview_templatize",
     },
-    # ── Lot 2A (T10) — TEMPLATES from a document already in a dossier ───
-    # Interpretation A (plan D5): the stored .docx is registered UNCHANGED
-    # (bar the opt-in core-properties scrub) — or, given `substitutions`
-    # (lot 2B, interpretation B), as a TEMPLATIZED copy.
     "create_template": {
         "title": "Enregistrer un document comme gabarit",
         "description": (
@@ -5999,14 +5564,7 @@ TOOLS: dict[str, dict] = {
         "concurrency": CONCURRENCY_OPTIONAL,
         "etag_readers": _TEMPLATE_ETAG_READERS,
     },
-    # ── Lot 5b — ACCOUNTING ────────────────────────────────────────────
-    # The six tools of plan decision D1, every one through
-    # services/comptabilite — the door the two web registers use. Since
-    # 2026-10-05 the READ is an ordinary read (athena:read, like the trust
-    # reads) and the five writes ordinary writes (athena:write): the lawyer
-    # removed their separate scope and switch. The writes demand an
-    # idempotency_key (a register entry is never deleted: a duplicate is for
-    # ever).
+    # Accounting tools route through services/comptabilite; writes require idempotency_key.
     "get_admin_ledger": {
         "title": "Registre d'administration",
         "description": (
@@ -6050,8 +5608,7 @@ TOOLS: dict[str, dict] = {
         },
         "handler": "get_admin_ledger",
     },
-    # 2026-11-10 (the lawyer's request): an entry's pièce justificative,
-    # CONSULTED — its text, or the photo itself (tools.IMAGE_RESULT_TOOLS).
+    # Receipt consultation returns extracted text or MCP image item via IMAGE_RESULT_TOOLS.
     "get_admin_receipt": {
         "title": "Pièce justificative d'une écriture",
         "description": (
@@ -6085,8 +5642,7 @@ TOOLS: dict[str, dict] = {
         },
         "handler": "get_admin_receipt",
     },
-    # 2026-11-10: the statements of the « Finances » page, for a series of
-    # periods computed from ONE read — the lawyer's comparatives.
+    # Financial statements compare computed period slices from a single ledger read.
     "get_financial_statements": {
         "title": "États financiers",
         "description": (
@@ -6390,9 +5946,7 @@ TOOLS: dict[str, dict] = {
     },
     "update_admin_entry": {
         "title": "Corriger une écriture d'administration",
-        # idempotentHint (the update_note precedent): values already stored
-        # write nothing, and every change demands the CURRENT etag — an
-        # identical second call is refused, never applied twice.
+        # Edit demands current etag on changes; repeats are refused.
         "annotations": {"idempotentHint": True},
         "description": (
             "COMPTABILITÉ — REMPLACE les champs nommés d'UNE écriture admin "
@@ -6810,15 +6364,7 @@ TOOLS: dict[str, dict] = {
 }
 
 
-# The key's description is DERIVED from the tool's declared policy (lot-5
-# completeness review): _write_protocol_props() says « Pass one on every
-# write » (the finitions aligned it with INSTRUCTIONS — contracts-7), the
-# optional policy's truth — on
-# the ``required`` tools it sat beside a ``required`` list naming the
-# key and a description saying « idempotency_key REQUIRED », and a model
-# reads a property description as a fact about the code. One text per
-# policy, applied here so a ninth required tool is described by its
-# declaration alone.
+# Derive idempotency_key description from each tool's declared policy.
 REQUIRED_KEY_DESCRIPTION = (
     "Clé choisie pour CETTE écriture — REQUISE ici (refusée sans clé ou si "
     "le journal de rejeu est illisible ; rejeu 24 h)."
@@ -6836,13 +6382,7 @@ def _describe_required_keys(registry: dict) -> None:
 _describe_required_keys(TOOLS)
 
 
-# The accounting WRITES (plan decision D1): trust and administration register
-# entries — the ACCOUNTING family of mcp/disclosure, DERIVED from it, never
-# listed by hand. Ordinary write tools since 2026-10-05 (scope athena:write,
-# no switch of their own); the set survives because the write protocol hooks
-# their replay (mcp/handlers registers their persistence hooks) and the reach
-# test (tests/test_mcp_accounting) pins that no OTHER tool reaches a register
-# writer.
+# Accounting write tools derived from mcp.disclosure.FAMILIES (grouped for replay hooks and AST reach guards).
 ACCOUNTING_WRITE_TOOLS: frozenset[str] = frozenset(
     name for family in disclosure.FAMILIES if family.key == "accounting"
     for name in family.tools
@@ -6871,24 +6411,13 @@ def list_tool_descriptors(granted: Optional[frozenset[str]] = None) -> list[dict
             _WRITE_ANNOTATIONS if name in WRITE_TOOLS else _READ_ONLY_ANNOTATIONS
         )
         if name in EDIT_TOOLS:
-            # DERIVED from EDIT_TOOLS, never restated per tool: an edit that
-            # replaces a stored value IS a destructive update in the spec's
-            # sense, and a future editor gets the honest hint by membership
-            # alone rather than by someone remembering to add an override.
+            # Derived from EDIT_TOOLS so edits cannot silently under-warn.
             annotations["destructiveHint"] = True
-        # DERIVED from OUTBOUND_TOOLS: a tool whose effect reaches a third
-        # party (the Outlook cancellation a refused Bookings request sends
-        # the client) interacts with an « open world » in the spec's sense;
-        # every other tool touches the practice's own records only.
+        # Derived from OUTBOUND_TOOLS for tools affecting third parties.
         annotations["openWorldHint"] = name in OUTBOUND_TOOLS
-        # A tool may correct a hint the family default gets wrong for it.
-        # complete_task is genuinely idempotent — a second call with the
-        # same status is a no-op that writes nothing — while every creator
-        # would append again.
+        # Tool-level idempotentHint override (e.g. complete_task is a safe status no-op on repeat).
         annotations.update(spec.get("annotations") or {})
-        # Verify the server-side output contract exists without emitting
-        # outputSchema on the wire (MCP-Socle parity; conformance stays pinned
-        # by tests/test_mcp_output_schemas.py against the real handlers).
+        # Keep server-side OUTPUT_SCHEMAS validation without emitting outputSchema on the wire.
         _ = OUTPUT_SCHEMAS[name]
         out.append(
             {

@@ -141,16 +141,9 @@ def _form_data() -> dict:
         # Notes
         "notes": f.get("notes", "").strip(),
     }
-    # The role travels only when posted (merge by presence): an edit posted
-    # without it keeps the stored role. Defaulting it to « client » turned
-    # any contact saved from a page whose role menu did not post — a
-    # supplier included — into a client. A create without it still gets
-    # the model's default, « client ».
+    # Merge-by-presence: unposted role or disabled supplier fields keep stored values.
     if "contact_role" in f:
         data["contact_role"] = f["contact_role"]
-    # The supplier record (2026-11-11): only the fields posted — the form
-    # disables them on a role that holds no record, so such a save leaves a
-    # record kept from a former role dormant, never erased.
     for key in SUPPLIER_RECORD_FIELDS:
         if key in f:
             data[key] = f[key].strip()
@@ -158,26 +151,10 @@ def _form_data() -> dict:
 
 
 def _form_context(partie: Optional[dict]) -> dict[str, Any]:
-    """The vocabularies every render of ``parties/form.html`` needs.
-
-    ``prefix_extra`` is a stored title the vocabulary does not know — one a
-    phone sent, kept by the model — offered as its own selected option, so
-    re-saving the form re-posts it unchanged instead of erasing it.
-
-    The compliance selects follow the same rule, for a sharper reason: the
-    identity list OPENS on « Identifié », a decided status (D1's order), so
-    a select whose value matched no option would post it as the lawyer's
-    attestation. Each current value is therefore marked ``selected`` on the
-    server (``kyc_selected``) — a page whose Alpine never ran still posts
-    the stored status — and a stored value outside the vocabulary is
-    offered as its own option (``kyc_extra``), so a save re-posts it
-    unchanged (``kyc.apply_status_transition`` keeps it).
-    """
+    """Vocabularies and server-selected current values (preventing silent attestation on submit)."""
     prefix = civilite.as_text((partie or {}).get("prefix", ""))
     kyc_selected = {f: kyc.stored_status(partie, f) for f in kyc.FIELDS}
     return {
-        # A legacy « Fonction » shows already folded into the title — what
-        # the save will store (models.partie._retire_job_role).
         "job_title_value": fold_job_role(
             civilite.as_text((partie or {}).get("job_title", "")),
             civilite.as_text((partie or {}).get("job_role", ""))),
@@ -194,10 +171,7 @@ def _form_context(partie: Optional[dict]) -> dict[str, Any]:
             if value not in kyc.STATUSES[f]
         },
         "kyc_todo": kyc.NON_VERIFIE,
-        # The supplier record's section: the roles that hold one, and the
-        # expense categories its usual category is chosen among.
         "payee_roles": list(contact_roles.PAYEE_ROLES),
-        # Shown as read (« 123456789 RT 0001 »); the model drops the spaces.
         "tax_numbers": {
             f: format_tax_number((partie or {}).get(f, "") or "")
             for f in ("numero_tps", "numero_tvq")},
@@ -225,10 +199,7 @@ def _parse_mandataires_json(raw: str) -> list[dict[str, Any]]:
 
 
 def _is_dossier_client(partie_id: str) -> bool:
-    """Is this contact a CLIENT of at least one dossier (whatever its
-    role)? The coverage report checks every dossier client, so the fiche
-    and the form show their Conformité. Display only: the lister fails open
-    (an outage hides the card, never writes anything)."""
+    """Display-only check whether contact appears in any dossier's ``client_ids``."""
     if not partie_id:
         return False
     return any(
@@ -238,18 +209,12 @@ def _is_dossier_client(partie_id: str) -> bool:
 
 
 def _kyc_presumed(partie: Optional[dict]) -> dict[str, bool]:
-    """``{field: presumed}`` from the STORED record — the edit form's note
-    beside each select (a re-rendered form holds the submitted values, which
-    carry no provenance, so the caller passes the stored record)."""
+    """Read presumed flags from the stored record (re-rendered forms lack provenance)."""
     return {field: kyc.is_presumed(partie, field) for field in kyc.FIELDS}
 
 
 def _hydrate_mandataires(entries: Optional[list]) -> list[dict[str, Any]]:
-    """Resolve each `{id, kind, notes}` entry to include the partie's display name.
-
-    Used to enrich the data passed to detail/form templates so they can render
-    each linked partie's name without doing the lookup themselves.
-    """
+    """Resolve each `{id, kind, notes}` entry to include the partie's display name."""
     out: list[dict[str, Any]] = []
     for entry in entries or []:
         if not isinstance(entry, dict):
@@ -275,11 +240,7 @@ ALL_ROLES = "tous"
 
 
 def _role_filter() -> str:
-    """The ``?role=`` filter, checked against its vocabulary (Security
-    Rules): a role, « tous », or « client » — the default view — for
-    anything else. Unchecked, an unknown role reached the model, which
-    reads it as NO filter: every contact listed under a menu reading
-    « Client »."""
+    """Validate ``?role=`` against ``ALL_ROLES`` / ``VALID_CONTACT_ROLES``, defaulting to ``client``."""
     role = request.args.get("role", "client")
     return role if role == ALL_ROLES or role in VALID_CONTACT_ROLES else "client"
 
@@ -292,10 +253,6 @@ def partie_list() -> str:
     search = request.args.get("q", "").strip()
 
     if search:
-        # Search fallback: Firestore has no full-text search, so searching
-        # still streams the (role-filtered) collection, filters in Python
-        # and slices via the legacy paginate(). Search is occasional; the
-        # default browse path below costs ~PAGE_SIZE reads per page.
         page = request.args.get("page", 1, type=int)
         parties = list_parties(
             role_filter=role_filter if role_filter != ALL_ROLES else None,
@@ -308,10 +265,7 @@ def partie_list() -> str:
         cursor = request.args.get("cursor", "") or None
         trail = parse_trail(request.args.get("trail", ""))
         effective_role = role_filter if role_filter != ALL_ROLES else None
-        # The count is issued on the CURSOR branch only. It rides the same
-        # query builder as the page read, so the same index serves both,
-        # and it fails to None (never 0) — which HIDES the leap controls
-        # rather than asserting a total the code does not have.
+        # Count fails to None (never 0) to hide leap controls rather than assert a wrong total.
         total = count_parties_page(role_filter=effective_role)
         page_no, page_offset = resolve_page(
             request.args.get("page", type=int),
@@ -326,9 +280,6 @@ def partie_list() -> str:
             cursor=cursor,
             offset=page_offset,
         )
-        # No extra_vals needed: the pagination links hx-include
-        # "#filters input, #filters select", which carries the active
-        # role tab (and the empty q) on every next/prev click.
         pagination = cursor_pagination(
             cursor=cursor,
             trail=trail,
@@ -339,12 +290,8 @@ def partie_list() -> str:
             total=total,
         )
 
-    # Attach display names (page rows only) and the identity dot: a client
-    # whose identity is not DECIDED — a presumed Claude inscription counts
-    # as open (D7), which the template alone could not know.
     for p in parties:
         p["_display_name"] = display_name(p)
-        # The row's email and phone follow the documents' choice of block.
         p["_courriel"] = selected_email(p)
         p["_telephone"] = selected_phone(p)
         p["_kyc_open"] = (
@@ -380,13 +327,7 @@ def partie_list() -> str:
 @parties_bp.route("/search")
 @login_required
 def partie_search() -> str:
-    """Return a small HTML fragment of matching parties (for autocomplete).
-
-    ``?boost=<contact_role>`` reorders (never filters) the results so that
-    role comes first — the dossier form's avocat picker boosts
-    ``avocat_adverse`` while still letting any contact be chosen (a lawyer
-    filed under « notaire » or « autre » stays reachable).
-    """
+    """Autocomplete fragment; ``?boost=<role>`` sorts matches without filtering."""
     q = request.args.get("q", "").strip()
     boost = request.args.get("boost", "").strip()
     results = list_parties(search=q) if q else []
@@ -446,50 +387,27 @@ def _compliance_signer() -> str:
     return f"Me {nom}"
 
 
-# The two checks, by their URL slug (the « Confirmer » route) and field.
 _KYC_CHECKS = (("identite", kyc.FIELD_IDENTITY),
                ("conflit", kyc.FIELD_CONFLICT))
 _KYC_FIELD_BY_SLUG = dict(_KYC_CHECKS)
-# One badge per status of kyc.STATUS_LABELS (pinned): « Identifié » takes
-# the blue « Exempté » had — decided, yet distinct from Vérifié's green.
 _KYC_BADGES = {
     "identifié": "bg-blue-100 text-blue-700",
     "vérifié": "bg-green-100 text-green-700",
     "non_vérifié": "bg-orange-100 text-orange-700",
     "conflit_détecté": "bg-red-100 text-red-700",
 }
-# A presumed status is NOT decided: amber, never the green of a verified
-# identity — at a glance the fiche must not read as verified (D7).
 _KYC_PRESUMED_BADGE = "bg-amber-100 text-amber-700"
-# …EXCEPT the one presumed outcome that is an ALARM, not an all-clear: a
-# conflict Claude detected keeps the red of a detected conflict (label
-# « (présumé) » all the same). Amber is the colour of « Vérifié (présumé) »
-# too, so softening it would make « Claude says conflict » and « Claude says
-# verified » look alike at a glance — under-warning on a deontological bar
-# to acting is the failure that costs; over-warning merely costs a look.
+# Keep red conflict alarm badge even when presumed (never soften a conflict warning to amber).
 _KYC_PRESUMED_KEEPS_ITS_BADGE = frozenset({"conflit_détecté"})
 
 
 def _kyc_day(value) -> str:
-    """« 25 septembre 2026 » in Montréal — ``""`` when there is no date
-    (a contact created with a decided status before lot 4a has none)."""
     local = to_mtl(value) if value else None
     return format_date_fr(local.date()) if local else ""
 
 
 def _kyc_view(partie: dict) -> dict:
-    """Per check: the badge, its label and the ATTRIBUTION line — composed
-    here, so the signer's name is never attached to a Claude inscription.
-
-    * presumed (inscribed by Claude, not confirmed): amber « … (présumé) »
-      — a presumed « Conflit détecté » keeps its red, an alarm is never
-      softened —, « inscrit par Claude le … — à confirmer », and the
-      « Confirmer » button;
-    * Claude's, confirmed: « confirmé le … par Me … (inscrit par Claude le
-      …) »;
-    * the lawyer's: « le … par Me … » (the text before lot 4a).
-    A missing date drops the date, never raises.
-    """
+    """Build per-check compliance badge, label, and attribution (never attribute presumed items to lawyer)."""
     signer = _compliance_signer()
     by = f" par {signer}" if signer else ""
     view: dict = {}
@@ -540,13 +458,7 @@ def _trust_card_url(dossier_id: str, client_id: str) -> str:
 
 
 def _client_financial_situation(partie_id: str, is_client_role: bool) -> dict:
-    """Fail-closed financial summary for a client's detail card (1g).
-
-    Reads client dossiers strictly so outages report « indisponible » rather
-    than 0. Lists trust balance + clickable Carte-client links, total fees
-    billed + unpaid balance, and unbilled WIP (billable hours + unbilled
-    disbursements).
-    """
+    """Fail-closed financial summary for a client's detail card."""
     out: dict[str, Any] = {
         "visible": is_client_role,
         "dossiers_available": True,
@@ -714,41 +626,23 @@ def partie_detail(partie_id: str) -> str:
         )
 
     partie["_display_name"] = display_name(partie)
-    # The heading carries the honorific suffix (« …, j.c.s. »), and the
-    # occupation and organization rows their labels: composed here, the
-    # template owns no vocabulary.
     partie["_nom_entete"] = formal_name(partie)
     partie["_occupation_label"] = occupations.occupation_label(
         partie.get("occupation", ""))
     partie["_organization_label"] = occupations.organization_label(
         partie.get("occupation", ""))
-    # « Appeler » / « Courriel » reach the person where the documents write
-    # to them — personal first for a natural person (template_fields).
     partie["_quick_phone"] = selected_phone(partie)
     partie["_quick_email"] = selected_email(partie)
-    # A « Fonction » the migration has not folded yet still shows, folded.
     partie["_poste"] = fold_job_role(
         civilite.as_text(partie.get("job_title", "")),
         civilite.as_text(partie.get("job_role", "")))
     dossiers = list_dossiers_for_partie(partie_id)
     mandataires = _hydrate_mandataires(partie.get("mandataires"))
-    # Conformité is shown for a contact whose role is « client » — and for
-    # any contact that is a CLIENT of a dossier whatever its role: the
-    # coverage report checks every dossier client, so the fiche must show
-    # what it checks. Computed ONCE, here: the card's condition, the checks'
-    # grid and the proofs block all read this one flag (one authority per
-    # derived value; the template recomputes nothing).
     conformite_kyc = partie.get("contact_role") == "client" or any(
         partie_id in (d.get("client_ids") or []) for d in dossiers
     )
     preuves = _id_proofs_view(partie_id, conformite_kyc)
-    # ?gerer=1 reopens the « Gérer » dialog — after a rename, a deletion, a
-    # consult that failed, or the uploads. Only « 1 » opens it (a query
-    # filter is checked against its vocabulary), and only where the block
-    # shows at all.
     preuves["ouvert"] = preuves["visible"] and request.args.get("gerer") == "1"
-    # The supplier record of a supplier or a professional, as read (the
-    # template owns no vocabulary); none for another role, even a dormant one.
     fiche_fournisseur = None
     if partie.get("contact_role") in contact_roles.PAYEE_ROLES:
         categorie = partie.get("categorie_depense_defaut") or ""
@@ -772,25 +666,8 @@ def partie_detail(partie_id: str) -> str:
         preuves=preuves,
         preuves_config=_id_proofs_config(partie_id, preuves["ouvert"]),
         kyc_view=_kyc_view(partie),
-        # Signataire des vérifications de conformité. Le gabarit lisait
-        # `config.FIRM_NAME` directement ; la valeur vit maintenant dans
-        # settings/cabinet, et le libellé se compose ici (« le gabarit ne
-        # possède que le libellé, jamais une transformation »).
-        #
-        # Il lit le nom du JURISTE, jamais celui du cabinet : une attestation
-        # d'identité est signée par une personne. La mention est DÉRIVÉE À LA
-        # LECTURE, sans instantané au dossier — renommer le champ
-        # réattribuerait donc toutes les attestations passées, ce qui est
-        # précisément pourquoi il ne doit jamais pointer sur `organisation`.
-        # Bandeau d'arrivée : Réception redirige ICI après avoir créé ou mis à
-        # jour une fiche depuis une ouverture du portail, et doit pouvoir dire
-        # ce qui vient de se passer (« vérifiez et complétez », combien de
-        # champs appliqués, combien de contacts adverses créés). Sans lui, le
-        # message était construit puis silencieusement perdu.
         message=sanitize(request.args.get("message", ""), max_length=300),
-        # Bandeau d'erreur : un « Supprimer » REFUSÉ revient ici avec la
-        # raison (contact lié à un dossier, mandataire d'un autre contact).
-        # 600 et non 300 : la raison nomme jusqu'à trois contacts.
+        # Max 600 chars so delete refusals naming up to three linked contacts stay intact.
         erreur=sanitize(request.args.get("erreur", ""), max_length=600),
         role_labels=ROLE_LABELS,
         mandataires=mandataires,
@@ -824,7 +701,6 @@ def partie_new() -> str:
 def partie_create() -> str:
     """Handle new partie form submission."""
     data = _form_data()
-    # The lawyer's form: a decided status set here is HIS attestation (D7).
     partie, errors = create_partie(data, kyc_source=kyc.SOURCE_JURISTE)
 
     if errors:
@@ -839,8 +715,6 @@ def partie_create() -> str:
             **_form_context(data),
         )
 
-    # The phone's address book: the card, or its tombstone for a role it
-    # never carries (services/carnet.py, Change Impact item 2).
     apres_ecriture_contact(partie)
 
     return redirect_after_post(
@@ -877,9 +751,7 @@ def partie_update(partie_id: str) -> str:
     """Handle edit form submission."""
     expected = edit_conflict.submitted_etag()
     data = _form_data()
-    # The lawyer's form (D7): a CHANGED status becomes his decision; an
-    # unchanged one — a presumed Claude inscription re-submitted by an
-    # unrelated save — keeps its provenance. Only « Confirmer » confirms.
+    # Unchanged presumed KYC status preserves its MCP provenance; only « Confirmer » or change decides it.
     partie, errors = update_partie(
         partie_id, data, expected_etag=expected,
         kyc_source=kyc.SOURCE_JURISTE)
@@ -894,13 +766,8 @@ def partie_update(partie_id: str) -> str:
         data["id"] = partie_id
         stored = get_partie(partie_id)
         if "contact_role" not in data:
-            # Not posted, so not changed: the page shows the stored role —
-            # never « client », which a resubmission would then save.
             data["contact_role"] = (stored or {}).get("contact_role", "")
         for key in SUPPLIER_RECORD_FIELDS:
-            # Not posted (its fieldset was disabled): shown as stored —
-            # never blank, which a switch back to a payee role would then
-            # post, erasing the record.
             if key not in data:
                 data[key] = (stored or {}).get(key, "")
         return render_template(
@@ -916,30 +783,16 @@ def partie_update(partie_id: str) -> str:
             **_form_context(data),
         )
 
-    # A role change in or out of the phone's address book moves the card
-    # (services/carnet.py, Change Impact item 2).
     apres_ecriture_contact(partie)
 
     return redirect_after_post(
         url_for("parties.partie_detail", partie_id=partie_id))
 
 
-# ── Conformité : « Confirmer » une inscription présumée (D7) ─────────────
-
-
 @parties_bp.route("/<partie_id>/conformite/<check>/confirmer", methods=["POST"])
 @login_required
 def kyc_confirm(partie_id: str, check: str) -> Response:
-    """The lawyer confirms a check Claude INSCRIBED (presumed until now).
-
-    A plain form POST (CSRF enforced by the blueprint) carrying the etag the
-    fiche was rendered from — a confirmation says « I read THIS version »,
-    so an inscription that changed since is refused, never confirmed
-    unseen. Answered by a redirect to the fiche, always in 2xx after it:
-    ``?message=`` on success, ``?erreur=`` (the model's French refusal) on
-    refusal. The contact's etag moves, so the ``parties`` CTag is bumped
-    (DavX5's next If-Match PUT would 412 otherwise).
-    """
+    """Confirm a presumed compliance check against its rendered ``expected_etag``."""
     field = _KYC_FIELD_BY_SLUG.get(check)
     if field is None or not partie_id.strip():
         return redirect(url_for("parties.partie_list"))
@@ -976,19 +829,12 @@ def partie_delete(partie_id: str) -> str:
 
     if success:
         apres_suppression_contact(partie_id)
-        # Append-only deletion trail (PA-G06).
         record_deletion(
             "partie", partie_id,
             title=display_name(existing) if existing else "",
             status=(existing or {}).get("contact_role", ""),
         )
 
-    # A REFUSED deletion lands back on the contact's own page with the
-    # French reason in a red banner — it used to redirect to the LIST like a
-    # success, so a contact still linked to a dossier, or still the
-    # mandataire of another contact, silently stayed while the lawyer
-    # believed it gone (lot 0b review). Always a redirect: htmx swaps 2xx
-    # only, and the confirmation dialog is a plain form POST anyway.
     if success or error == PARTIE_NOT_FOUND:
         target = url_for("parties.partie_list")
     else:
@@ -1001,10 +847,7 @@ def partie_delete(partie_id: str) -> str:
 # ── Export ───────────────────────────────────────────────────────────────
 
 
-# « _courriel » / « _ville » sont DÉRIVÉS (motif de _display_name) : lire
-# email/address_city bruts exportait toute personne morale sans courriel ni
-# ville — son adresse et son courriel vivent dans le bloc professionnel, le
-# formulaire masquant le bloc personnel pour une entreprise.
+# Export derived email/city so organizations (stored in work fields) keep values.
 _EXPORT_COLUMNS_CSV = [
     ("_display_name", "Nom"),
     ("contact_role", "Rôle"),
@@ -1037,8 +880,6 @@ def _get_export_parties() -> list[dict]:
     )
     for p in parties:
         p["_display_name"] = display_name(p)
-        # L'adresse et le courriel RETENUS — la même autorité que les
-        # gabarits, l'accusé du portail et le connecteur MCP.
         p["_ville"] = selected_address(p).get("city", "")
         p["_courriel"] = selected_email(p)
         p["contact_role"] = ROLE_LABELS.get(p.get("contact_role", ""), p.get("contact_role", ""))
@@ -1076,42 +917,14 @@ def export_pdf_route() -> Response:
     )
 
 
-# ── Preuves d'identité (lot 2 of the compliance work, 2026-11) ───────────
-#
-# A contact's proofs of identity (art. 22, RLRQ c. B-1, r. 5): the fiche's
-# « Preuves d'identité » block, inside its Conformité card, and the
-# « Gérer » dialog. Every rule and every Storage verb belongs to the model
-# (``models/piece_identite.py``); these routes map its closed outcome codes
-# to HTTP or to a banner, and journal what the model says happened:
-#
-# * the two JSON endpoints the dialog's script fetches — the upload
-#   session, the filing — keep their 4xx/5xx, like ``documents.api_*``:
-#   fetch reads them, htmx never does;
-# * consult, rename and delete answer with a REDIRECT to the fiche, the
-#   dialog reopened (``?gerer=1``) with its banner (``?message=`` /
-#   ``?erreur=``) — a 200 carrying ``HX-Redirect`` under htmx
-#   (``routes/_helpers.redirect_after_post``): Rule 8, never a 422 (the
-#   ``kyc_confirm`` pattern).
-#
-# The uid comes only from ``utils.storage_identity``. Logs carry ids only
-# (« Do not log PII »): never a display name, a file name, a storage path
-# or a signed URL — the session URL and the signed URL are capabilities,
-# handed to the uploading script or to the browser's redirect, never
-# logged nor rendered in a page.
+# ── Preuves d'identité ───────────────────────────────────────────────────
+# JSON endpoints keep 4xx/5xx for fetch; form/GET actions redirect to ?gerer=1.
+# Logs carry IDs only (never names, storage paths, or upload/signed URLs).
 
 ID_PROOF_RENAMED = "Nom du document modifié."
 ID_PROOF_DELETED = "Preuve d'identité supprimée."
-# Never shown in practice: the model gives every refusal its French
-# sentence. A banner is still never empty.
 _ID_PROOF_FALLBACK = "L'opération n'a pas abouti — rechargez la page."
 
-# The HTTP status of every NON-success code the two JSON endpoints answer:
-# each code of SESSION_CODES and FILING_CODES but ok / verse / rejoue
-# (pinned by the tests). « incertain » is a 503 with Retry-After: the
-# script re-posts the finalization once, which settles it only when the
-# store answers (rejoue, or verse). A re-post that meets the same outage
-# answers like any filing whose first read failed (« indisponible », « Rien
-# n'a été enregistré »): the page then keeps the uncertain sentence.
 _ID_PROOF_JSON_STATUS = {
     piece_identite.CODE_FORME: 400,
     piece_identite.CODE_REFUS: 422,
@@ -1122,27 +935,19 @@ _ID_PROOF_RETRY_SECONDS = 2
 
 
 def _id_proof_day(value: object) -> str:
-    """« 2 novembre 2026 » — a proof's filing day in Montréal (Rule 5);
-    ``""`` when the stored value is not an instant (a hand edit)."""
     if not isinstance(value, datetime):
         return ""
     return format_date_fr(to_mtl(value).date())
 
 
 def _id_proof_row(proof: dict) -> dict:
-    """One proof as the card and the dialog show it."""
     name = proof.get("display_name")
     size = proof.get("file_size")
     return {
         "id": proof.get("id") or "",
-        # A stored name that is no text (a hand edit) shows the neutral
-        # name rather than an empty row.
         "display_name": (name if isinstance(name, str) and name.strip()
                          else piece_identite.NEUTRAL_NAME),
-        # The PROOF's own etag: the rename and delete forms commit only
-        # against the version the dialog showed.
         "etag": concurrency.etag_of(proof),
-        # _file_icon's `kind` (pdf | image | file → its glyph).
         "icone": get_file_icon(proof.get("file_type") or ""),
         "taille": (format_file_size(size)
                    if isinstance(size, int) and not isinstance(size, bool)
@@ -1152,23 +957,7 @@ def _id_proof_row(proof: dict) -> dict:
 
 
 def _id_proofs_view(partie_id: str, conformite_kyc: bool) -> dict:
-    """The proofs block of the fiche — composed HERE, read alike by the
-    card (``parties/_pieces_identite.html``) and the « Gérer » dialog
-    (``parties/_pieces_identite_gestion.html``).
-
-    ``liste`` (not ``items``: Jinja would read ``preuves.items`` as the
-    dict's method) is empty both when the contact holds no proof and when
-    the read FAILED; ``indisponible`` tells the two apart, so a failed read
-    never shows « aucune » (``list_proofs`` is the fail-open reader:
-    display only). ``tronquee``: the read met more than the cap.
-
-    ``visible`` — the Conformité rule (*conformite_kyc*) OR at least one
-    proof held: a role change must never strand confidential files out of
-    reach. A failed read on a contact that is not a client shows nothing:
-    unknown is not claimed. ``detenues`` adds a sentence to the contact's
-    delete dialog (the model refuses that deletion; the sentence informs).
-    ``ouvert`` is set by the caller (``?gerer=1``).
-    """
+    """Build proof-of-identity view context (``liste`` avoids dict ``items`` clash in Jinja)."""
     listing = piece_identite.list_proofs(partie_id)
     liste = ([_id_proof_row(proof) for proof in listing.proofs]
              if listing is not None else [])
@@ -1187,16 +976,6 @@ def _id_proofs_view(partie_id: str, conformite_kyc: bool) -> dict:
 
 
 def _id_proofs_config(partie_id: str, ouvert: bool) -> dict:
-    """What the dialog's script reads from the page — every URL built by
-    the server (the script composes none), in a ``<script
-    type="application/json">`` (server data stays out of the script, CSP).
-    ``suivant``: the fiche with the dialog reopened, once every file of a
-    batch is filed; ``fiche``: the fiche alone, when the dialog closes
-    after a file was filed or its filing left unconfirmed (the list then
-    shows whether the proof is there). ``incertain``: the model's sentence
-    for a filing whose outcome stayed unknown (its single source,
-    ``FILING_UNCERTAIN``), which the page shows when a finalization's
-    answer was lost on the way and the one re-post did not settle it."""
     return {
         "ouvert": bool(ouvert),
         "televersement": url_for("parties.id_proof_session",
@@ -1213,9 +992,6 @@ def _id_proofs_config(partie_id: str, ouvert: bool) -> dict:
 
 def _back_to_proofs(partie_id: str, *, message: str = "",
                     erreur: str = "") -> Response:
-    """Redirect to the fiche, the « Gérer » dialog reopened with its
-    banner — a 200 carrying ``HX-Redirect`` under htmx (Rule 8: always a
-    2xx after the redirect, never a 422)."""
     params = {"gerer": "1"}
     if message:
         params["message"] = message
@@ -1227,7 +1003,6 @@ def _back_to_proofs(partie_id: str, *, message: str = "",
 
 
 def _id_proof_ids(partie_id: object, proof_id: object = None) -> dict:
-    """The log fields of a proof — ids from the URL, CR/LF neutralized."""
     ids = {"partie_id": sanitize_log_value(partie_id)}
     if proof_id is not None:
         ids["proof_id"] = sanitize_log_value(proof_id)
@@ -1240,22 +1015,13 @@ def _json_payload() -> dict:
 
 
 def _text(value: object) -> str:
-    """A JSON field as the model expects it: a string, or ``""`` (which
-    the model refuses in French) — never coerced, never trimmed: the model
-    judges the exact string."""
     return value if isinstance(value, str) else ""
 
 
 def _json_refusal(outcome) -> Response:
-    """A JSON endpoint's answer to a non-success code — the model's French
-    sentence, the code's status."""
     body = {"erreur": " ".join(outcome.errors) or _ID_PROOF_FALLBACK}
     if outcome.code == piece_identite.CODE_INCERTAIN:
-        # Both objects were KEPT (the model's declared exception): one more
-        # finalization — idempotent through the reserved id and the
-        # create-only copy — settles it only when the store answers
-        # (rejoue, or verse). Any other answer to it leaves the outcome
-        # unknown: the page keeps THIS sentence, never the re-post's.
+        # Both objects kept so one idempotent retry can settle.
         body["incertain"] = True
     resp = jsonify(body)
     resp.status_code = _ID_PROOF_JSON_STATUS.get(outcome.code, 500)
@@ -1268,25 +1034,13 @@ def _json_refusal(outcome) -> Response:
                   methods=["POST"])
 @login_required
 def id_proof_session(partie_id: str) -> Response:
-    """Open the browser's DIRECT upload of one proof (JSON ``{name,
-    size}``; CSRF in the ``X-CSRFToken`` header).
-
-    The model judges the name, its extension, the declared size, the
-    contact and the cap BEFORE a byte moves, reserves the proof's id and
-    opens a create-only resumable session on its staging name. 200
-    ``{url, objet}`` — ``url`` is a write capability, handed to the
-    uploading script only, never logged —; 422 a refusal; 503 a store
-    failure or a uid that cannot name a Storage prefix.
-    """
+    """Open resumable direct upload URL (write capability; never logged)."""
     payload = _json_payload()
     try:
         user_id = storage_identity.request_uid()
     except storage_identity.StorageIdentityUnavailable as exc:
         return jsonify({"erreur": storage_identity.public_message(exc)}), 503
-    # The session's CORS origin is the PAGE's. In production TLS ends
-    # upstream of gunicorn and there is no ProxyFix: request.scheme would
-    # read « http » and the browser would refuse the PUTs — https is
-    # FORCED there (routes/documents.api_televersement's rule).
+    # Force https in production where TLS terminates upstream so CORS origin matches.
     scheme = "https" if Config.ENV == "production" else (request.scheme or "http")
     outcome = piece_identite.open_proof_upload(
         partie_id, _text(payload.get("name")), payload.get("size"), user_id,
@@ -1301,16 +1055,7 @@ def id_proof_session(partie_id: str) -> Response:
 @parties_bp.route("/<partie_id>/pieces-identite/finaliser", methods=["POST"])
 @login_required
 def id_proof_finalize(partie_id: str) -> Response:
-    """File an uploaded staging object as a proof of the contact (JSON
-    ``{objet, name}``).
-
-    200 ``{ok, proof_id, suivant}`` when the proof is filed — by this call
-    (``verse``: the one ``id_proof_filed`` event) or already (``rejoue``: a
-    replay, nothing new, no event); 400 « Requête invalide. » for a staging
-    name that is not this module's shape (nothing touched); 422 a refusal;
-    503 a store failure, or ``incertain`` (``"incertain": true`` and
-    ``Retry-After``) — the script then re-posts this finalization ONCE.
-    """
+    """Attach staged identity proof object to contact."""
     payload = _json_payload()
     try:
         user_id = storage_identity.request_uid()
@@ -1341,15 +1086,7 @@ def id_proof_finalize(partie_id: str) -> Response:
 @parties_bp.route("/<partie_id>/pieces-identite/<proof_id>")
 @login_required
 def id_proof_consult(partie_id: str, proof_id: str) -> Response:
-    """« Consulter » — a 302 to a 15-minute signed URL that SHOWS the file
-    (inline, under its display name). The URL is minted on the click and
-    never embedded in a page.
-
-    Every failure lands back on the fiche, the dialog open, with its own
-    French sentence — logged, never swallowed: the record unreadable, the
-    proof gone, its stored path not this module's shape, its file missing,
-    the reload or the signing failed.
-    """
+    """Redirect 302 to a short-lived signed Storage URL."""
     ids = _id_proof_ids(partie_id, proof_id)
     try:
         proof = piece_identite.get_proof_strict(partie_id, proof_id)
@@ -1369,8 +1106,7 @@ def id_proof_consult(partie_id: str, proof_id: str) -> Response:
         log_unexpected("id proof: object missing", exc_info=False, **ids)
         return _back_to_proofs(partie_id, erreur=piece_identite.OBJECT_MISSING)
     except Exception as exc:
-        # The reload or the signing: their text can name the object, so
-        # the class only, never a traceback.
+        # Log class name only so object names cannot reach logs.
         log_unexpected("id proof: signing failed", exc_info=False,
                        error_type=type(exc).__name__, **ids)
         return _back_to_proofs(partie_id, erreur=piece_identite.CONSULT_FAILED)
@@ -1381,11 +1117,6 @@ def id_proof_consult(partie_id: str, proof_id: str) -> Response:
                   methods=["POST"])
 @login_required
 def id_proof_rename(partie_id: str, proof_id: str) -> Response:
-    """Rename one proof — compare-and-set on the etag its row was rendered
-    with (``expected_etag``, required by the model). The typed name is
-    trimmed here, as every form field is; the model judges the exact
-    string it would store, and refuses rather than alters it. An unchanged
-    name writes nothing and says nothing."""
     expected = edit_conflict.submitted_etag()
     outcome = piece_identite.rename_proof(
         partie_id, proof_id, request.form.get("display_name", "").strip(),
@@ -1405,16 +1136,7 @@ def id_proof_rename(partie_id: str, proof_id: str) -> Response:
                   methods=["POST"])
 @login_required
 def id_proof_delete(partie_id: str, proof_id: str) -> Response:
-    """Delete one proof for good (D6): the model erases its file by
-    generation, then deletes its record EXACTLY ONCE.
-
-    Only the model's ``supprime`` means THIS call removed the record: then,
-    and only then, ONE neutral row joins the deletion trail — the title is
-    « Preuve d'identité », never the display name (``audit_events`` is
-    write-once, and a name typed by hand must not outlive the erased file)
-    — and the one ``id_proof_deleted`` event is logged. ``deja`` (a double
-    submission's other half found the record gone) writes nothing and
-    says so, without alarm: the proof is deleted."""
+    """Erase proof file and record; log neutral title in write-once deletion audit."""
     expected = edit_conflict.submitted_etag()
     outcome = piece_identite.delete_proof(partie_id, proof_id,
                                           expected_etag=expected)

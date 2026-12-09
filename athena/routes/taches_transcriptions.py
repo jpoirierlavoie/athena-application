@@ -1,4 +1,4 @@
-"""Tâche planifiée — capture ciblée des transcriptions et résumés Copilot Teams (Lot 3).
+"""Tâche planifiée — capture ciblée des transcriptions et résumés Copilot Teams.
 
 Blueprint MACHINE : sans @login_required et exempté de CSRF (main.py),
 accessible uniquement par Cloud Scheduler / App Engine Cron via l'en-tête

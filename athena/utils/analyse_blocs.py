@@ -1,85 +1,17 @@
-"""The blocs of the « Théorie de la cause » — located, never guessed. PURE.
+"""Blocs parser and structural editor for the « Théorie de la cause » note (pure stdlib).
 
-The dossier's analyse note (``models/note.py``, ``is_analyse``) is Markdown
-seeded with a heading block and eight blocs, « ## Bloc A — … » to « ## Bloc
-H — … ». Nothing in the application parsed them until this module: the
-Analyse tab renders the raw Markdown, and the lawyer edits the whole text
-through the ordinary note form — renaming a bloc's title after its letter,
-adding rubrics, deleting a heading. Plan decision D8 lets the connector
-replace or complete ONE bloc, or rewrite the whole note keeping the eight
-headings; every such write needs a locator that is right, or refuses.
-
-What a bloc is
---------------
-A bloc heading is a line that STARTS with ``## Bloc <LETTER>`` — level two
-exactly (``##`` then a space or tab), the word « Bloc » (any case), a
-letter A–H (any case), then the end of the line or a character that is not
-a letter or a digit. Whatever follows is the lawyer's title and is kept
-verbatim: matching is on the LETTER. « ## Bloc A — Identification »,
-« ## Bloc A: Cadre » and « ## bloc a » are bloc A; « ## Bloc Ab »,
-« ### Bloc A » and « ##Bloc A » are not.
-
-A bloc's ZONE runs from its heading to the next level-one or level-two
-heading, or to the end of the text. Its BODY is the zone minus the heading
-line and minus its TAIL — the trailing blank lines around at most one
-thematic break (``---``, ``***``, ``___``), the separator the seed puts
-between blocs. The ENTÊTE (key ``entete``) is everything before the first
-bloc heading; a level-one heading on its first line is its « heading » and
-is kept like a bloc's. A zone that ends on a level-one or level-two heading
-that is NOT a bloc leaves a gap before the next bloc — « interstitial »
-text, never touched by a bloc operation.
-
-Headings are recognised the way the renderer recognises them — Python-
-Markdown with ``fenced_code``, the pipeline of the Analyse tab and of the
-Word print: a heading line starts at column 0 (``#foo`` is a level-one
-heading there, so it is a boundary here too); a line inside a fenced code
-block is never a heading. A fence is a column-0 run of three or more
-backticks or tildes; it OPENS only when the rest of its line is what the
-renderer accepts there — nothing, a language word, ``{attrs}`` or
-``hl_lines="…"`` (« ``` du texte » is text, and so are the headings under
-it) — and it is a code block ONLY if a later line carries the very same
-run followed by nothing but blanks. An unclosed fence renders as text, and
-its « headings » render as headings, so they count. Setext
-headings (a line underlined with ``===``/``---``) are not zone boundaries;
-the insertion rules below keep an operation from ever creating one.
-
-Refuse, never guess
--------------------
-A bloc operation needs EVERY letter present exactly once
-(:attr:`Structure.editable`). The rule is broader than « the target is
-unique » on purpose: when a heading is missing, its content now sits in the
-PREVIOUS bloc's zone — appending « at the end of bloc E » after the lawyer
-deleted « ## Bloc F » would land after F's orphaned text, a location the
-parser could only guess. Order is not required to edit (a reordered note
-locates unambiguously), but :func:`validate_full_rewrite` requires it: a
-full rewrite is the moment the eight headings are laid out as D8 fixes
-them.
-
-Every operation re-parses its result and refuses (``structure_modifiee``)
-unless every segment outside its target — the other blocs, the entête, the
-interstitial text — is byte-identical and the target's heading line is
-unchanged. That post-check is the authority; the pre-checks on the inserted
-text (no level-one or level-two heading, ATX or setext, outside a code
-block; no fence left open) exist to name the reason. An inserted fence can,
-for instance, pair with a fence the lawyer left unclosed further down the
-note and swallow the next bloc's heading — only the re-parse can see that.
-
-Refusals are :class:`BlocStructureError` (a ``ValueError``) carrying a
-machine code and LETTERS only — never a heading's text or any content, so a
-refusal can travel to a log line or a tool error without quoting privileged
-prose (the discipline of ``mcp/handlers``).
-
-Linearity (CWE-1333)
---------------------
-No regular expression at all: every scan is a single forward pass over the
-text, lines are cut with ``str.find`` whose search positions only move
-forward, and the fence pairing walks each run's closer list once. The
-worst case is linear in the text — ``tests/test_analyse_blocs.py`` times it
-on adversarial inputs at the note's size cap and pins the absence of ``re``.
-The doctrine is ``utils/docx_fill``'s: a ``.*?`` under ``re.DOTALL`` cost
-this repository 45 seconds on 465 KB.
-
-Stdlib only; no Firestore, no Flask, no model import.
+Parses Markdown seeded with ``## Bloc <LETTER>`` (A–H) headings:
+* Matching is on level-2 ATX ``## Bloc <LETTER>`` (end of line or non-alnum
+  after letter), keeping the lawyer's title intact.
+* Zone spans to the next ATX level 1/2 heading outside a valid Python-Markdown
+  fenced code block (closing run required); body excludes leading heading and
+  trailing blank lines / single thematic break (``---``/``***``/``___``).
+  ``entete`` precedes the first bloc; non-bloc headings create interstitial
+  gaps left untouched by bloc operations.
+* Fails closed (:class:`BlocStructureError` carrying codes and letters only,
+  never privileged note text) unless every letter A–H appears once. Every edit
+  re-parses and verifies all non-target segments stayed byte-identical.
+* Linear CWE-1333 invariant: no ``re``, forward-only scans with ``str.find``.
 """
 
 from __future__ import annotations
@@ -164,14 +96,10 @@ class _Line:
 
 
 def _split_lines(content: str) -> list[_Line]:
-    """Cut *content* at ``\\r\\n``, ``\\r`` and ``\\n`` — the three endings the
-    renderer normalises — in ONE forward pass.
+    """Split on ``\\r\\n``, ``\\r``, and ``\\n`` in one forward pass.
 
-    Never ``str.splitlines``: it also cuts at U+2028, U+0085 and the form
-    feed, which the renderer does not, so a pasted paragraph separator would
-    move a heading the reader never sees. Each ``find`` resumes from the
-    current position and its result is cached until passed, so no character
-    is scanned twice per ending kind.
+    Avoids ``str.splitlines()``, which also splits on U+2028/U+0085/FF unlike
+    the Markdown renderer.
     """
     lines: list[_Line] = []
     n = len(content)
@@ -268,19 +196,10 @@ _HL_LINES = "hl_lines="
 
 
 def _fence_opens(rest: str) -> bool:
-    """Whether a fence line whose run is followed by *rest* can OPEN a code
-    block — Python-Markdown's opening-line grammar (``fenced_code``'s
-    ``FENCED_BLOCK_RE``), read without a regex.
+    """Match Python-Markdown ``fenced_code`` opening-line grammar without regexes.
 
-    After optional blanks: either ``{attrs}`` closing the line, or an
-    optional language word (``\\w`` — letters, digits, ``_`` — and
-    ``#.+-``), optional blanks, an optional ``hl_lines="…"`` (or ``'…'``),
-    optional blanks, then the end of the line. Anything else — « ``` du
-    texte », « ~~~ ~~~ » — is NOT an opener: the renderer shows the line as
-    text and the headings under it as headings. Tabs count as blanks (the
-    renderer expands them before this step). An ``hl_lines`` value whose
-    quote closes on a LATER line is not followed (the renderer would; no
-    théorie de la cause writes one).
+    Accepts optional blanks followed by ``{attrs}`` or an optional language word
+    plus optional ``hl_lines="..."``; anything else renders as plain text.
     """
     s = rest.replace("\t", " ").lstrip(" ")
     if not s:
@@ -306,19 +225,7 @@ def _fence_opens(rest: str) -> bool:
 
 
 def _fence_marks(lines: list[_Line]) -> tuple[list[bool], list[bool]]:
-    """``(fenced, unpaired)`` per line.
-
-    ``fenced[i]`` — line *i* is a fence line or inside a code block, so it
-    can be neither a heading nor a separator. ``unpaired[i]`` — line *i*
-    could OPEN a code block (:func:`_fence_opens`) but no later line closes
-    it (the renderer shows it as text — and an inserted one could pair with
-    a fence further down).
-
-    Python-Markdown's pairing, reproduced in one pass: scanning top-down,
-    the first line that can open (:func:`_fence_opens`) and has a LATER
-    line with the same run and nothing but blanks after it opens a block
-    ending on the first such line; the scan resumes after it.
-    """
+    """Return ``(fenced, unpaired)`` flags per line matching Python-Markdown pairing."""
     runs = [_fence_run(line.text) for line in lines]
     closers: dict[str, list[int]] = {}
     for i, (line, run) in enumerate(zip(lines, runs)):
@@ -393,7 +300,7 @@ class Structure:
 
     @property
     def ok(self) -> bool:
-        """Editable AND in the order D8 lays them out."""
+        """Editable and in canonical A–H order."""
         return self.editable and self.in_order
 
     def zone(self, key: str) -> Zone:
@@ -524,14 +431,7 @@ def structure(content: str) -> dict:
 
 
 def check_insertable(text: str) -> None:
-    """Refuse text that would restructure the note once inserted.
-
-    No level-one or level-two heading outside a code block — ATX
-    (« # », « ## », « #foo ») or setext (a non-blank line followed by a line
-    of ``=`` and ``-`` only, mixed or not) — and no line that could open a
-    code block left unpaired: an unclosed fence could pair with one further
-    down the note.
-    """
+    """Refuse text containing unclosed code fences or level 1–2 headings (ATX/setext) outside code blocks."""
     lines = _split_lines(text)
     fenced, unpaired = _fence_marks(lines)
     if any(unpaired):
@@ -650,14 +550,10 @@ def replace_bloc(content: str, key: str, text: str) -> str:
 def append_to_bloc(
     content: str, key: str, text: str, *, stamp: Optional[str] = None,
 ) -> str:
-    """*content* with *text* added at the END of zone *key*'s body.
+    """Append *text* to the end of zone *key*'s body, preserving other bytes intact.
 
-    The existing body is kept byte for byte; a blank line separates the
-    addition from it and from a following separator. *stamp* — an optional
-    ONE-line provenance mention (the caller's words, e.g. « *Ajouté par
-    Claude le …* ») — is placed on its own paragraph before the text. It is
-    never a ``---`` separator: inside a bloc that would read as a bloc
-    boundary.
+    *stamp*, if given, is placed on its own preceding paragraph (never a ``---``
+    thematic break, which would act as a separator).
     """
     zone = parse(content).zone(key)
     check_insertable(text)
@@ -683,14 +579,9 @@ def append_to_bloc(
 def apply_operations(
     content: str, operations: Iterable[dict], *, stamp: Optional[str] = None,
 ) -> str:
-    """Apply ``[{"bloc": key, "mode": "replace"|"append", "content": str}]``
-    in order, each on the result of the previous one — the whole list or
-    nothing (a refusal raises before anything is returned).
+    """Apply ``[{"bloc": key, "mode": "replace"|"append", "content": str}]`` atomically.
 
-    A key may appear once per call: two operations on one bloc have no
-    single order a reader could predict. Every operation names its
-    ``content`` — an empty string empties a bloc on purpose, but a MISSING
-    one is refused rather than read as « replace with nothing ».
+    Each target key may appear at most once and must carry ``content`` explicitly.
     """
     ops = list(operations)
     for op in ops:

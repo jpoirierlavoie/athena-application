@@ -8,30 +8,14 @@ can still populate Firestore for future admin UI use.
 from typing import Optional
 
 
-# ── In-memory court-location (palais de justice) table ────────────────
-# Key: stable ASCII slug → dict with the MJQ-published civic address.
-#
-# WHY A SEPARATE TABLE FROM _GREFFES: a location is a *building*; a
-# greffe is a *registry* that sits in one. The relationship is neither
-# 1:1 nor total — several greffes have no fixed building at all
-# (itinerant circuit court), and one greffe can serve many localities,
-# which a single "palais_key" cannot express. Greffes point here via
-# their "palais_key"; None means "ADDRESS UNKNOWN" — never "no address
-# exists" (see below).
-#
-# `location_type` mirrors the MJQ's own split between a full palais de
-# justice and a point de service de justice. NOTE it is NOT the same
-# notion as the greffe-level `point_de_service` flag, which marks
-# itinerant circuit greffes (614/625/635/640/652) — the two disagree on
-# the eight MJQ points de service by design; don't conflate them.
-#
-# Address fields mirror the `parties` address convention (street holds
-# civic number + name, unit separate, full province/country names) so a
-# resolved address drops straight into the existing address shape.
-#
-# Source: MJQ, « Trouver un palais de justice » — extracted 2026-07-15.
-# 43 palais de justice + 8 points de service de justice. Verify the
-# official listing before any signification or filing; addresses move.
+# In-memory court-location (palais de justice) table
+# Key: stable ASCII slug -> dict with MJQ civic address.
+# Separate from _GREFFES because itinerant circuit greffes have no fixed
+# building and one greffe can serve multiple localities. ``location_type``
+# reflects the MJQ building type, which intentionally differs from the
+# greffe-level ``point_de_service`` circuit flag.
+# 43 palais de justice + 8 points de service de justice; verify official MJQ
+# listings before signification or filing.
 
 _PALAIS: dict[str, dict] = {
     "alma": {"name": "Alma", "location_type": "palais", "street": "725, rue Harvey Ouest", "unit": "", "city": "Alma", "province": "Québec", "postal_code": "G8B 1P5", "country": "Canada", "mailing_address": ""},
@@ -81,7 +65,7 @@ _PALAIS: dict[str, dict] = {
     "val-dor": {"name": "Val-d'Or", "location_type": "palais", "street": "900, 7e Rue", "unit": "", "city": "Val-d'Or", "province": "Québec", "postal_code": "J9P 3P8", "country": "Canada", "mailing_address": ""},
     "victoriaville": {"name": "Victoriaville", "location_type": "palais", "street": "800, boulevard Bois-Francs Sud", "unit": "", "city": "Victoriaville", "province": "Québec", "postal_code": "G6P 5W5", "country": "Canada", "mailing_address": ""},
     "ville-marie": {"name": "Ville-Marie", "location_type": "palais", "street": "8, rue Saint-Gabriel Nord", "unit": "", "city": "Ville-Marie", "province": "Québec", "postal_code": "J9V 1Z9", "country": "Canada", "mailing_address": ""},
-    # ── Points de service de justice ──────────────────────────────────
+    # Points de service de justice
     "amqui": {"name": "Amqui", "location_type": "point_de_service", "street": "29, boulevard Saint-Benoît Ouest", "unit": "", "city": "Amqui", "province": "Québec", "postal_code": "G5J 2E4", "country": "Canada", "mailing_address": ""},
     "carleton-sur-mer": {"name": "Carleton-sur-Mer", "location_type": "point_de_service", "street": "17, rue Lacroix", "unit": "", "city": "Carleton-sur-Mer", "province": "Québec", "postal_code": "G0C 1J0", "country": "Canada", "mailing_address": ""},
     "dolbeau-mistassini": {"name": "Dolbeau-Mistassini", "location_type": "point_de_service", "street": "1420, boulevard Wallberg", "unit": "1er étage", "city": "Dolbeau-Mistassini", "province": "Québec", "postal_code": "G8L 1H4", "country": "Canada", "mailing_address": ""},
@@ -93,35 +77,18 @@ _PALAIS: dict[str, dict] = {
 }
 
 
-# ── In-memory greffe table ────────────────────────────────────────────
-# Key: 3-digit greffe number → dict with palais_de_justice,
-# district_judiciaire, point_de_service, palais_key.
-#
-# `palais_key` indexes _PALAIS, or is None where the MJQ publishes no
-# civic address we can resolve for that greffe: 525, 614, 625, 640, 652,
-# 715. None means "UNKNOWN", never "no address exists" — the exact
-# counterpart of the INTROUVABLE rule: the absence of a datum is not a
-# finding of absence. Resolve before relying on it for a filing.
-#
-# You leave that list by finding a SOURCE, never by loosening the
-# wording: greffe 635 left it on 2026-07-30 when the MJQ listing showed
-# Kuujjuaq as its fixed seat. Reconciled the same day with the
-# jurisprudence connector's src/qc/ tables, which hold the fuller MJQ
-# survey (a greffe → the several localities it serves); this table keeps
-# the 1:1 shape and records only the resolved seat.
+# In-memory greffe table (3-digit greffe number -> registry metadata)
+# ``palais_key=None`` (greffes 525, 614, 625, 640, 652, 715) means no single
+# fixed civic address is resolved — not that no address exists; verify before
+# relying on it for a filing.
 
 _GREFFES: dict[str, dict] = {
     "640": {"palais_de_justice": "Akulivik", "district_judiciaire": "Abitibi", "point_de_service": True, "palais_key": None},
     "160": {"palais_de_justice": "Alma", "district_judiciaire": "Alma", "point_de_service": False, "palais_key": "alma"},
     "605": {"palais_de_justice": "Amos", "district_judiciaire": "Abitibi", "point_de_service": False, "palais_key": "amos"},
     "120": {"palais_de_justice": "Amqui", "district_judiciaire": "Rimouski", "point_de_service": False, "palais_key": "amqui"},
-    # Kuujjuaq is this greffe's FIXED seat, per the same MJQ listing: 635
-    # serves seven Nunavik localities, six of them on circuit, and Kuujjuaq
-    # is the one that is not. Itinerant AND addressed is not a contradiction
-    # — the circuit travels, the registry sits somewhere. Until 2026-07-30
-    # Kuujjuaq sat in _PALAIS unreferenced because no source said which
-    # greffe it belonged to; one now does, so it was linked rather than
-    # guessed. That is the only way out of an « unknown address ».
+    # Kuujjuaq is the fixed seat for greffe 635 while six other Nunavik
+    # localities are served on circuit.
     "635": {"palais_de_justice": "Aupaluk", "district_judiciaire": "Abitibi", "point_de_service": True, "palais_key": "kuujjuaq"},
     "655": {"palais_de_justice": "Baie-Comeau", "district_judiciaire": "Baie-Comeau", "point_de_service": False, "palais_key": "baie-comeau"},
     "652": {"palais_de_justice": "Blanc-Sablon", "district_judiciaire": "Mingan", "point_de_service": True, "palais_key": None},
@@ -165,9 +132,7 @@ _GREFFES: dict[str, dict] = {
     "715": {"palais_de_justice": "Sainte-Agathe-des-Monts", "district_judiciaire": "Terrebonne", "point_de_service": False, "palais_key": None},
     "130": {"palais_de_justice": "Sainte-Anne-des-Monts", "district_judiciaire": "Gaspé", "point_de_service": False, "palais_key": "sainte-anne-des-monts"},
     "760": {"palais_de_justice": "Salaberry-de-Valleyfield", "district_judiciaire": "Beauharnois", "point_de_service": False, "palais_key": "salaberry-de-valleyfield"},
-    # Reconciled 2026-07-30 against the MJQ listing (updated 2026-07-22): 625
-    # was MISSING, so « 625-05-… » parsed to "greffe inconnu" on a greffe that
-    # exists. Itinerant circuit greffe; the MJQ publishes no address for it.
+    # Itinerant circuit greffe; MJQ publishes no address.
     "625": {"palais_de_justice": "Senneterre", "district_judiciaire": "Abitibi", "point_de_service": True, "palais_key": None},
     "650": {"palais_de_justice": "Sept-Îles", "district_judiciaire": "Mingan", "point_de_service": False, "palais_key": "sept-iles"},
     "410": {"palais_de_justice": "Shawinigan", "district_judiciaire": "Saint-Maurice", "point_de_service": False, "palais_key": "shawinigan"},
@@ -180,9 +145,7 @@ _GREFFES: dict[str, dict] = {
     "610": {"palais_de_justice": "Ville-Marie", "district_judiciaire": "Témiscamingue", "point_de_service": False, "palais_key": "ville-marie"},
 }
 
-# ── In-memory juridiction table ───────────────────────────────────────
-# Key: 2-digit juridiction number → dict with tribunal, competence,
-# greffe_type.
+# In-memory juridiction table: 2-digit juridiction number -> {tribunal, competence, greffe_type}.
 
 _JURIDICTIONS: dict[str, dict] = {
     "02": {"tribunal": "Cour du Québec", "competence": "Chambre civile", "greffe_type": "GC"},
@@ -215,25 +178,11 @@ _JURIDICTIONS: dict[str, dict] = {
 }
 
 
-# ── In-memory forum table (non-judicial forums) ───────────────────────
-# The forums a dossier can be before that the court-file-number parser does
-# NOT handle: Quebec administrative tribunals and the federal courts. The
-# parser resolves greffe/juridiction codes for the three Quebec judicial
-# courts (Cour du Quebec / superieure / d'appel) - everything here is chosen
-# from a list instead, and its file number is stored verbatim, unparsed.
+# Non-judicial forums (Quebec administrative tribunals & federal courts; verbatim file numbers).
 #
-# Key: stable ASCII slug -> {name, abbr, category}. `name` is what lands in the
-# dossier's `tribunal` field (so the detail card, gabarits and MCP need no
-# change). `category` groups the picker and drives `is_administrative_tribunal`
-# (True only for "administratif" - a federal court is not one).
-#
-# Sources: the 16 Quebec administrative tribunals listed by the Conseil de la
-# justice administrative du Quebec (cjaq.qc.ca), plus the four federal courts
-# (Loi sur les Cours federales; Cour canadienne de l'impot; Cour supreme du
-# Canada). Verified 2026-07-16. Tribunaux specialises attached to the Cour du
-# Quebec (Tribunal des droits de la personne, Tribunal des professions) are
-# deliberately absent - they run through the judicial stream and the parser
-# already covers them via juridiction codes 53 / 07.
+# Key: stable ASCII slug -> {name, abbr, category}. Tribunaux specialises
+# attached to the Cour du Quebec (Tribunal des droits de la personne, Tribunal
+# des professions) run through the judicial stream via juridiction codes 53/07.
 
 ADMINISTRATIF = "administratif"   # Quebec administrative tribunal
 FEDERAL = "federal"               # Federal court
@@ -288,7 +237,7 @@ def _build_forum_prefix_index() -> dict[str, str]:
 _FORUM_PREFIX_INDEX: dict[str, str] = _build_forum_prefix_index()
 
 
-# ── Lookup helpers ────────────────────────────────────────────────────
+# Lookup helpers
 
 
 def get_greffe(greffe_number: str) -> Optional[dict]:

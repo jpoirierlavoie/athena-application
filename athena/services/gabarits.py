@@ -1,62 +1,9 @@
-"""Generation from a gabarit — the ONE assembly (lot 2A, step T4).
+"""Shared gabarit generation facade (slots, fill, and Storage save).
 
-Hoisted out of ``routes/doc_templates.py`` so that the web popup and the
-connector's ``fill_gabarit`` (Lot 2A, later step) cannot fill the same
-template two ways. The route became a request adapter: it reads the form,
-calls these functions in order, and turns a :class:`GenerationRefused`
-into its fragment or its redirect. The pure pieces — the field catalog,
-the fill engine — stay in ``utils/``; what lives here is what needs the
-store: the slots, the values, the save.
-
-The pipeline, in order:
-
-1. :func:`resolve_slots` — the dossier and the four party slots. STRICT by
-   default: a slot id that is not on the dossier is REFUSED. It used to be
-   swapped, in silence, for the dossier's first party — and a document was
-   produced on a choice the lawyer had not made. ``lenient=True`` is the
-   popup RENDER's selection repair, and only that: the dossier picker
-   re-renders with ``hx-include`` of the slot inputs, so the PREVIOUS
-   dossier's selection arrives with the new dossier and must be reset — the
-   popup then SHOWS the choice it made, before anything is generated.
-2. :func:`resolve_auto_values` — the auto fields, resolved server-side from
-   the catalog on those slots. The web prefills the popup with them; the
-   connector will fill with them (never with values Claude supplies).
-3. :func:`field_inventory` (the connector's view: kinds and RESOLVED FLAGS,
-   never a value) or :func:`form_fields` (the popup's: the values to prefill).
-4. :func:`values_from_submission` — the web's values, each checked against
-   its REAL ceiling (:func:`field_ceiling`) and REFUSED past it. The route
-   used to CUT every single-line value at 2 000 characters: a one-paragraph
-   ``{{dossier.sommaire}}`` (5 000 allowed by the model) lost its end in
-   the letter, with nothing on screen to say so.
-   The connector's twin is :func:`values_for_connector` (lot 2A, T8): the
-   SERVER's auto values, plus the blocs and manual fields Claude supplied,
-   each checked against the template — never a value for a field the
-   application resolves.
-5. :func:`fill` — the engine, with the ``report=`` channel (SPEC H.4 B9).
-6. :func:`save_into_projets` — into the dossier's « Projets » system folder,
-   found by its ROLE (``ensure_system_folder``, lot 2A T2), under the uid
-   the caller established (``request_uid()`` on the web, ``owner_uid()`` on
-   the connector) — checked by ``require_uid`` BEFORE the folder is touched,
-   so nothing at all is written for a request that could not file it.
-   :func:`save_generated` is its general form (lot 2A, T8): any generated
-   .docx — a filled gabarit, a Markdown document printed on the note
-   template, the invoice's note d'honoraires —, its own name, category and
-   provenance, into a system folder named by its sentinel (:data:`PROJETS`
-   — « Interne › Projets » since the default folder tree —, or
-   :data:`FACTURES` — « Mandat › Factures », the note d'honoraires') or a
-   folder the caller resolved.
-
-Steps 1-4 READ only and live in :mod:`services.gabarit_champs` (lot 2A,
-T6), re-exported here so the route keeps one import: a connector READ
-(``list_templates``) imports that half alone, and the « never » sweep
-(tests/test_mcp_disclosure.py), which reads a reached service WHOLE,
-then proves it reaches no writer. Steps 5-6 — the fill and the save —
-stay here.
-
-Every refusal is a :class:`GenerationRefused` carrying a machine-stable
-``reason`` (the ``generation_failed`` vocabulary of OBSERVABILITY.md), a
-French ``message`` that never quotes a value, and the ``field`` it concerns.
-Logging stays with the caller: it knows which surface refused.
+Re-exports the read-only field resolution half from ``services.gabarit_champs``
+and handles ``fill_docx`` plus ``save_generated`` into role-resolved system
+folders (never falling back to dossier root). Raises :class:`GenerationRefused`
+with stable reason codes (note: ``save_uncertain`` means the write outcome is unknown).
 """
 
 from __future__ import annotations
@@ -106,8 +53,6 @@ from utils.docx_fill import DocxFillError, fill_docx
 from utils.logging_setup import log_unexpected
 from utils.tracing_setup import span
 
-# The façade: this module's own names AND the read half it re-exports from
-# services.gabarit_champs (the route keeps ONE import — see the docstring).
 __all__ = [
     "AUTO_MAX_CHARS",
     "BLOC_MAX_CHARS",
@@ -150,8 +95,6 @@ __all__ = [
     "values_from_submission",
 ]
 
-# French messages of the write half — kept VERBATIM from the route they
-# come from (the web says exactly what it said before the hoist).
 TEMPLATE_FILE_UNAVAILABLE = (
     "Le fichier du gabarit est introuvable. Téléversez-le à nouveau."
 )
@@ -161,9 +104,6 @@ PROJETS_UNAVAILABLE = "Le dossier « Projets » est indisponible. Réessayez."
 FACTURES_UNAVAILABLE = "Le dossier « Factures » est indisponible. Réessayez."
 
 
-# ── 5. Fill ──────────────────────────────────────────────────────────────
-
-
 def fill(
     docx_bytes: bytes,
     values: Mapping[str, str],
@@ -171,14 +111,7 @@ def fill(
     rich_values: Optional[Mapping[str, str]] = None,
     template_id: str = "",
 ) -> tuple[bytes, list[str]]:
-    """Fill *docx_bytes*; return ``(filled, demoted)``.
-
-    ``demoted`` names the *rich_values* that fell back to the plain fill
-    (``fill_docx``'s ``report=`` channel, SPEC H.4 B9) — the Markdown
-    sigils then show in the document, which a caller must be able to say.
-    Raises :class:`GenerationRefused` (``template_invalid`` for a
-    structurally invalid template, ``fill_error`` for anything else).
-    """
+    """Fill *docx_bytes* and return ``(filled_bytes, demoted_rich_keys)``."""
     report: dict = {}
     try:
         with span("template.fill", template_id=template_id,
@@ -245,18 +178,7 @@ def save_into_projets(
     today: date,
     lang: str = "fr",
 ) -> dict:
-    """File *filled* in *dossier*'s « Projets » folder; return the document.
-
-    *uid* is the Storage identity the caller established
-    (``storage_identity.request_uid()`` on the web, ``owner_uid()`` on the
-    connector). It is checked FIRST: nothing is written — not even the
-    folder — for a request that could not file the document anyway.
-
-    Raises :class:`GenerationRefused`: ``save_failed`` (an unusable uid, an
-    upload the model refused), ``projets_unavailable`` (the system folder
-    could not be obtained — the document is NEVER saved at the dossier root
-    instead, which the old ``get_or_create_folder`` path did on its None).
-    """
+    """Validate *uid* then save *filled* into *dossier*'s « Projets » folder."""
     lang_kw = {"lang": "en"} if lang == "en" else {}
     display, out_name = output_names(template, dossier, today, **lang_kw)
     doc, _folder = save_generated(
@@ -270,13 +192,7 @@ def save_into_projets(
 
 
 class _SystemFolderChoice:
-    """A « file it in the dossier's system folder of *role* » choice of
-    :func:`save_generated` — resolved by the ROLE, after the uid check.
-
-    Only the module's own sentinels exist (:data:`PROJETS`,
-    :data:`FACTURES`), and callers compare them by IDENTITY
-    (``folder is PROJETS``): never build another one.
-    """
+    """Sentinel for a system folder role; compare by identity (``PROJETS``, ``FACTURES``)."""
 
     __slots__ = ("role",)
 
@@ -289,15 +205,9 @@ class _SystemFolderChoice:
         return f"<system folder {self.role}>"
 
 
-# The « no folder named » default of save_generated: the « Projets » system
-# folder (« Interne › Projets »), found by its role. ``None`` means the
-# dossier root.
 PROJETS = _SystemFolderChoice(SYSTEM_ROLE_PROJETS)
-# The note d'honoraires' folder: « Mandat › Factures », found by its role.
 FACTURES = _SystemFolderChoice(SYSTEM_ROLE_FACTURES)
 
-# The fallback message when the folder model names no reason of its own —
-# PROJETS_UNAVAILABLE is kept VERBATIM from the route it came from.
 _UNAVAILABLE_MESSAGES = {
     SYSTEM_ROLE_PROJETS: PROJETS_UNAVAILABLE,
     SYSTEM_ROLE_FACTURES: FACTURES_UNAVAILABLE,
@@ -305,13 +215,7 @@ _UNAVAILABLE_MESSAGES = {
 
 
 def ensure_role_folder(dossier_id: str, role: str) -> dict:
-    """*dossier_id*'s system folder of *role* — by its ROLE, created with
-    its parent on first use (``models.folder.ensure_system_folder``: leaf
-    first, wherever it already is) — or :class:`GenerationRefused`
-    (``{role}_unavailable`` — ``projets_unavailable``,
-    ``factures_unavailable``): never a silent fall back to the dossier
-    root. The message is the folder model's own reason, else the role's
-    « Le dossier « … » est indisponible. Réessayez. »."""
+    """Ensure system folder for *role* exists or raise :class:`GenerationRefused` (never root fallback)."""
     folder, errors = ensure_system_folder(dossier_id, role)
     if folder is None:
         fallback = _UNAVAILABLE_MESSAGES.get(role) or (
@@ -344,30 +248,10 @@ def save_generated(
     folder: object = PROJETS,
     generated_from_invoice: Optional[dict] = None,
 ) -> tuple[dict, Optional[dict]]:
-    """File a generated .docx as a NEW document of *dossier*; return
-    ``(document, folder)`` — *folder* the one it landed in, ``None`` for the
-    dossier root.
+    """Validate *uid*, ensure target folder, upload generated .docx, and return ``(document, folder)``.
 
-    *folder*: :data:`PROJETS` (the default) → the « Projets » system folder,
-    ensured by its role; :data:`FACTURES` → « Mandat › Factures », likewise
-    (the note d'honoraires); ``None`` → the dossier root; a folder dict the
-    CALLER resolved in this dossier (the model re-checks it). The uid is
-    checked FIRST, before any system folder is touched — nothing is written,
-    not even the folder, for a request that could not file the document.
-    *category_source* says who
-    chose *category*: « juriste » for a template's own category, « mcp »
-    when Claude chose it (shown « présumée »). *generated_from_invoice*
-    (``{"invoice_id", "fingerprint"}``) links a note d'honoraires to the
-    invoice it renders (``services.note_honoraires``, lot 3a).
-
-    Raises :class:`GenerationRefused` as :func:`save_into_projets` does —
-    ``factures_unavailable`` for :data:`FACTURES` — and, the one refusal
-    that does NOT say nothing was written, ``save_uncertain`` (the
-    « incertain » lot, 2026-11-06): the document's record could not be read
-    back after its write failed, so it MAY be filed. Its message is the
-    model's ``concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR``; a caller never
-    answers it « réessayez » nor « rien n'a été généré » — the connector
-    keeps its idempotency claim, the web shows the sentence as is.
+    Raises :class:`GenerationRefused` (``save_uncertain`` when the write
+    outcome could not be verified on re-read).
     """
     try:
         uid = storage_identity.require_uid(uid)
@@ -387,8 +271,7 @@ def save_generated(
     }
     if document_date is not None:
         metadata["document_date"] = document_date
-    # Only when given: the writers that never link an invoice keep the call
-    # they have always made.
+    # Pass only when set to preserve call signatures for non-invoice writers.
     link = ({"generated_from_invoice": generated_from_invoice}
             if generated_from_invoice is not None else {})
     doc, errors = upload_document(

@@ -1,13 +1,5 @@
-{# Two-level dossier tab navigation.
-   Top row: group tabs (always visible). Sub-rows: the leaf tabs of the active
-   multi-leaf group, horizontally scrollable (.dossier-subnav — hidden
-   scrollbar + snap; the wrapper adds a right-edge fade). Single-leaf groups
-   (Aperçu) have no sub-row and load their leaf directly.
-
-   Selection is client-side Alpine state (activeGroup / activeLeaf, seeded from
-   the server's initial_group / initial_tab); the leaf content itself loads via
-   HTMX into #tab-content, and each trigger pushes the hub ?tab= URL so a
-   refresh is deep-link stable. Mirrors routes/dossiers.py _LEAF_GROUP. #}
+{# Two-level dossier tab navigation (.dossier-subnav horizontal scroll).
+   Alpine tracks activeGroup/activeLeaf (mirrors _LEAF_GROUP); HTMX loads #tab-content and updates ?tab=. #}
 {% set nav_groups = [
   {'key': 'apercu',    'label': 'Aperçu',    'leaves': [
       {'slug': 'apercu',      'label': 'Aperçu'}]},

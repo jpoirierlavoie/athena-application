@@ -1,57 +1,19 @@
 """Integration settings — the ``settings/integrations`` singleton.
 
-The live tuning of the three Graph-backed subsystems: the Bookings sync's
-subject keywords, its keyword→type map and window, the Outlook mirror's
-window, the outbound-email display name, and the predicate-debug flag. A
-SIBLING of ``settings/cabinet`` in the SAME ``settings`` collection — so no
-new collection, no ``firestore.rules`` change and no index (a keyed
-``get()``).
+Stores live configuration for Graph-backed Bookings sync, Outlook mirror, and
+outbound email display name in ``settings/integrations`` (keyed Rule 6
+exception; no index needed). Deploy-only secrets and kill switches stay in
+``utils/integrations_defaults``.
 
-WHY IT EXISTS, and what it deliberately does NOT cover. ``Config.*`` are
-class-body ``os.environ.get()`` calls evaluated once per gunicorn worker at
-import, so nothing at runtime can write them. Two of these nine values
-(``bookings_type_par_mot_cle``, ``bookings_type_defaut``) read NO env var at
-all today — they are hardcoded class-body literals, so adding a Bookings
-service has always meant editing ``config.py``. Making them editable is pure
-gain.
-
-The FOUR deploy-time values and the two kill switches are enumerated in
-``utils/integrations_defaults`` with the reasoning; the short version is that
-each of the four is half of an operation whose other half lives in Secret
-Manager or Exchange RBAC, so editing it alone can only produce an outage.
-
-THE THREE RULES OF THE SINGLETON DOCTRINE hold here as in
-``models/settings.py`` — with ONE reasoned deviation, marked below:
-
-1. **Once the document exists it is the WHOLE truth.** :func:`get_integrations`
-   projects on ``_BLANK``, never on the ``Config`` seed. A
-   ``{**seed, **stored}`` merge would resurrect a deploy-time value for a
-   field the lawyer deliberately cleared — the deletion trap in mirror image.
-2. **:func:`_normalize` gates every branch on key PRESENCE**, because
-   ``update_integrations`` merges then writes the full document, so a key the
-   normalizer injects IS a deletion (the ``models/partie._normalize`` defect).
-3. **A write REFUSES while the store is unreadable.**
-   ``models/settings.update_cabinet`` does ``_read_raw() or _seed_from_env()``
-   as its merge base, which is harmless there only because that form posts all
-   thirteen fields. Here it would merge the deploy-time seed over whatever the
-   store actually holds. So :func:`update_integrations` refuses outright on
-   ``unreadable`` and creates on ``absent`` — the deletion trap seen from the
-   write side.
-
-PROVENANCE IS PART OF THE CONTRACT, not a diagnostic nicety.
-:func:`get_integrations_state` returns ``(record, provenance)`` with
-provenance ∈ ``store`` | ``absent`` | ``unreadable``, because the Bookings
-sync's absence loop CANCELS any in-window stored booking whose UID it did not
-detect this cycle. Reverting to the deploy-time keyword set is therefore not
-merely degraded — if the lawyer renamed a Bookings service and updated the
-stored keywords, a seed revert makes the predicate match NOTHING and the
-absence loop stamps ``annulée_client`` on genuine client bookings. Non-empty
-is not the same as matching. So the route disarms the cancellation loop
-whenever provenance is not ``store``, exactly as ``taches_outlook`` disarms
-deletions on ``fenetre_pleine``, while leaving creation armed.
-
-``absent`` must run NORMALLY (it is a fresh deploy, before anyone has opened
-the page) or the lot would ship a bootstrap freeze of both syncs.
+Three singleton invariants:
+1. Stored document replaces the ``Config`` seed completely once created so cleared
+   fields are never resurrected.
+2. ``_normalize`` gates every branch on key presence so partial dicts cannot
+   erase fields on merge.
+3. Writes refuse when the store is ``unreadable`` (only ``absent`` seeds from
+   ``Config``), and ``get_integrations_state`` exposes ``provenance``
+   (``store | absent | unreadable``) so Bookings sync disarms absence
+   cancellations unless ``provenance == "store"``.
 """
 
 import hashlib
@@ -89,20 +51,10 @@ _SHARED_CALENDAR_KEYS = (
 
 _FIELDS: tuple[str, ...] = EDITABLE_FIELDS
 
-# ── DELIBERATE DEVIATION from models/settings._BLANK (which is all-"") ─────
-#
-# Rule 1 exists to prevent an UN-DELETION of a field the lawyer cleared. That
-# reasoning applies to a fax number; it does not apply to a lookahead. « A
-# lookahead of cleared » is not a thing anyone can mean, and 0 would silently
-# reduce the Outlook mirror to maintaining nothing. So the five non-clearable
-# fields are REQUIRED by _validate (the form always posts all nine, so a
-# stored document always carries them) and _BLANK carries the code default
-# purely so an unreachable path degrades to today's behaviour rather than to
-# zero.
-#
-# ``graph_sender_name`` keeps "" as a LEGITIMATE clear: config.py documents
-# empty as « aucun name dans la charge sendMail », the historical payload.
-# Rule 1 is untouched for every field where a clear is meaningful.
+# Deliberate deviation from models/settings._BLANK (which is all-""):
+# non-clearable lookahead/window fields carry safe code defaults in _BLANK so
+# an unreachable path does not degrade to 0, while ``graph_sender_name`` keeps
+# "" as a legitimate clear.
 _BLANK: dict = dict(DEFAULTS)
 
 _TEXT_MAX_LENGTH = 2000
@@ -116,21 +68,9 @@ _MAX_TYPE_ENTRIES = 25
 
 
 def _seed_from_config() -> dict:
-    """Project the nine ``Config`` attributes into the stored shape.
+    """Project editable ``Config`` attributes into the stored shape without writing.
 
-    NEVER writes. The bootstrap for a fresh deploy and the fallback whenever
-    Firestore is unreadable.
-
-    DERIVED, not hand-written: a field name is its ``Config`` attribute
-    lowercased, so this cannot drift from :data:`EDITABLE_FIELDS` the way a
-    transcribed list would. ``tests/test_settings_integrations.py`` pins the
-    correspondence both ways.
-
-    It reads the ``Config`` CLASS attributes — which is what keeps every
-    existing fixture authoritative: ``tests/test_bookings_sync.py`` and
-    ``tests/test_taches_outlook.py`` monkeypatch ``Config`` and run through
-    the view, where Firestore is a ``MagicMock``; the state read below then
-    reports ``unreadable`` and this seed returns exactly what they patched.
+    Derives keys by lowercasing :data:`EDITABLE_FIELDS` so this cannot drift.
     """
     seed: dict = {}
     for name in _FIELDS:
@@ -367,13 +307,9 @@ def _validate(data: dict) -> list[str]:
 
 
 def unmapped_keywords(record: dict) -> list[str]:
-    """Keywords with no entry in the type map — a WARNING, never a refusal.
+    """Keywords with no entry in the type map — a warning, not a refusal.
 
-    An unmapped keyword falls back to ``bookings_type_defaut``, which is
-    legitimate: mapping every service is not required. But it becomes
-    PROBABLE the moment the map is editable, so the settings page shows it and
-    the sync emits a typed event. This cross-check is only possible because
-    both halves of the coupled pair are on the editable side of the 9/4 line.
+    Unmapped keywords fall back to ``bookings_type_defaut``.
     """
     carte = record.get("bookings_type_par_mot_cle") or {}
     return sorted(

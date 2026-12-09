@@ -1,31 +1,12 @@
-"""A contact's role — the ONE vocabulary (2026-11-11).
+"""Pure contact role vocabulary (stdlib only).
 
-``contact_role`` describes the contact itself (« Fournisseur »,
-« Huissier(ère) »), never its place in a dossier: the dossier's party arrays
-carry that. Pure — standard library only — so the connector's registry
-(``mcp/tools.py``, which may not import ``models``) derives its enums from
-it; ``models/partie.py``, the forms, DavX5's vCard CATEGORIES and the
-generated documents' address rule read the same lists, and tests pin every
-copy to them (``tests/test_contact_roles.py``).
+``contact_role`` describes the contact itself (vs. dossier party arrays),
+controlling work-address resolution, payee suggestions, and DavX5 address-book
+membership (:func:`in_address_book`, excluding ``PHONE_EXCLUDED_ROLES``).
 
-Added on 2026-11-11, at the lawyer's request: « Fournisseur » (a supplier
-the firm pays) and « Sténographe » (the one professional — beside lawyers,
-notaries, bailiffs and experts — that had no role). The accounting forms
-are to suggest these two groups as payees; that lands with its own lot.
-Today the groups decide the work address of generated documents and who
-stays off the phone.
-
-DavX5's address book carries every contact EXCEPT the roles of
-``PHONE_EXCLUDED_ROLES`` (the lawyer's decision, 2026-11-11: suppliers stay
-in Athena). :func:`in_address_book` is the one membership test;
-``services/carnet.py`` keeps the phone in step when a contact's role
-changes.
-
-vCard: the role travels as its French LABEL in CATEGORIES — the label is
-the wire format, so a shipped label never changes; :func:`role_for_vcard_label`
-maps one back, with the pre-rename aliases of ``VCARD_LEGACY_LABELS``. The
-module refuses, at import, two roles sharing a label and a label holding a
-comma (CATEGORIES is a comma-separated list).
+vCard wire invariant: roles travel as French labels in ``CATEGORIES`` so
+shipped labels must remain stable (legacy renames map via
+``VCARD_LEGACY_LABELS``); labels cannot duplicate or contain commas.
 """
 
 from __future__ import annotations

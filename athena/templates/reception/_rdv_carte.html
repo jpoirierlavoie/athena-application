@@ -121,8 +121,7 @@
         Lier à {{ h._partie_nom }}
       </label>
       {% elif feature_intake and h.client_email %}
-      {# Déclencheur (a) : aucune partie ne correspond au courriel — c'est
-         un nouveau client. Cochée par défaut (§2). #}
+      {# Nouveau client sans contact correspondant : case cochée par défaut. #}
       <label class="flex items-center gap-1.5 text-xs text-gray-600">
         <input type="checkbox" name="intake" checked class="rounded border-gray-300">
         Envoyer le formulaire d'ouverture

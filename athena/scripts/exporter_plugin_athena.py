@@ -1,57 +1,6 @@
-"""Construit le greffon claude.ai « athena » (compétence 2.0.5)
-depuis sa source manuscrite et le registre des outils du connecteur.
+"""Construit l'archive du greffon « athena » depuis ``plugin/athena/`` et ``mcp.*``.
 
-    python -m scripts.exporter_plugin_athena [--sortie CHEMIN.plugin]
-                                             [--deplie DOSSIER] [--check]
-
-La source vit à la racine du dépôt, dans ``plugin/athena/``, HORS
-d'``athena/`` : elle n'est jamais déployée. Le produit est une archive
-``dist/athena-<version>.plugin`` (``dist/`` n'est pas versionné) de
-même disposition que la 1.3.0 — ``.claude-plugin/plugin.json``,
-``.mcp.json``, ``README.md``, ``skills/athena/…`` — que ``--deplie``
-écrit aussi dans le miroir ``athena-plugin`` (``plugins/athena``). Ce
-dépôt GitHub poussé, claude.ai s'y synchronise (réglage de
-l'organisation), puis Claude Code : rien ne se téléverse à la main.
-
-Pourquoi générer une partie du texte. Tout ce qui peut dériver du code est
-DÉRIVÉ du registre (``mcp.tools``, ``mcp.disclosure``) plutôt que recopié :
-la 1.3.0 recopiait des comptes d'outils, un préfixe et des vocabulaires, et
-les trois étaient faux au moment de la refonte. La source porte donc des
-lignes ``{{GEN:…}}``, seules sur leur ligne, que ce script remplit :
-
-* ``{{GEN:version}}`` — « Compétence 1.9.3 — registre ‹12 hex› », empreinte
-  des noms d'outils et de leurs schémas d'entrée : une compétence
-  construite contre un autre registre le dit dès sa deuxième ligne ;
-* ``{{GEN:charger}}`` — sous le titre d'une recette, la ligne « Charger »
-  que Claude Code passe en UN ToolSearch ``select:``. Elle se lit sur les
-  lignes Déclencheur et Appels SEULEMENT, jamais Arrêt ni À éviter : ces
-  deux-là nomment précisément les outils qu'il ne faut pas appeler, et une
-  ligne bâtie sur tout le bloc ferait charger à R1 les descentes qu'il
-  interdit. Une recette sœur du même fichier que ces lignes citent
-  (« D1 pour les parties ») y ajoute ses outils ;
-* ``{{GEN:seule_application}}`` — les promesses du registre
-  (``disclosure.NEVERS``) que le noyau de sécurité ne porte PAS
-  (``in_core`` faux) : ce sont celles qu'un client qui coupe les
-  INSTRUCTIONS à 2 048 caractères perd ;
-* ``{{GEN:limites_reprise}}`` — les propriétés homonymes dont le
-  ``maxLength`` diffère d'un outil à l'autre, limitées à celles qu'un outil
-  de la recette déclare ;
-* ``{{GEN:outils_comptables}}`` — la ligne « Charger » des registres
-  comptables : la famille ACCOUNTING du registre, précédée de la lecture
-  dont ses écritures tirent leur etag (``get_admin_ledger``).
-
-``references/index-outils.md`` est généré en entier : chaque outil, les
-lectures puis les écritures par famille du registre, avec ses entrées
-requises et ses indicateurs. Une autorisation d'écriture les voit TOUS
-depuis le 2026-10-05, quand l'avocat a retiré l'autorisation distincte
-« Comptabilité » (jusque-là, ses outils avaient leur section à part).
-
-Ce script est PUR et LOCAL : il importe ``mcp.tools`` et ``mcp.disclosure``
-(qui n'importent aucun modèle), jamais ``models`` ; il ne touche ni au
-réseau ni à la base, et refuse de tourner sous ``ENV=production``, où la
-configuration irait chercher ses secrets. Il refuse aussi de produire une
-archive hors budget ou dont un gabarit reste non rempli : la porte de
-déploiement (``tests/test_plugin_athena.py``) vérifie le même produit.
+Pur et local (refuse ``ENV=production`` pour ne pas interroger Secret Manager).
 """
 
 from __future__ import annotations
@@ -97,22 +46,12 @@ PLUGIN_JSON = ".claude-plugin/plugin.json"
 MCP_JSON = ".mcp.json"
 README = "README.md"
 
-#: Les fichiers de la SOURCE, et rien d'autre : un fichier de trop (une
-#: copie de travail, une sauvegarde d'éditeur) partirait dans l'archive.
 SOURCES: tuple[str, ...] = (PLUGIN_JSON, MCP_JSON, README, SKILL, *REFERENCES)
-#: Ce que le script ajoute.
 GENERES: tuple[str, ...] = (INDEX,)
 
-#: ``.mcp.json`` désigne le connecteur PAR SON NOM — « Athena », le nom qu'il
-#: porte dans claude.ai ; les deux doivent être identiques. Une URL masquerait, dans Claude Code, le connecteur claude.ai
-#: sans pouvoir s'authentifier (l'OAuth de production refuse un rappel en
-#: boucle locale).
+# Must designate the connector by name ("Athena") rather than URL.
 MCP_JSON_ATTENDU = b'{\n  "mcpServers": {\n    "Athena": {}\n  }\n}\n'
 
-#: Plafonds en OCTETS (UTF-8), fichier livré. SKILL.md se charge en entier
-#: quand la compétence se déclenche : à ≤ 1 000 mots, il survit entier à une
-#: compaction de Claude Code. Les feuilles terminales se lisent une par une
-#: (≤ 1 500 mots et ≤ 12 Ko chacune).
 BUDGETS: dict[str, int] = {
     PLUGIN_JSON: 512,
     README: 3_072,
@@ -122,19 +61,13 @@ BUDGETS: dict[str, int] = {
 }
 SKILL_MAX_WORDS = 1_000
 LEAF_MAX_WORDS = 1_500
-#: Un fichier LIÉ depuis SKILL.md (référence) de plus de 100 lignes demande une
-#: table des matières ; aucun ici n'en a besoin.
 LIGNES_MAX = 100
-#: La DESCRIPTION de la compétence : plafond resserré v2.0.0.
 DESCRIPTION_MAX = 850
 
 SAFETY_KERNEL_START = "<!-- SAFETY-KERNEL:START -->"
 SAFETY_KERNEL_END = "<!-- SAFETY-KERNEL:END -->"
 
-#: La fin du NOYAU (Noyau + Conventions) : ce titre, le premier qui les
-#: suit, doit commencer avant cet octet de SKILL.md. Une troncature et une
-#: compaction gardent toutes deux le DÉBUT du fichier : ce qui gouverne une
-#: écriture doit y être.
+# Write-governing kernel must appear before this byte offset in SKILL.md.
 FIN_DU_NOYAU = "## L'application en une minute"
 FIN_DU_NOYAU_MAX = 4_096
 
@@ -144,11 +77,7 @@ _CHAMP = re.compile(r"^- \*\*([^*]+)\*\*")
 _SPAN = re.compile(r"`([^`\n]+)`")
 _IDENT = re.compile(r"([a-z][a-z0-9_]*)(?=\(|$)")
 
-# Les variables sans lesquelles ``config.Config`` refuse de s'évaluer. Le
-# registre n'en lit aucune : on les pose (sans jamais écraser une valeur
-# présente) pour importer ``mcp`` hors de l'application, comme le font les
-# tests. Sous ENV=production, la configuration irait au Secret Manager : le
-# script refuse plutôt (voir _registre).
+# Dummy env vars so config.Config evaluates offline outside production.
 _ENV_HORS_LIGNE: tuple[tuple[str, str], ...] = (
     ("SECRET_KEY", "exporteur-hors-ligne"),
     ("FIREBASE_PROJECT_ID", "exporteur-hors-ligne"),
@@ -156,23 +85,18 @@ _ENV_HORS_LIGNE: tuple[tuple[str, str], ...] = (
     ("AUTHORIZED_USER_EMAIL", "exporteur@hors-ligne.invalid"),
 )
 
-# Horodatage FIXE des membres de l'archive : deux constructions d'une même
-# source doivent donner les mêmes octets.
+# Fixed zip timestamp for deterministic builds.
 _ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 
 
 class ErreurDeConstruction(Exception):
-    """La source ne se construit pas : gabarit inconnu, recette sans outil,
-    fichier en trop ou manquant. Le message nomme le fichier."""
+    """Build validation error naming the offending file."""
 
-
-# ── Le registre ─────────────────────────────────────────────────────────
 
 _REGISTRE: Optional[tuple] = None
 
 
 def _registre():
-    """``(mcp.tools, mcp.disclosure)``, importés une fois."""
     global _REGISTRE
     if _REGISTRE is None:
         if os.environ.get("ENV") == "production":
@@ -188,16 +112,7 @@ def _registre():
 
 
 def outils_comptables() -> list[str]:
-    """Les outils des registres comptables : la famille ACCOUNTING du
-    registre, précédée des lectures dont ses écritures tirent leur etag
-    (``etag_readers`` — ``get_admin_ledger``), dans l'ordre du registre.
-
-    Sans cette lecture, ni ``update_admin_entry`` ni la compensation d'une
-    écriture d'administration ne s'appellent : l'une et l'autre exigent
-    l'etag qu'elle montre. Ce sont des outils ordinaires depuis que l'avocat
-    a retiré l'autorisation distincte « Comptabilité » (2026-10-05) ; la
-    liste reste DÉRIVÉE pour qu'un outil comptable ajouté au registre
-    rejoigne seul la ligne « Charger » de la recette."""
+    """Accounting family tools preceded by their ``etag_readers``."""
     tools, disclosure = _registre()
     famille = next((f for f in disclosure.FAMILIES if f.key == "accounting"),
                    None)
@@ -215,8 +130,6 @@ def outils_comptables() -> list[str]:
             if lecteur not in lectures:
                 lectures.append(lecteur)
     if not lectures:
-        # Une ligne sans elle chargerait des écritures qu'on ne peut pas
-        # appeler : refuser plutôt que la perdre en silence.
         raise ErreurDeConstruction(
             "la famille ACCOUNTING ne nomme plus la lecture dont ses "
             "écritures tirent leur etag (etag_readers)")
@@ -224,9 +137,7 @@ def outils_comptables() -> list[str]:
 
 
 def empreinte_registre() -> str:
-    """12 hex : l'empreinte des noms d'outils et de leurs schémas d'entrée
-    (tous les outils, comptables compris). Elle change dès qu'un outil est
-    ajouté, retiré, renommé, ou qu'un de ses paramètres change."""
+    """12-hex SHA-256 fingerprint over all tool names and input schemas."""
     tools, _ = _registre()
     corps = [[nom, tools.TOOLS[nom]["input_schema"]] for nom in sorted(tools.TOOLS)]
     brut = json.dumps(corps, sort_keys=True, ensure_ascii=False,
@@ -238,35 +149,21 @@ def ligne_version() -> str:
     return f"Compétence {VERSION} — registre {empreinte_registre()}"
 
 
-# ── Les blocs générés ───────────────────────────────────────────────────
-
 def _texte_sans_balisage(fragment: str) -> str:
-    """Un ``fr`` du registre (balisage statique) en texte simple : balises
-    retirées, entités décodées, espaces insécables rendues ordinaires."""
     texte = html.unescape(re.sub(r"<[^>]+>", "", fragment))
     texte = texte.replace("\xa0", " ")
     return re.sub(r" {2,}", " ", texte).strip()
 
 
-# Les promesses hors du noyau qui nomment une capacité de l'APPLICATION —
-# celles où l'avocat doit être renvoyé — et leur rendu pour Claude : la
-# phrase coupée à son premier « — » (``coupe``), puis ``suite``. Le texte
-# du registre s'adresse à l'avocat sur l'écran de consentement (« ci-dessus »,
-# « vous seul ») ; il ne se recopie pas tel quel dans un texte lu par Claude.
+# Off-kernel disclosure promises rendered for Claude (truncated at first em-dash + suffix).
 SEULE_APPLICATION = {
     "document": (True, ""),
     "template_version": (True, " : chaque version se rétablit dans l'application"),
     "link": (True, ""),
     "active_template": (True, " : l'avocat seul, dans l'application"),
-    # Dites à tout jeton depuis le 2026-10-05 (elles n'accompagnaient que
-    # l'autorisation distincte « Comptabilité », retirée ce jour-là) : la
-    # phrase de clôture de la section renvoie déjà à l'application.
     "register_setup": (True, ""),
     "register_transfer": (True, ""),
 }
-# Les autres décrivent un comportement d'outil que sa description porte déjà
-# — celles des registres, la description de l'écriture ou de la lecture
-# comptable qui les refuse.
 HORS_SEULE_APPLICATION = (
     "invoice_sources", "uncancel", "register_delete", "trust_withdrawal",
     "fee_invoice", "fee_payee", "account_number",
@@ -274,7 +171,7 @@ HORS_SEULE_APPLICATION = (
 
 
 def bloc_seule_application() -> list[str]:
-    """Les capacités que seule l'application offre, tirées du registre."""
+    """App-only capability bullets derived from disclosure.NEVERS."""
     _, disclosure = _registre()
     hors_noyau = {n.key: n for n in disclosure.NEVERS if not n.in_core}
     connues = set(SEULE_APPLICATION) | set(HORS_SEULE_APPLICATION)
@@ -285,7 +182,6 @@ def bloc_seule_application() -> list[str]:
             + ", ".join(sorted(set(hors_noyau) ^ connues)))
     lignes = []
     for cle, (coupe, suite) in SEULE_APPLICATION.items():
-        # Le nom du connecteur, sans accent, comme partout dans le greffon.
         texte = _texte_sans_balisage(hors_noyau[cle].fr).replace("Athéna", "Athena")
         if coupe:
             texte = texte.split(" — ", 1)[0]
@@ -303,8 +199,6 @@ def bloc_outils_comptables() -> list[str]:
 
 
 def _parcourir(proprietes: dict, parent: str = ""):
-    """``(chemin_parent, nom, schéma)`` de chaque propriété, objets et
-    tableaux d'objets imbriqués compris."""
     for nom, schema in proprietes.items():
         yield parent, nom, schema
         if not isinstance(schema, dict):
@@ -319,8 +213,6 @@ def _parcourir(proprietes: dict, parent: str = ""):
 
 
 def _plafonds_par_propriete() -> dict[str, list[tuple[str, str, int]]]:
-    """``nom → [(outil, chemin_parent, maxLength)]`` sur tous les outils :
-    une autorisation d'écriture les voit tous."""
     tools, _ = _registre()
     table: dict[str, list[tuple[str, str, int]]] = {}
     for outil in tools.TOOLS:
@@ -336,11 +228,7 @@ def _occurrence(outil: str, parent: str) -> str:
 
 
 def bloc_limites(outils_recette: Iterable[str]) -> list[str]:
-    """Les propriétés homonymes dont le ``maxLength`` diffère d'un outil à
-    l'autre, pour celles qu'un outil de la recette déclare : d'abord les
-    plafonds des outils de la recette, du plus grand au plus petit ; puis
-    « ailleurs », les autres outils dont le plafond diffère du plus grand
-    de la recette — nommés s'ils sont deux au plus, en fourchette sinon."""
+    """List homonymous fields whose ``maxLength`` varies across tools."""
     retenus = set(outils_recette)
     lignes = []
     for nom, occurrences in sorted(_plafonds_par_propriete().items()):
@@ -349,8 +237,6 @@ def bloc_limites(outils_recette: Iterable[str]) -> list[str]:
         dans = [o for o in occurrences if o[0] in retenus]
         if not dans:
             continue
-        # « Ailleurs » : les autres outils dont le plafond n'est pas le plus
-        # grand de la recette — ceux qui refuseraient ce qu'elle écrit.
         plus_grand = max(v for _, _, v in dans)
         hors = [o for o in occurrences
                 if o[0] not in retenus and o[2] != plus_grand]
@@ -371,13 +257,7 @@ def bloc_limites(outils_recette: Iterable[str]) -> list[str]:
     return lignes
 
 
-# ── L'index des outils ──────────────────────────────────────────────────
-
 def _jeton_outil(nom: str) -> str:
-    """``outil(entrées requises)`` et ses indicateurs, pour l'index.
-
-    ``idempotency_key`` ne figure pas dans les entrées : l'indicateur C dit
-    qu'elle est exigée (le registre l'impose alors dans ``required``)."""
     tools, _ = _registre()
     schema = tools.TOOLS[nom]["input_schema"]
     props = schema.get("properties", {})
@@ -421,21 +301,14 @@ def index_outils() -> str:
     ]
     lignes += [f"- {_jeton_outil(n)}" for n in lectures]
     lignes += ["", "## Écriture, par famille", ""]
-    # Chaque famille du registre — WRITE_TOOLS en dérive : chaque écriture y
-    # paraît une fois, sous la sienne (ACCOUNTING comprise, depuis que son
-    # autorisation distincte est retirée).
     for famille in (f for f in disclosure.FAMILIES if f.tools):
         membres = " · ".join(_jeton_outil(n) for n in famille.tools)
         lignes.append(f"- **{famille.label}** : {membres}")
     return "\n".join(lignes) + "\n"
 
 
-# ── Le remplissage de la source ─────────────────────────────────────────
-
 def _lire_texte(chemin: Path) -> str:
-    """Le texte d'un fichier source, normalisé : UTF-8 sans BOM, fins de
-    ligne LF, un seul saut final. Un dépôt extrait sous Windows
-    (``core.autocrlf``) rendrait sinon une autre archive."""
+    """Read UTF-8 without BOM and normalize line endings to LF for deterministic zips."""
     brut = chemin.read_bytes()
     if brut.startswith(b"\xef\xbb\xbf"):
         brut = brut[3:]
@@ -444,8 +317,6 @@ def _lire_texte(chemin: Path) -> str:
 
 
 def _blocs_recettes(lignes: list[str]) -> list[tuple[int, int]]:
-    """``(début, fin)`` de chaque bloc portant un gabarit « Charger » : du
-    titre qui le précède au titre suivant."""
     blocs = []
     for i, ligne in enumerate(lignes):
         if ligne in ("{{GEN:charger}}", "{{GEN:outils_comptables}}"):
@@ -461,8 +332,7 @@ def _blocs_recettes(lignes: list[str]) -> list[tuple[int, int]]:
 
 
 def _outils_appeles(lignes: list[str]) -> list[str]:
-    """Les outils nommés (entre accents graves) sur les lignes Déclencheur
-    et Appels d'un bloc, dans l'ordre de première mention."""
+    """Tools named on Déclencheur / Appels lines (never Arrêt / À éviter)."""
     tools, _ = _registre()
     vus: list[str] = []
     for ligne in lignes:
@@ -477,15 +347,13 @@ def _outils_appeles(lignes: list[str]) -> list[str]:
 
 
 def remplir(chemin: str, texte: str) -> str:
-    """Remplit les gabarits ``{{GEN:…}}`` d'un fichier Markdown."""
+    """Expand ``{{GEN:…}}`` placeholders in a Markdown file."""
     lignes = texte.split("\n")
     for i, ligne in enumerate(lignes):
         if "{{GEN:" in ligne and not _GABARIT.match(ligne):
             raise ErreurDeConstruction(
                 f"{chemin}:{i + 1} : un gabarit doit être seul sur sa ligne")
 
-    # Les outils de chaque recette, puis ceux des recettes sœurs que ses
-    # Appels citent (« D1 pour les parties », « Doc1 d'abord »).
     blocs = _blocs_recettes(lignes)
     propres: dict[int, list[str]] = {}
     ids: dict[str, int] = {}
@@ -552,8 +420,7 @@ def _plugin_json(texte: str) -> str:
 
 
 def construire(source: Optional[Path] = None) -> dict[str, bytes]:
-    """Les fichiers livrés, ``chemin POSIX → octets``, triés. *source* :
-    la source manuscrite (défaut : ``plugin/athena`` du dépôt)."""
+    """Build deterministic ``{posix_path: bytes}`` from *source* (default ``plugin/athena``)."""
     source = Path(source if source is not None else SOURCE)
     presents = sorted(
         p.relative_to(source).as_posix()
@@ -572,8 +439,7 @@ def construire(source: Optional[Path] = None) -> dict[str, bytes]:
         if chemin == PLUGIN_JSON:
             texte = _plugin_json(texte)
         elif chemin.startswith("skills/"):
-            # Le README est pour l'avocat, jamais lu par le modèle : il peut
-            # NOMMER la syntaxe des gabarits sans qu'on la remplisse.
+            # README is never read by the model and may cite raw template syntax.
             texte = remplir(chemin, texte)
         fichiers[chemin] = texte.encode("utf-8")
     fichiers[INDEX] = index_outils().encode("utf-8")
@@ -594,9 +460,7 @@ def _compter_mots(texte: str) -> int:
 
 
 def problemes(fichiers: dict[str, bytes]) -> list[str]:
-    """Ce qui interdit de livrer : budgets d'octets/mots/lignes, gabarit
-    resté non rempli, noyau hors bornes ou sans balises, liens croisés dans
-    les feuilles terminales, routage 1:1 manquant, ``.mcp.json`` changé."""
+    """Return blocking build validation errors (size/word/line budgets, kernel, links)."""
     erreurs = []
     for chemin, donnees in fichiers.items():
         plafond = BUDGETS.get(chemin)
@@ -669,8 +533,7 @@ def problemes(fichiers: dict[str, bytes]) -> list[str]:
 
 
 def assembler(fichiers: dict[str, bytes]) -> bytes:
-    """L'archive ``.plugin`` : un zip, membres triés, horodatage et droits
-    fixes — deux constructions d'une même source donnent les mêmes octets."""
+    """Pack *fichiers* into a deterministic ``.plugin`` zip archive."""
     tampon = io.BytesIO()
     with zipfile.ZipFile(tampon, "w", zipfile.ZIP_DEFLATED) as zf:
         for chemin in sorted(fichiers):
@@ -718,15 +581,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    # Le compte rendu est en français et porte « — » : une console Windows
-    # en cp1252 lèverait UnicodeEncodeError. Même remède que
-    # scripts/exporter_competence_analyse.py — les FICHIERS, eux, sont écrits
-    # en UTF-8 explicite quoi qu'il arrive.
+    # Avoid cp1252 UnicodeEncodeError on Windows consoles.
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except (AttributeError, ValueError):
-        # stdout enveloppé ou trop ancien : l'encodage reste tel quel.
-        # Volontairement ignoré — cosmétique de sortie, jamais des données.
+        # Wrapped or non-standard stdout keeps its current encoding.
         pass
 
     try:

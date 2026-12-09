@@ -1,18 +1,4 @@
-"""Seed Firestore with Quebec court reference data.
-
-Usage:
-    python -m scripts.seed_reference_data
-
-Requires GOOGLE_APPLICATION_CREDENTIALS or running within App Engine context.
-
-The tables are SOURCED FROM models/reference.py — the in-memory tables the
-running app actually reads — rather than re-listed here. They used to be
-duplicated as literals in both files, and had already drifted (SHARED_GREFFES
-existed only here, so get_greffe() never returned other_locations). Seeding
-from the single source keeps ref_greffes/ref_juridictions/ref_palais a
-faithful mirror. Nothing reads these collections today; they exist for a
-future admin UI.
-"""
+"""Seed Firestore court reference collections from ``models/reference.py``."""
 
 from datetime import datetime, timezone
 
@@ -21,9 +7,7 @@ from firebase_admin import firestore
 
 from models.reference import _FORUMS, _GREFFES, _JURIDICTIONS, _PALAIS
 
-# Itinerant circuit greffes serve several communities from one file number.
-# Not part of the in-memory table (nothing in the app reads them yet), so
-# they stay here, attached at seed time.
+# Itinerant circuit greffes not yet in models/reference.
 SHARED_GREFFES = {
     "614": [
         "Eastmain", "Mistissini", "Nemiscau",

@@ -1,17 +1,12 @@
 """Microsoft Graph access — application (client-credentials) flow.
 
-Introduced by the portail client (spec L1 §8.1) for outbound email; the
-future phase J notification pipeline reuses it as-is. Phase L2 added
-Calendars.ReadWrite on the same Entra app registration (Bookings sync), and
-the Outlook mirror reuses that permission for event create/patch/delete.
+Used for outbound email, Bookings sync, and the Outlook mirror. Deliberately
+msal-free: client-credentials is a single POST and ``requests`` is already
+installed. Main service only — the portal carries no Graph credentials and
+raises ``GraphNotConfigured``.
 
-Deliberately msal-free: the client-credentials flow is a single POST and
-``requests`` is already in the hash lock. MAIN SERVICE ONLY — the portal
-service's environment carries no Graph credential, so any call from that
-process raises GraphNotConfigured.
-
-Error messages carry HTTP status codes only, never response bodies (a Graph
-error body can echo tenant/user identifiers into logs).
+Error messages carry HTTP status codes only, never response bodies (Graph error
+bodies can echo tenant/user identifiers into logs).
 """
 
 import threading
@@ -28,12 +23,8 @@ _GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 _TOKEN_MARGIN_SECONDS = 300
 _HTTP_TIMEOUT = 30
 
-# One Session per worker: bare module-level ``requests.post`` creates and
-# discards a transient connection per call, so every Graph call paid a fresh
-# TCP+TLS handshake (~100-250 ms) — multiplied by the Outlook-mirror and
-# Bookings-sync loops. urllib3's pooling is thread-safe for this usage; the
-# timeouts and the GraphError taxonomy are unchanged. Tests patch
-# ``graph._session`` (they used to patch ``graph.requests``).
+# One pooled Session per worker avoids repeated TCP+TLS handshakes across sync loops.
+# Thread-safe for urllib3 usage; tests patch ``graph._session``.
 _session = requests.Session()
 
 
@@ -113,11 +104,9 @@ def graph_get(
     *,
     follow_next: bool = True,
 ) -> dict:
-    """GET a Graph resource.
+    """GET a Graph resource, merging paginated ``@odata.nextLink`` collections.
 
-    Collection responses (carrying ``value``) are merged across
-    ``@odata.nextLink`` pages — the shape phase L2's Bookings sync needs.
-    ``path`` is relative to /v1.0 (or a full nextLink URL).
+    ``path`` is relative to ``/v1.0`` or a full nextLink URL.
     """
     url = path if path.startswith("https://") else _GRAPH_BASE + path
     merged: Optional[dict] = None
@@ -167,11 +156,7 @@ def graph_post(path: str, json_body: dict) -> Optional[dict]:
 
 
 def graph_patch(path: str, json_body: dict) -> Optional[dict]:
-    """PATCH a Graph resource; returns the JSON body, or None on 204/empty.
-
-    Introduced by the Outlook mirror (miroir des audiences) — Graph answers a
-    PATCH on an event with 200 + the updated resource.
-    """
+    """PATCH a Graph resource; returns the JSON body, or None on 204/empty."""
     try:
         response = _session.patch(
             _GRAPH_BASE + path,

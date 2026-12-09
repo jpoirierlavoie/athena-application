@@ -2,12 +2,9 @@
 {% block title %}{{ ('Modifier le ' if edit_mode is defined and edit_mode else 'Nouveau ') ~ ('modèle' if template and template.kind == modele_kind else 'gabarit') }} — Pallas Athena{% endblock %}
 
 {% block content %}
-{#- Imported INSIDE the block (never at root level): a test that renders
-    only this block would not see a root-level import. #}
+{#- Import inside block so block-only renders see it. #}
 {% from "components/_edit_conflict.html" import etag_field, conflict_banner %}
-{#- A modèle (kind « modele », 2026-11-11): the same form, its own words;
-    a new one comes from the Modèles list (« ?kind=modele »). Only the
-    matching url_for is evaluated (test apps register doc_templates alone). #}
+{#- Shared form for gabarits and « ?kind=modele »; evaluates only matching url_for. #}
 {% set modele = template and template.kind == modele_kind %}
 {% set back_url = url_for('doc_templates.template_detail', template_id=template.id) if edit_mode is defined and edit_mode and template and template.id else (url_for('modeles.modele_list') if modele else url_for('doc_templates.template_list')) %}
 <div class="max-w-2xl mx-auto px-4 py-6">

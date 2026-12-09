@@ -1,19 +1,8 @@
-"""Report rows for the configuration checks — one accumulator, two renderings.
+"""Accumulator and renderers (CLI text & JSON) for configuration check reports.
 
-Lifted out of ``scripts/check_config.py``, whose ``Report.emit`` and
-``Report.section`` called ``print()`` directly. That coupling is what made the
-knowledge in that script unreachable from anywhere but a terminal — and
-it cost something: the only thing that reported a missing
-``cf-origin-secret`` was that script, and nothing ran it, so the whole edge
-defence was off for months with nothing signalling it.
-
-So printing moves OUT of accumulation. A ``Report`` collects :class:`Row`
-objects and forwards each to an optional ``printer`` callable; the CLI passes
-one and gets byte-identical output, while a Flask route passes none and reads
-``report.rows``.
-
-Stdlib only, and deliberately: like ``deployment_inventory``, this must be
-importable by a route, by a script and by a test with no credentials.
+Decouples collection (:class:`Report` / :class:`Row`) from stdout printing via an
+optional ``printer`` callback so both CLI scripts and Flask routes share one model.
+Stdlib only so routes, scripts, and credential-less tests can import it safely.
 """
 
 from dataclasses import dataclass, field
@@ -24,8 +13,7 @@ WARN = "WARN"
 FAIL = "FAIL"
 LEVELS = (OK, WARN, FAIL)
 
-# The exact strings the CLI has always printed. Kept here so `render_text`
-# and the live printer cannot drift apart.
+# Fixed CLI output prefixes kept aligned between live printer and render_text.
 SYMBOL = {OK: "  ok ", WARN: "warn ", FAIL: "FAIL "}
 
 
@@ -91,7 +79,7 @@ class Report:
 
 
 def render_text(report: Report) -> str:
-    """The CLI rendering, byte-compatible with the historical output."""
+    """Render report sections and rows in the CLI text format."""
     lines: list[str] = []
     for name, rows in report.sections():
         if name:

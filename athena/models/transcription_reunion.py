@@ -140,7 +140,7 @@ def reserved_transcript_document_id(hearing_id: str, dossier_id: str) -> str:
     return str(uuid.UUID(bytes=raw16, version=4))
 
 
-# ── Readers (strict vs fail-open display) ─────────────────────────────────
+# Readers (strict vs fail-open display)
 
 
 def get_transcription_strict(hearing_id: str) -> Optional[dict[str, Any]]:
@@ -198,7 +198,7 @@ def list_transcriptions_a_revoir() -> list[dict[str, Any]]:
         return []
 
 
-# ── Writers (provenance + transactional concurrency) ─────────────────────
+# Writers (provenance + transactional concurrency)
 
 
 def upsert_staged_transcription(
@@ -443,7 +443,7 @@ def mark_transcription_ecartee(
     return _migrate_doc({**existing, **fields}, doc_id=hearing_id), []
 
 
-# ── Firebase Storage staging (kept out of services/ and mcp/) ────────────
+# Firebase Storage staging (kept out of services/ and mcp/)
 
 
 def vtt_staging_path(user_id: str, hearing_id: str) -> str:

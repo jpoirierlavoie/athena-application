@@ -1,6 +1,4 @@
-{# Onglet « Rendez-vous » — imports « Bookings with me » à confirmer (L2 §5).
-   Les cartes individuelles vivent dans _divergence_carte.html, _rdv_carte.html
-   et _transcription_carte.html afin d'être partagées avec le fil unifié. #}
+{# Onglet « Rendez-vous » — imports Bookings à confirmer (cartes partagées avec le fil unifié). #}
 
 {% if erreur_rdv %}
 <div class="mb-4 bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-lg px-4 py-3">
@@ -75,7 +73,7 @@
 </div>
 {% endif %}
 
-{# ── Transcriptions et notes post-réunion Teams (Lot 3) ────────────────── #}
+{# ── Transcriptions et notes post-réunion Teams ──────────────────────── #}
 <div class="mt-8">
   <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
     <h2 class="text-xs font-medium text-gray-500 uppercase tracking-wider">Transcriptions et notes Teams</h2>

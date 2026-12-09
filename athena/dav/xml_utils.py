@@ -9,13 +9,11 @@ from defusedxml.ElementTree import fromstring as _safe_fromstring
 # above this size before parsing (PROPFIND/REPORT bodies are tiny in practice).
 MAX_DAV_BODY_BYTES = 512 * 1024
 
-# ── Namespace URIs ────────────────────────────────────────────────────────
 DAV_NS = "DAV:"
 CARDDAV_NS = "urn:ietf:params:xml:ns:carddav"
 CALDAV_NS = "urn:ietf:params:xml:ns:caldav"
 CS_NS = "http://calendarserver.org/ns/"
 
-# Register namespace prefixes so ET serializes them readably.
 ET.register_namespace("D", DAV_NS)
 ET.register_namespace("C", CARDDAV_NS)
 ET.register_namespace("CAL", CALDAV_NS)
@@ -52,10 +50,7 @@ def add_response(
     href: str,
     status_code: int = 200,
 ) -> ET.Element:
-    """Add a <D:response> child with <D:href> to a multistatus element.
-
-    Returns the <D:response> element so callers can append propstat blocks.
-    """
+    """Add a <D:response> child with <D:href> and return it."""
     response = ET.SubElement(multistatus, dav_tag("response"))
     ET.SubElement(response, dav_tag("href")).text = href
     return response
@@ -65,10 +60,7 @@ def add_propstat(
     response: ET.Element,
     status_code: int = 200,
 ) -> ET.Element:
-    """Add a <D:propstat> block with a <D:prop> and <D:status> to a response.
-
-    Returns the <D:prop> element for callers to populate.
-    """
+    """Add a <D:propstat> with <D:prop> and <D:status>; return <D:prop>."""
     propstat = ET.SubElement(response, dav_tag("propstat"))
     prop = ET.SubElement(propstat, dav_tag("prop"))
     ET.SubElement(propstat, dav_tag("status")).text = (
@@ -83,10 +75,7 @@ def add_status_response(
     status_code: int,
     reason: str = "",
 ) -> None:
-    """Add a <D:response> with just <D:href> and <D:status> (no propstat).
-
-    Used for deleted resources in sync-collection reports.
-    """
+    """Add a <D:response> with <D:href> and <D:status> (e.g. deleted sync-collection entries)."""
     response = ET.SubElement(multistatus, dav_tag("response"))
     ET.SubElement(response, dav_tag("href")).text = href
     status_text = reason or ("OK" if status_code == 200 else "Not Found")
@@ -104,10 +93,7 @@ def serialize_multistatus(multistatus: ET.Element) -> str:
 
 
 def parse_propfind_body(body: bytes) -> Optional[ET.Element]:
-    """Parse PROPFIND request body XML.  Returns root element or None.
-
-    Raises ``ValueError`` if the body exceeds ``MAX_DAV_BODY_BYTES``.
-    """
+    """Parse PROPFIND XML body (raises ValueError above MAX_DAV_BODY_BYTES)."""
     if body and len(body) > MAX_DAV_BODY_BYTES:
         raise ValueError("DAV request body too large")
     if not body or not body.strip():
@@ -119,26 +105,19 @@ def parse_propfind_body(body: bytes) -> Optional[ET.Element]:
 
 
 def propfind_requests_prop(body_root: Optional[ET.Element], tag: str) -> bool:
-    """Check whether a PROPFIND body requests a specific property.
-
-    If body_root is None (allprop), returns True.
-    """
+    """Return True if *tag* is requested (or body_root / <D:prop> is absent / allprop)."""
     if body_root is None:
         return True
-    # <D:allprop/> means return everything
     if body_root.find(dav_tag("allprop")) is not None:
         return True
     prop_el = body_root.find(dav_tag("prop"))
     if prop_el is None:
-        return True  # No <prop> specified — treat as allprop
+        return True
     return prop_el.find(tag) is not None
 
 
 def parse_report_body(body: bytes) -> Optional[ET.Element]:
-    """Parse REPORT request body XML.  Returns root element or None.
-
-    Raises ``ValueError`` if the body exceeds ``MAX_DAV_BODY_BYTES``.
-    """
+    """Parse REPORT XML body (raises ValueError above MAX_DAV_BODY_BYTES)."""
     if body and len(body) > MAX_DAV_BODY_BYTES:
         raise ValueError("DAV request body too large")
     if not body or not body.strip():

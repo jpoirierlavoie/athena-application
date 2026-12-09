@@ -3,8 +3,7 @@
 
 {% block content %}
 {% from "components/_edit_conflict.html" import etag_field, conflict_banner %}
-{# step_form : un formulaire d'étape refusé (conflit ou erreur) revient
-   OUVERT sur ce qui a été soumis — la route le précalcule. #}
+{# step_form précalculé côté route pour rouvrir le formulaire d'étape refusé. #}
 <div class="max-w-4xl mx-auto px-4 py-6"
      x-data="{ addStepOpen: false, editStepId: {{ step_form.step_id|jsattr if step_form else 'null' }}, deleteOpen: false }">
 
@@ -25,12 +24,7 @@
     </div>
   </div>
 
-  {# ── Rebond du bouton d'étape (compléter / rouvrir) : un refus, un clic
-     resté sans effet parce que l'étape était déjà dans cet état, ce que
-     la cascade a laissé de côté (tâche liée annulée) ou la fermeture du
-     protocole. Ils reviennent par redirection (?erreur= / ?message=) :
-     ce bouton est un formulaire pleine page, et un fragment 4xx ne
-     s'affiche jamais. Classes : celles de invoices/detail.html. #}
+  {# ── Bandeaux d'action (?erreur= / ?message= après redirection) ─ #}
   {% if erreur %}
   <div role="alert" class="mb-4 p-3 text-sm text-red-600 bg-red-50 border border-red-200 rounded-xl wrap-anywhere">{{ erreur }}</div>
   {% endif %}
@@ -38,12 +32,7 @@
   <div role="status" class="mb-4 p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800 wrap-anywhere">{{ message }}</div>
   {% endif %}
   {{ conflict_banner(conflict) }}
-  {# ── Protocole non actif (D17, 2026-09-27) : le MODÈLE refuse d'en
-     ajouter ou d'en modifier les étapes, quel que soit le chemin — la page
-     masque donc ces commandes et dit comment le réactiver, plutôt que
-     d'offrir des boutons voués au refus. Seule exception, celle du
-     modèle : rouvrir une étape complétée d'un protocole que la cascade a
-     fermé (closed_by « auto ») le réactive. Classes : celles du rebond. #}
+  {# ── Protocole non actif (masque ajouts/modifications ; rouvrir une étape auto-fermée réactive) ─ #}
   {% if is_inactive %}
   <div role="status" class="mb-4 p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     {{ inactive_banner }}{% if steps_reopenable %} {{ auto_closed_hint }}{% endif %}
@@ -212,8 +201,7 @@
           </div>
         </div>
         <div>
-          {# Phase O — optional on a custom step; the -00 sub-code is imputed
-             server-side when a phase is chosen. #}
+          {# Sous-code -00 imputé côté serveur si une phase est choisie. #}
           <label class="block text-xs font-medium text-gray-700 mb-1">Phase du litige</label>
           <select name="phase"
                   class="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
@@ -252,8 +240,7 @@
       <div class="space-y-0">
         {% for step in steps %}
         {% set is_completed = step.status == 'complété' %}
-        {# _days_remaining alone decides — the stored « en_retard » word is a
-           fossil only a browser page load writes and nothing ever clears. #}
+        {# _days_remaining seul décide du retard. #}
         {% set is_overdue = step._days_remaining is not none and step._days_remaining < 0 and not is_completed %}
         {% set is_upcoming = step._days_remaining is not none and step._days_remaining >= 0 and step._days_remaining <= 7 and not is_completed %}
         {% set sf = step_form if step_form and step_form.step_id == step.id else none %}
@@ -306,10 +293,7 @@
                   {% endif %}
                   {# Lock icon for CQ mandatory steps #}
                   {% if step.deadline_locked %}
-                  {# Icône porteuse de sens sans texte voisin : le libellé vit
-                     sur un parent (l'ancien attribut title= posé directement
-                     sur l'élément vectoriel était invalide — title y est un
-                     élément enfant — et l'infobulle ne s'affichait jamais). #}
+                  {# Libellé sur le parent <span> (title sur SVG est ignoré). #}
                   <span title="Échéance prescrite par la loi" role="img"
                         aria-label="Échéance prescrite par la loi">{{ ms('lock', 14, 'text-gray-400') }}</span>
                   {% endif %}
@@ -317,8 +301,7 @@
                   <span class="inline-flex px-1.5 py-0.5 text-[10px] font-medium rounded-full {{ step_status_colors.get(step.status, 'bg-gray-100 text-gray-600') }}">
                     {{ step_status_labels.get(step.status, step.status) }}
                   </span>
-                  {# "À modifier" badge for a CS date that is still a suggestion
-                     (date_needs_confirmation — the recompute's own test) #}
+                  {# « À modifier » tant que la date suggérée n'est pas confirmée. #}
                   {% if step._needs_confirmation and not is_completed %}
                   <span class="inline-flex px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-amber-100 text-amber-700">
                     À modifier
@@ -326,8 +309,7 @@
                   {% endif %}
                 </div>
 
-                {# C.p.c. reference + litigation phase (Phase O — label, the
-                   code stays technical) #}
+                {# C.p.c. reference + litigation phase label #}
                 {% if step.cpc_reference or step.phase %}
                 <p class="text-xs text-gray-400 mb-1">
                   {{ step.cpc_reference }}{% if step.cpc_reference and step.phase %} · {% endif %}{% if step.phase %}{{ sous_phase_labels.get(step.sous_phase, phase_labels.get(step.phase, step.phase)) }}{% endif %}
@@ -452,9 +434,7 @@
                          placeholder="Notes…"
                          class="w-full px-2 py-1.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
                 </div>
-                {# Confirmer la date suggérée SANS la changer : enregistrer la
-                   même date ne confirme plus rien (une simple note la
-                   « confirmait », et le recalcul l'aurait figée). #}
+                {# Case explicite pour confirmer la date suggérée sans la modifier. #}
                 {% if step._needs_confirmation %}
                 <label class="flex items-center gap-2 text-xs text-gray-500">
                   <input type="checkbox" name="confirm_date" value="1" {{ 'checked' if sf and sf.confirm_date }}

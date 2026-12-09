@@ -1,47 +1,9 @@
-"""The strings that must not survive into a firm-wide template (lot 2A, T5).
+"""Collect identifying strings of a dossier for template leak scanning.
 
-:func:`dossier_identifiers` answers one question for the leak scan
-(``utils/docx_leak_scan.scan_identifiers``): given the dossier a document
-comes from, which names, numbers and addresses would identify that matter if
-they rode into a gabarit every future client's letters are filled from?
-
-What it collects:
-
-* from the DOSSIER — its title (« Tremblay c. Lavoie »), our file number,
-  the court file number (never the « Préjudiciaire » placeholder, which is a
-  word, not an identifier), and the name SNAPSHOTS its party entries carry
-  (each party's and each lawyer's name, with and without civility);
-* from each PARTY the dossier links — every client and opposing party, the
-  lawyer recorded against each, and every mandataire (tutor, curator…) of
-  those parties: the name with and without civility, « Nom Prénom » (the
-  order of an intitulé), the surname alone when it is at least four letters
-  long, an organisation's legal and trade names, the personal and work
-  emails, every phone in the forms a letter prints it (E.164, the ten
-  national digits, « (514) 555-1234 »), both street addresses, both postal
-  codes with and without their space, the NEQ and the bar number.
-
-What it leaves out: the FIRM's own details (``utils.cabinet.cabinet_dict``).
-The firm appears on every letter it sends — its name, address, phone and
-email are the letterhead — so an identifier whose words all occur inside
-one of the firm's own strings is dropped. And the firm's own CONTACT record
-— the lawyer's, often linked as a client's lawyer, recognised by its full
-name being exactly the firm's lawyer's (or, for an organisation, the firm's
-name) — contributes nothing at all: its bar number, its « Nom Prénom » form
-and a personal cell are not in the letterhead strings, yet they are the
-firm's, not the client's, and they would otherwise flag every procedure
-whose signature block carries them. The residue, stated: a client whose
-surname is part of the firm's name (a « Lavoie » at « Poirier Lavoie,
-avocat ») loses the surname-alone check — never the full name, which is not
-inside the firm's.
-
-Fail-CLOSED. The parties are read with ``partie.get_parties_bulk``, which
-fails open to ``{}`` (and simply omits an id that does not exist); here any
-id that did not come back — a read error or a record that vanished despite
-the foreign-key rule that forbids deleting a linked party — raises
-:class:`IdentifiersUnavailable`. A leak scan that is quietly incomplete
-would pass a template it should have refused.
-
-No log line, no write: a read-and-derive function. Its caller logs.
+Gathers dossier numbers/titles (excluding ``Préjudiciaire``) and linked party,
+lawyer, and mandataire names, emails, phones, addresses, NEQ, and bar numbers,
+while stripping the firm's own details and firm contact record. Fail-closed:
+raises :class:`IdentifiersUnavailable` if any linked record fails to load.
 """
 
 from __future__ import annotations
@@ -71,9 +33,7 @@ class IdentifiersUnavailable(Exception):
 
 
 def _text(value: Any) -> str:
-    """One stored value as a string. The CardDAV path can store a LIST in an
-    address component (the vobject unescaped-comma case — see
-    ``utils.template_fields._address_component``): joined, never dropped."""
+    """Normalize string or CardDAV address-component list to a stripped string."""
     if isinstance(value, str):
         return value.strip()
     if isinstance(value, (list, tuple)):
@@ -160,10 +120,7 @@ def _firm_forms(firm: Mapping) -> list[str]:
 
 
 def _is_firm_record(partie: Mapping, firm: Mapping) -> bool:
-    """The firm's OWN contact record: an individual whose full name (no
-    civility) is exactly the firm's lawyer's, or an organisation named
-    exactly as the firm. Exact equality of the folded words — a client who
-    merely shares a surname with the firm is never mistaken for it."""
+    """True when *partie* is the firm's own contact or organization record (exact folded match)."""
     if partie.get("type") == "organization":
         own = fold_key(_text(firm.get("organisation")))
         return bool(own) and fold_key(_text(partie.get("organization_name"))) == own
@@ -219,16 +176,7 @@ def _mandataire_ids(parties: Iterable[Mapping], known: set[str]) -> list[str]:
 def dossier_identifiers(
     dossier: Mapping, *, firm: Optional[Mapping] = None
 ) -> list[str]:
-    """The strings the leak scan must look for in a document of *dossier*.
-
-    *dossier* is a record as ``get_dossier`` returns it (party arrays
-    migrated). *firm* is ``cabinet_dict()``'s shape; ``None`` reads it.
-
-    Returns distinct strings (by the scan's own folding — the first
-    spelling wins), in a stable order: the dossier's own, then each
-    party's. Raises :class:`IdentifiersUnavailable` when a linked party
-    cannot be read.
-    """
+    """Return distinct identifying strings for *dossier*, raising :class:`IdentifiersUnavailable` on read gaps."""
     if not isinstance(dossier, Mapping):
         raise IdentifiersUnavailable(
             "Le dossier est illisible : le contrôle des identifiants ne peut "

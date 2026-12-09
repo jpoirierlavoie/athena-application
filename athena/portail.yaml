@@ -1,42 +1,22 @@
-# Service « portail » — portail client (spec L1). Déployé DEPUIS athena/
-# (même répertoire source que le service principal ; le code du paquet
-# client/ n'enregistre que le blueprint du portail — voir client/wsgi.py).
-# gcloud app deploy portail.yaml — mais en pratique via cloudbuild.yaml,
-# APRÈS le service default et AVANT dispatch.yaml.
+# Service « portail » — portail client isolé (client/wsgi.py), déployé depuis athena/ après default.
 service: portail
 runtime: python313
-# F1 : le portail ne fait que du JSON léger — les octets des fichiers vont
-# du navigateur DIRECTEMENT à la session GCS reprenable, jamais par ici.
+# F1 : JSON léger uniquement (téléversements directs navigateur → GCS).
 instance_class: F1
 automatic_scaling:
   min_instances: 0
   max_instances: 2
   target_cpu_utilization: 0.65
-  # Option 2A: match gunicorn --threads 5 and queue bursts before scaling.
+  # Match gunicorn --threads 5; queue bursts before scaling.
   max_concurrent_requests: 5
   min_pending_latency: 5.0s
   max_pending_latency: 10.0s
 
-# Compte de service à moindre privilège (spec §3) : objectCreator sur le
-# bucket de quarantaine, datastore.viewer conditionné à la base « portail »,
-# cloudtasks.enqueuer sur la file, logWriter/cloudtrace.agent, accessor sur
-# portail-secret-key + firebase-api-key (+ cf-origin-secret depuis le
-# 2026-09-30 : c'est cet accès qui ARME le contrôle d'origine du portail —
-# sans lui, le contrôle reste ouvert et le dit), ET appengine.appViewer au niveau du
-# PROJET. Ce dernier manquait à cette liste jusqu'au 2026-09-12, alors que la
-# spec l'omettait aussi et que son absence a fait échouer l'enfilage en
-# silence de bout en bout au premier lancement : une tâche
-# `app_engine_http_request` exige `appengine.applications.get`, que
-# `cloudtasks.enqueuer` ne porte pas. Les quatre rôles de niveau projet ont
-# été relus sur le déploiement vivant le 2026-09-12 ; une liste close qui se
-# trompe est pire qu'une liste absente, puisque le lecteur suivant s'y fie.
-# RIEN d'autre au-delà — pas de Graph, pas d'écriture Firestore, pas de
-# lecture du bucket.
+# Compte de service à moindre privilège : objectCreator (quarantaine), datastore.viewer (base portail),
+# cloudtasks.enqueuer, appengine.appViewer, logWriter/cloudtrace.agent et accès secrets portail (aucun accès Graph).
 service_account: portail-svc@athena-pallas.iam.gserviceaccount.com
 
-# ONE worker × 8 threads since 2026-11-12, as the default service (see
-# app.yaml): the same 8 concurrent requests, one copy to start, half the
-# memory.
+# Single worker + threads shares per-process caches and avoids multi-worker cold-start memory.
 entrypoint: gunicorn -b :$PORT --workers 1 --threads 5 --timeout 60 --graceful-timeout 30 client.wsgi:app
 
 env_variables:
@@ -44,40 +24,22 @@ env_variables:
   FIREBASE_PROJECT_ID: "athena-pallas"
   FIREBASE_APP_ID: "1:1073430388324:web:6d60d0d67d74ce1b730971"
   FIRM_NAME: "Me Jason Poirier Lavoie"
-  # Shown in the portal footer so a stuck client always has a way to reach a
-  # human (the anti-enumeration rules forbid telling them WHY they are stuck).
+  # Fallback support number shown in portal footer (anti-enumeration errors give no detail).
   FIRM_PHONE: "(514) 737-2525"
   PORTAIL_RDV_ACTIF: "true"
   RECAPTCHA_ENTERPRISE_SITE_KEY: "6LeR9Y0sAAAAAJhkKWa_wYdbproZUQFjEO7FkfEb"
   PIP_REQUIRE_HASHES: "1"
   PIP_NO_DEPS: "1"
-  # google-cloud-storage >= 3.11 starts, on a Client's first blob
-  # operation per bucket, a background GET of the bucket's metadata to
-  # label OpenTelemetry spans — even with its tracing off. Not needed
-  # here, and portail-svc (object-create only) would get a 403 per worker.
+  # Skip GCS client's background bucket-metadata GET for OTel labels (avoids 403 on object-create bucket).
   DISABLE_GCS_PYTHON_CLIENT_OTEL_BUCKET_METADATA: "true"
-  # Étiquettes de ressource Cloud Trace — voir le commentaire d'app.yaml :
-  # depuis le SDK OTel 1.42 les détecteurs ne sont chargés QUE si cette
-  # variable est définie. Le portail exécute le même utils/tracing_setup.py
-  # dans son propre processus, donc il lui faut sa propre déclaration.
+  # Requis sur le SDK OTel 1.42+ pour les étiquettes de ressource GCP.
   OTEL_EXPERIMENTAL_RESOURCE_DETECTORS: "gcp"
-  # Délai d'export OTLP, en SECONDES — voir le commentaire d'app.yaml. Même
-  # raison ici, et elle pèse davantage : le portail est en F1, une seule
-  # instance, et un arrêt qui traîne y est plus visible.
+  # Borne le flush OTLP sous le --graceful-timeout (30 s) lors d'un arrêt.
   OTEL_EXPORTER_OTLP_TIMEOUT: "5"
-  # Les valeurs sensibles viennent de Secret Manager à l'exécution
-  # (client/config.py — résolution paresseuse). La ligne ci-dessous est
-  # l'INVENTAIRE, et elle est épinglée contre les appels `_secret(...)` de
-  # ce module, dans les deux sens.
+  # Secrets chargés via Secret Manager (client/config.py) ; jamais de variables GRAPH_* ici.
   # SECRET-MANAGER-BACKED: PORTAIL_SECRET_KEY, FIREBASE_API_KEY, CF_ORIGIN_SECRET
-  # AUCUNE variable GRAPH_* ici (spec §8.1 : le portail ne peut pas appeler
-  # Graph).
 
-# Les gestionnaires statiques court-circuitent l'after_request de Flask : chacun
-# répète donc la ligne de base. La règle est TOTALE à dessein — tout
-# gestionnaire porte `secure: always` + nosniff + HSTS, sans exception « HTML et
-# scripts seulement ». Une liste d'exceptions est une liste qui dérive.
-# tests/test_security_headers.py dérive l'inventaire de ce fichier et l'exige.
+# Les gestionnaires statiques contournent Flask : chacun impose secure: always + nosniff + HSTS.
 handlers:
   - url: /favicon.ico
     static_files: static/icons/favicon.ico
@@ -97,11 +59,7 @@ handlers:
       X-Content-Type-Options: nosniff
       Strict-Transport-Security: "max-age=63072000; includeSubDomains; preload"
 
-  # Les polices vendues exigent un mime_type explicite : .woff2 est absent de
-  # la table MIME du runtime (servi application/octet-stream sinon) et chaque
-  # gestionnaire statique pose nosniff — le navigateur refuserait la police.
-  # Ce gestionnaire DOIT rester AU-DESSUS de /static/vendor (premier arrivé,
-  # premier servi).
+  # Type MIME font/woff2 explicite (exigé par nosniff) ; DOIT précéder /static/vendor.
   - url: /static/vendor/(.*\.woff2)$
     static_files: static/vendor/\1
     upload: static/vendor/.*\.woff2$
@@ -112,8 +70,7 @@ handlers:
       X-Content-Type-Options: nosniff
       Strict-Transport-Security: "max-age=63072000; includeSubDomains; preload"
 
-  # Actifs vendus (mêmes fichiers hachés que le service principal) —
-  # immuables un an ; un actif modifié DOIT changer de nom de fichier.
+  # Actifs vendus hachés : cache immuable 1 an (changer le nom de fichier à toute modification).
   - url: /static/vendor
     static_dir: static/vendor
     secure: always

@@ -1,30 +1,9 @@
-"""Deployment inventory — the ONE table of what an instance needs.
+"""Deployment inventory — single source of truth for instance configuration and GCP resources.
 
-PURE DATA AND PURE PREDICATES. Stdlib imports only: no ``google.*``, no
-``subprocess``, no file I/O, no Flask. ``tests/test_deployment_inventory.py``
-asserts that on the module's AST, and that property is what makes this module
-safe to import from a Flask route, from a CLI script, and from a test with no
-credentials — the ``mcp/coverage.py`` precedent.
-
-WHY IT EXISTS. The same facts were kept by hand in several places and drifted,
-which the old CLAUDE.md predicted in writing before it happened (`git show
-abc63b4:CLAUDE.md`): it named three hand-maintained inventories that do not
-update themselves, one of them being
-``scripts/check_config.py``'s ``_SCAN_FILES``. That list then omitted
-``portail.yaml`` and ``client/config.py``, both of which carry owner literals —
-not an oversight in kind, but the expected behaviour of a hand-kept list. And
-``DEPLOYMENT.md`` §4.2 said "the four Secret Manager secrets" from the day
-``portail-secret-key`` shipped as a fifth and ``graph-client-secret`` as a
-sixth.
-
-So: one table here, and every reader imports it — the CLI checker, the
-« Paramètres → Configuration » page, and the provisioning script.
-``utils/template_fields.py``'s ``CATALOG`` is the existing precedent (pure data
-in ``utils/``, consumed by routes AND pinned against a markdown doc by a test).
-
-Paths are stored RELATIVE to the repo root, as plain strings. The caller joins
-them, which is what keeps this module free of ``os`` and therefore trivially
-pure.
+Pure data and pure predicates (stdlib only: no ``google.*``, ``subprocess``,
+``os``, file I/O, or Flask) so CLI scripts, Flask routes, provisioning probes,
+and tests without credentials can all import it directly. Paths are stored
+relative to the repo root.
 """
 
 import re
@@ -32,10 +11,7 @@ from dataclasses import dataclass
 from typing import Callable, NamedTuple, Optional
 
 # ── Services ─────────────────────────────────────────────────────────────
-# Two App Engine services share this project. A value required by one is not
-# necessarily required by the other, and GRAPH_* must NEVER reach the portal
-# (spec L1 §8.1) — which is exactly the kind of fact a table can carry and a
-# prose paragraph cannot.
+# Two App Engine services share this project; GRAPH_* must never reach portail.
 
 SERVICE_DEFAULT = "default"
 SERVICE_PORTAIL = "portail"
@@ -54,12 +30,8 @@ SHAPE_WARN = "warn"
 class ShapeVerdict(NamedTuple):
     """Une objection sur la forme, et SA GRAVITÉ.
 
-    Le classement en deux crans porte le lot plutôt qu'il ne le décore : un
-    contrôle qui fait rougir un déploiement qui FONCTIONNE est un contrôle
-    qu'on cesse de lire, et un contrôle qu'on ne lit plus est exactement
-    l'état dans lequel `cf-origin-secret` a passé des mois. FAIL est donc
-    réservé à ce qui est cassé AUJOURD'HUI — la requête échoue, à chaque
-    fois — et tout ce qui n'est qu'inhabituel répond WARN.
+    FAIL est réservé à ce qui est cassé à l'exécution (la requête échoue) ;
+    WARN signale ce qui n'est qu'inhabituel afin de garder l'alerte lisible.
     """
 
     severity: str
@@ -70,15 +42,8 @@ class ShapeVerdict(NamedTuple):
 class Shape:
     """Un prédicat de forme QUI PORTE SES BORNES.
 
-    Les deux nombres ne sont pas décoratifs : la recette `gcloud` rendue à
-    l'écran et la §6.4 de `DEPLOYMENT.md` disent toutes deux « le compte doit
-    valoir tant », et ce compte doit être DÉRIVÉ du contrôle qui le vérifie.
-    Une longueur recopiée à la main dans un mode d'emploi est exactement la
-    dérive que cette table existe pour supprimer — c'est ce qui est arrivé à
-    « les quatre secrets » de §4.2.
-
-    Appelable, donc `secret.shape(valeur)` ne change de forme pour aucun
-    appelant.
+    La recette `gcloud` et la documentation dérivent la longueur attendue de ces
+    bornes pour éviter toute divergence.
     """
 
     minimum: int
@@ -89,17 +54,8 @@ class Shape:
         return self.check(value)
 
 
-# \Z, never $ — Python's `$` ALSO matches just before a trailing newline,
-# so `^…$` would accept the 61-character value this predicate exists to
-# refuse. That is the same defect `normalize_email` was documented for, and
-# the explicit length check below is the belt to this braces.
-#
-# `[0-9][0-9]`, never `\d\d` — Python's `\d` is UNICODE-aware, so
-# `"$2b$" + "١٢" + "$" + "a"*53` is 60 characters long and MATCHED (measured
-# 2026-09-11). It then fails `bcrypt.checkpw`, which `dav/dav_auth.py`
-# swallows in a bare `except` — which is to say it walked straight through
-# the predicate and into the silent-DavX5 failure the predicate exists to
-# eliminate.
+# Use `\Z` (not `$`, which allows a trailing newline) and `[0-9]` (not `\d`,
+# which matches Unicode digits that `bcrypt.checkpw` rejects).
 _BCRYPT_RE = re.compile(r"^\$2[aby]\$[0-9][0-9]\$[./A-Za-z0-9]{53}\Z")
 _BCRYPT_LENGTH = 60
 
@@ -383,68 +339,14 @@ def secret_by_id(secret_id: str) -> Optional[Secret]:
 
 
 # ── La recette `gcloud`, ENGENDRÉE ───────────────────────────────────────
+# Épinglée par test contre `DEPLOYMENT.md` §6.4.
 #
-# Pourquoi engendrée plutôt qu'écrite : §6.4 de `DEPLOYMENT.md` portait trois
-# défauts réels, et les trois sont de la famille « recopié à la main ». Elle
-# faisait `hashpw(b'YOUR_DAV_PASSWORD', …)`, ce qui dépose le mot de passe DAV
-# EN CLAIR dans `~/.bash_history`. Elle disait `secrets create` sur chaque
-# ligne — juste au premier déploiement, faux pour toute rotation depuis. Et
-# elle finissait par `| tr -d '\n'` pour éponger un saut de ligne que
-# `sys.stdout.write` n'émet jamais, ce qui enseigne une superstition au lieu
-# d'une règle.
-#
-# Un test épingle `DEPLOYMENT.md` §6.4 contre la sortie de cette fonction :
-# c'est ce qui rend la page structurellement meilleure que le document, et
-# non une seconde copie de lui.
-#
-# ⚠ BASH SEULEMENT, et ce n'est pas une préférence — c'est MESURÉ
-# (2026-09-11, sur cette machine).
-#
-# **Git Bash convient.** `printf '%s' "$V" | <exe natif>` livre exactement les
-# octets de `$V` : 3 pour « abc », 43 pour un jeton de 43 caractères. Le
-# contrôle négatif fait le travail — `echo`, un heredoc et une chaîne ici
-# livrent 4 octets, le supplément étant un `\n` NU, donc le tuyau MSYS→natif
-# ne traduit pas non plus LF↔CRLF. Vérifié sur les 256 valeurs d'octet, à
-# 200 Ko, et jusque dans `files.ReadStdinBytes()` de gcloud lui-même. Le
-# relais `~/bin/gcloud` est un script bash qui `exec` le lanceur POSIX du SDK,
-# lequel `exec` un `python.exe` natif : `gcloud.cmd` n'est jamais sur ce
-# chemin, donc `cmd.exe` n'entre pas dans la chaîne.
-#
-# **PowerShell ne convient pas, et c'est pire que ce que ce commentaire
-# disait.** « abc » arrive en 8 octets à un exécutable NATIF :
-# `ef bb bf 61 62 63 0d 0a`. Mais sur Windows `gcloud` est lui-même un `.ps1`
-# qui RE-TUYAUTE (`gcloud.ps1:118` — `$input | & "$exe_path"`), donc la charge
-# subit DEUX passages et se fait terminer deux fois. Mesuré au bout, à travers
-# le vrai `gcloud`, dans un vrai Secret Manager, le 2026-09-11 : dix
-# caractères ASCII y sont devenus **16 octets**,
-# `efbbbf 6162636465666768696a 0d 0d 0a` — la nomenclature, la charge, puis le
-# CR resté du premier passage suivi du CRLF du second. Trois mécanismes, pas
-# un :
-#   1. un CRLF ajouté par OBJET du pipeline — inconditionnel, dans TOUTES les
-#      formes essayées, y compris natif→natif et y compris quand le programme
-#      amont n'émet rien ;
-#   2. `$OutputEncoding` qui RÉENCODE la charge — et Windows PowerShell 5.1 le
-#      règle par défaut sur **ASCII** (page de code 20127), donc une lettre
-#      accentuée devient « ? » : une corruption SILENCIEUSE du contenu, pas
-#      seulement un octet de queue ;
-#   3. une NOMENCLATURE d'octets (BOM) de 3 octets en TÊTE, qui vient de
-#      `[Console]::InputEncoding` — et non de `$OutputEncoding`, ce que ce
-#      commentaire affirmait à tort.
-# PowerShell 7 n'est pas installé ici : ne rien affirmer à son sujet.
-#
-# Conséquence sur le CONTRÔLE, et c'est le défaut que la mesure a trouvé : une
-# nomenclature est en TÊTE, donc un `xxd | tail -1` ne peut pas la voir. Seul
-# le COMPTE D'OCTETS voit les deux bouts (3 devant, 2 derrière). C'est
-# pourquoi la recette compte plutôt que de regarder la fin.
-#
-# Google Cloud Shell reste une bonne seconde voie — bash, userland Linux
-# propre, aucune trace sur le disque local, joignable depuis un téléphone.
-# Ce qu'elle n'apporte PAS : une meilleure attribution au journal d'audit.
-# Ce commentaire l'a prétendu ; c'est faux. La version 1 de `cf-origin-secret`
-# a été écrite DEPUIS CETTE MACHINE par le gcloud local le 2026-08-11, et le
-# journal d'audit l'attribue à la personne. Sur 400 jours, 26 écritures de
-# secret sur 26 sont attribuées à l'humain et zéro au compte de service
-# d'App Engine.
+# Bash requis (Git Bash ou Google Cloud Shell) : `printf '%s'` + `exec` vers
+# python/gcloud natifs restent transparents aux octets. À l'inverse, sous
+# Windows PowerShell 5.1, `gcloud.ps1` ajoute un CRLF par objet de pipeline,
+# `$OutputEncoding` (ASCII par défaut) corrompt les accents, et
+# `[Console]::InputEncoding` peut injecter un BOM UTF-8 en tête — d'où la
+# vérification du compte total d'octets aux deux bouts.
 
 
 def expected_length_fr(secret: "Secret") -> str:
@@ -455,19 +357,8 @@ def expected_length_fr(secret: "Secret") -> str:
     return f"exactement {lo}" if lo == hi else f"entre {lo} et {hi}"
 
 
-# La sonde d'interpréteur, et pourquoi elle ESSAIE au lieu de regarder.
-# `command -v python3` ne suffit pas : sur Windows, `python3` est présent sur
-# le PATH sous forme de raccourci d'exécution du Microsoft Store, qui sort en
-# code 49 sans rien produire. Mesuré au pire endroit le 2026-09-11, lors d'un
-# essai réel contre un secret jetable — la valeur engendrée était VIDE, et
-# seule la comparaison de longueur a empêché d'écrire un `cf-origin-secret`
-# vide, c'est-à-dire de DÉSACTIVER en silence tout le contrôle d'origine
-# (`if not secret: return None`). Une sonde d'EXISTENCE aurait choisi le
-# raccourci cassé ; une sonde d'EXÉCUTION choisit ce qui marche.
-#
-# `py` ferme la liste : le lanceur Windows répond là où les deux autres noms
-# échouent. Sur cette machine, `python` tombe sur le venv du dépôt — où
-# bcrypt est déjà installé.
+# Tester l'interpréteur en l'exécutant (sur Windows, le stub Microsoft Store de
+# `python3` est présent sur PATH mais retourne code 49 sans sortie). `py` ferme la liste.
 _SONDE_PY = r"""PY=""; for c in python3 python py; do "$c" -c '' >/dev/null 2>&1 && { PY=$c; break; }; done
 if [ -n "$PY" ]; then
   printf 'interpréteur : %s\n' "$PY"
@@ -496,17 +387,7 @@ def _bornes(secret: "Secret") -> str:
 
 
 def _ecriture_gardee(secret, secret_id: str, projet: str, var: str) -> str:
-    """L'écriture SOUS la garde, et la version capturée.
-
-    Jusqu'au 2026-09-11 le contrôle affichait « REFUSER, ne rien écrire » et
-    la commande d'écriture vivait EN DEHORS du `if` : coller le bloc écrivait
-    quoi que dise le verdict. Le shell comparait ; il n'agissait pas. Une
-    consigne de sécurité qui demande à un humain d'obéir à un mot imprimé,
-    au moment précis où il tient un secret, n'est pas une garde.
-
-    La version écrite est CAPTURÉE (`--format='value(name)'`) parce que la
-    relecture doit viser celle-là et non `latest` — voir `_relecture_gardee`.
-    """
+    """Écrit la version uniquement dans la branche valide et capture son numéro pour relecture."""
     return (
         f"N=$(printf '%s' \"${var}\" | wc -c | tr -d ' ')\n"
         f"if {_bornes(secret)}; then\n"
@@ -699,17 +580,7 @@ def gcloud_recipe(secret_id: str, project_id: str = "") -> list:
 
 
 # ── Les API à activer ────────────────────────────────────────────────────
-#
-# §6.1 de DEPLOYMENT.md en listait DOUZE et en omettait six, dont une qui
-# casse la toute première construction CI d'un adoptant : `cloudbuild.yaml`
-# déploie `cron.yaml` sans condition, et sans `cloudscheduler` cette étape
-# échoue `SERVICE_DISABLED` — APRÈS que trois services ont déjà été
-# déployés. La liste vit donc ici, et §6.1 en est ENGENDRÉE : une API
-# ajoutée au code se réclame d'elle-même dans le document, ou le test tombe.
-#
-# `reason` dit pourquoi elle est requise, `consumer` dit QUI l'appelle —
-# parce qu'une liste d'API sans appelant ne se vérifie pas : on ne peut ni
-# la retirer en confiance, ni diagnostiquer son absence.
+# Autorité unique engendrant `DEPLOYMENT.md` §6.1 ; chaque entrée porte `reason` et `consumer`.
 
 
 @dataclass(frozen=True)
@@ -883,28 +754,8 @@ def services_enable_block(project_id: str = "") -> str:
 
 
 # ── Ce qu'il faut provisionner, et comment le CONSTATER ──────────────────
-#
-# Les API et les secrets ont leur table ; le reste — l'application App Engine,
-# les DEUX bases Firestore, la file, le seau de quarantaine, le pare-feu, le
-# compte de service du portail — vivait uniquement dans CLAUDE.md, en prose,
-# et pour partie dans une spec qui n'est PAS dans le dépôt. Le cycle de vie du
-# seau de quarantaine en est l'exemple net : la politique de rétention des
-# téléversements d'un client — matériel privilégié — était citée comme « §12.3
-# de la spec » et ne figurait dans aucun fichier versionné. Elle est ici,
-# relevée sur le déploiement vivant le 2026-09-13.
-#
-# `detect` est un GABARIT D'ARGUMENTS, pas une commande : ce module reste pur
-# (aucun `subprocess`, aucune E/S), et c'est cette pureté qui le rend
-# importable par une route Flask, par un script et par un test sans
-# identifiants. Chaque verbe est en LECTURE SEULE — il n'existe volontairement
-# aucun `apply()` dans ce lot : cette moitié-là ne peut pas être éprouvée sans
-# dépenser un projet jetable, et la leçon du 2026-09-11 est qu'une commande
-# écrite mais jamais exécutée est confiante et fausse.
-#
-# `symptom` est le champ qui rend la liste VÉRIFIABLE. Sans lui on ne peut ni
-# retirer une ligne en confiance, ni diagnostiquer son absence — et plusieurs
-# de ces absences échouent EN SILENCE, ce qui est précisément pourquoi elles
-# méritaient une table plutôt qu'un paragraphe.
+# `detect` est un gabarit d'arguments en lecture seule (aucun `subprocess` ni `apply()`)
+# et `symptom` permet d'auditer chaque ressource.
 
 # Le suffixe du seau de quarantaine. `client/config.py` le dérive de
 # l'identifiant de projet ; un test épingle les deux ensemble, pour qu'un
@@ -916,36 +767,18 @@ PORTAIL_BUCKET_SUFFIX = "-portail-quarantaine"
 PORTAIL_QUEUE_NAME = "portail"
 PORTAIL_DB_NAME = "portail"
 
-# L'adresse interne d'où App Engine expédie cron et Cloud Tasks. Elle n'est
-# PAS une plage Cloudflare, et §7 de DEPLOYMENT.md a dit « les plages
-# Cloudflare seulement » jusqu'au 2026-09-12 — suivi à la lettre, cela coupe
-# toutes les tâches cron (cron.yaml, leur seule liste) et la file.
+# Adresse interne d'où App Engine expédie cron et Cloud Tasks (hors plages Cloudflare).
 APPENGINE_INTERNAL_CIDR = "0.1.0.2/32"
 
-# Le cycle de vie du seau de quarantaine, EN DONNÉES. Relevé sur le
-# déploiement vivant le 2026-09-13 ; c'est la première fois qu'il vit dans un
-# fichier versionné.
 QUARANTINE_LIFECYCLE: tuple[dict, ...] = (
     {"prefix": "submissions/", "age_days": 90},
     {"prefix": "archive/", "age_days": 365},
 )
 
-# Le seau CANONIQUE (celui de FIREBASE_STORAGE_BUCKET, qui porte les
-# documents des clients) : le nom par défaut que la console Firebase donne à
-# un projet créé depuis octobre 2024. Un projet plus ancien a
-# `{projet}.appspot.com` — l'inspection le rapporterait alors « absent »
-# (jamais « en place »), ce qui est le bon côté. Un test épingle ce suffixe
-# contre le seau du déploiement d'origine.
+# Suffixe par défaut des seaux Firebase Storage créés récemment (anciens projets : `{projet}.appspot.com`).
 CANONICAL_BUCKET_SUFFIX = ".firebasestorage.app"
 
-# Son cycle de vie, EN DONNÉES : `staging/` balayé à 7 jours. C'est la SEULE
-# suppression automatique que le code attend sur ce seau — un téléversement
-# direct jamais finalisé (formulaire web, ticket du connecteur), une archive
-# zip dont la signature a échoué. Le ticket de téléversement du connecteur
-# (lot 2A) en DÉPEND : un envoi arrivé après son heure n'est jamais versé, et
-# c'est cette règle qui l'efface. Écrite ici le 2026-09-27 à partir de ce que
-# DEPLOYMENT.md et le code affirment — pas encore relevée sur le déploiement
-# vivant (la sonde s'en charge).
+# Cycle de vie attendu sur `staging/` (téléversements non finalisés, archives zip, tickets MCP).
 CANONICAL_STAGING_LIFECYCLE: tuple[dict, ...] = (
     {"prefix": "staging/", "age_days": 7},
 )
@@ -997,33 +830,10 @@ class Resource:
 
 # ── La surveillance de sécurité : compteurs log-based et alertes ─────────
 #
-# Les événements de sécurité de SECURITY_METRICS (OBSERVABILITY.md,
-# `log_security_event`) alimentent des COMPTEURS log-based — un compteur
-# peut en compter plusieurs —, et chaque compteur qui nomme une politique,
-# une alerte Cloud Monitoring qui écrit au juriste. Rien de tout cela ne se
-# voit sur une page — c'est le signal qui a manqué pendant les mois où
-# `cf-origin-secret` n'existait pas.
-#
-# LA SOURCE, ce sont les FICHIERS du dossier `monitoring/`, à la racine du
-# dépôt : un par compteur (`monitoring/metrics/<compteur>.json`) et un par
-# politique (`monitoring/policies/<compteur>.json`, nommé par le compteur
-# qu'elle surveille). Relus de la production et trouvés égaux à leur
-# écriture (novembre 2026), ils lui restent égaux tant qu'une ressource ne
-# change que DEPUIS son fichier (§6.10, étape 5) : la sonde compare le
-# filtre d'un compteur à son fichier ; d'une politique, elle ne vérifie
-# qu'une chose — qu'UNE seule surveille le compteur, activée, avec un canal —
-# et rien ne compare sa condition ni son texte au fichier. Ce texte — celui
-# des courriels, la documentation française des politiques — ne vit que dans
-# les fichiers. Ce module ne les LIT pas : il
-# est importé à l'exécution sur App Engine (routes/settings.py,
-# utils/config_checks.py), où la racine du dépôt
-# n'existe pas. Il les NOMME, et ne garde que ce dont l'inventaire, la sonde
-# et les documents ont besoin ; chaque valeur qu'il redit d'un fichier — le
-# nom du compteur, ses événements, le nom affiché de la politique, la
-# fenêtre, la fermeture, le type de ressource — est épinglée contre les
-# fichiers par tests/test_monitoring_definitions.py et
-# tests/test_deployment_inventory.py. Les lignes de RESOURCES, les commandes
-# de DEPLOYMENT.md §6.10 et les tables d'OBSERVABILITY.md en DÉRIVENT.
+# Les événements de SECURITY_METRICS alimentent les compteurs et politiques
+# définis sous `monitoring/` (épinglés par tests contre `DEPLOYMENT.md` §6.10
+# et `OBSERVABILITY.md`). Ce module ne lit pas les JSON au runtime (non déployés
+# dans `athena/`) ; il expose les métadonnées nécessaires aux sondes et docs.
 
 # Le nom de journal de `CloudLoggingHandler` : la copie, pour les documents,
 # de `utils/logging_setup.APP_LOG_NAME` (ce module n'importe pas Flask), à
@@ -1615,16 +1425,9 @@ REQUIRED_ENV: tuple[str, ...] = (
     "AUTHORIZED_USER_EMAIL",
 )
 
-# Settings whose absence degrades a control. The two edge controls DISABLE
-# THEMSELVES when unset, and now say so in production — ``appcheck_disabled``,
-# and since 2026-09-07 ``origin_secret_disabled``, both feeding the alert
-# « Sécurité — une protection est désactivée » (DEPLOYMENT.md §6.10) since
-# 2026-11-08 — but until 2026-09-07 the origin-secret check said nothing at
-# all (``if not secret: return None``, no log, no metric). That silence is
-# why ``cf-origin-secret`` never existed in Secret Manager for months with
-# nothing signalling it. ``DAV_PASSWORD_HASH`` is the other kind: unset, DAV
-# fails CLOSED — every login is refused (dav/dav_auth.py) — and nothing is
-# logged for it.
+# Settings whose absence degrades a control: the two edge controls fail open
+# (emitting `appcheck_disabled` / `origin_secret_disabled` once per process),
+# whereas `DAV_PASSWORD_HASH` fails closed (DAV logins refused).
 FAIL_OPEN_ENV: dict[str, str] = {
     "RECAPTCHA_ENTERPRISE_SITE_KEY": (
         "Firebase App Check est désactivé (les requêtes HTMX ne sont pas "
@@ -1664,8 +1467,6 @@ OWNER_LITERALS: dict[str, str] = {
     "MCP canonical origin": "https://athena.poirierlavoie.ca",
     "Domain": "athena.poirierlavoie.ca",
     "TWA package": "ca.poirierlavoie.athena",
-    # Added with the inventory extraction: these live in portail.yaml,
-    # client/config.py and dispatch.yaml, none of which the scan covered.
     "Portal host": "portail.poirierlavoie.ca",
     "Portal service account": "portail-svc@athena-pallas.iam.gserviceaccount.com",
     "Firm phone": "(514) 737-2525",
@@ -1690,35 +1491,17 @@ OWNER_LITERALS: dict[str, str] = {
 # The TWA signing fingerprint is a PATTERN, not a literal value.
 OWNER_FINGERPRINT_RE = "47:3B:05:FB"
 
-# Files that legitimately carry deployment config. Docs and tests are excluded
-# on purpose — they cite the owner's ids as examples.
-#
-# ``portail.yaml``, ``client/config.py`` and ``dispatch.yaml`` were MISSING
-# here until the extraction, so the owner literals they carry went unchecked.
-# ``tests/test_deployment_inventory.py`` now derives this list's completeness:
-# it walks the repo's config files and fails if any file containing an
-# OWNER_LITERALS value is absent — which fixes the class of bug rather than
-# this instance of it.
+# Files legitimately carrying deployment config (completeness pinned against OWNER_LITERALS by tests).
 SCAN_FILES: tuple[str, ...] = (
     "athena/app.yaml",
     "athena/portail.yaml",
-    # Repo ROOT, not athena/ — the first draft of this list said
-    # "athena/dispatch.yaml", which does not exist, and check_config cannot
-    # scan a missing path: it only reports it « not found ». The derived
-    # completeness test below is what caught it.
+    # Repo root, not athena/.
     "dispatch.yaml",
     "athena/config.py",
     "athena/main.py",
     "athena/client/config.py",
 ) + tuple(
-    # Les définitions de la surveillance (DEPLOYMENT.md §6.10, 2026-11-08)
-    # nomment le projet d'origine : chaque compteur dans le `logName` de son
-    # filtre — tests/test_monitoring_definitions.py exige que ce soit LUI —,
-    # d'où la dérivation ; et la politique de l'accès direct à appspot dans
-    # le texte de son courriel (`--project=…`), d'où la ligne qui suit. Comme
-    # dispatch.yaml, elles sont à la RACINE du dépôt : sur App Engine, où
-    # seule `athena/` est déployée, le rapport les dit « not found », comme
-    # chacune des entrées précédentes.
+    # Monitoring definitions under repo root (not deployed inside athena/).
     m.metric_file for m in SECURITY_METRICS
 ) + (
     policy_path("security_appspot_blocked"),

@@ -1,15 +1,9 @@
-{# The journal's two export links. Extracted so the rows partial can re-emit
-   them out-of-band: they sit OUTSIDE #trust-rows, the only region an HTMX
-   filter change swaps, so without that re-emission they would keep the
-   period of the initial page load and the register would silently cover
-   everything. Args: account, filters. #}
+{# Export links extracted for OOB swap outside #trust-rows (args: account, filters). #}
 <a href="{{ url_for('trust.journal_export', fmt='csv', account_id=account.id, status=filters.status, direction=filters.direction, date_from=filters.date_from, date_to=filters.date_to) }}"
    aria-label="Exporter en CSV"
    title="Exporter en CSV"
    class="inline-flex items-center justify-center min-h-[44px] min-w-[44px] p-2.5 text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">{{ ms('table_view', 20) }}<span class="sr-only">CSV</span></a>
-{# The PDF register deliberately drops statut/sens (a book of account is
-   complete) but MUST carry the period — it prints it, and carries a balance
-   forward into it. #}
+{# PDF carries period (no status/direction filter) and prints balance forward. #}
 <a href="{{ url_for('trust.journal_export', fmt='pdf', account_id=account.id, date_from=filters.date_from, date_to=filters.date_to) }}"
    aria-label="Exporter en PDF"
    title="Exporter en PDF"

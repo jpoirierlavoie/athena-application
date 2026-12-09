@@ -1,23 +1,12 @@
-"""Accounting periods for the financial statements (lot B, 2026-11-07).
+"""Accounting periods for financial statements (calendar year fiscal cycle).
 
-Pure — no Firestore, no Flask, no model import. A period is a calendar
-month, a calendar quarter or a calendar year: the lawyer's fiscal year is
-the calendar year (his decision of 2026-11-07).
+Pure (no Firestore, no Flask, no models). Parses the closed ``?periode=``
+query-string slug (``YYYY-MM``, ``YYYY-TN``, or ``YYYY``) character by character
+without regexes (CWE-1333), rejecting malformed slugs, periods before
+``books_start``, or periods starting after today (Montréal).
 
-Its slug is the ONE query-string value the statements page reads
-(``?periode=``): ``2026-10`` (a month), ``2026-T3`` (a quarter), ``2026``
-(a year). The grammar is CLOSED and parsed character by character, never
-with a regex (CLAUDE.md « Inputs and errors », CWE-1333: the slug is the
-request's). A slug is refused, with a French sentence, when it is
-malformed, when its period starts before the books (``books_start``, the
-caller's — ``models/financial_statements.BOOKS_START``) or when it starts
-after today (Montréal's day — the caller passes ``utils.deadlines
-.today_mtl()``, the one « today » of every surface but invoice dates).
-
-A period that holds today is IN PROGRESS: the statements are computed up
-to today (``as_of``) and say so. Days are ``datetime.date`` — the caller
-buckets a stored date-only value by its UTC calendar day, an instant by
-its Montréal day (Architecture Rule 5).
+Dates are ``datetime.date`` (callers bucket date-only values by UTC calendar day
+and instants by Montréal day).
 """
 
 from __future__ import annotations
@@ -118,7 +107,7 @@ def parse_period(slug: str, *, today: date,
 
 
 def label_fr(period: Period) -> str:
-    """« octobre 2026 », « 1er trimestre 2026 », « année 2026 »."""
+    """Lowercase French label (month/quarter/year, e.g. ``1er trimestre YYYY``)."""
     if period.kind == "mois":
         return f"{month_name_fr(period.index)} {period.year}"
     if period.kind == "trimestre":
@@ -128,7 +117,7 @@ def label_fr(period: Period) -> str:
 
 
 def span_fr(period: Period) -> str:
-    """« du 1er octobre 2026 au 31 octobre 2026 »."""
+    """Lowercase French inclusive date span (``du <start> au <end>``)."""
     return f"du {format_date_fr(period.start)} au {format_date_fr(period.end)}"
 
 

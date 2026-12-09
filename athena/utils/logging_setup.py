@@ -29,9 +29,8 @@ This module is the single entry point for everything observability-related:
 * Typed helpers emit through dedicated logger names (``pallas.auth``,
   ``pallas.dossier``, ``pallas.dav``, ``pallas.security``,
   ``pallas.unexpected``, ``pallas.settings``, ``pallas.trust``, …) so that
-  log-based metrics filter cleanly by ``logName``.  **``__all__`` below is
-  the inventory** — there are thirteen, and this paragraph used to name five,
-  which made it useless as a registration checklist.
+  log-based metrics filter cleanly by ``logName`` (see ``__all__`` below for
+  the full public surface).
 
 To add a new event type: extend the relevant ``Literal`` (or add a new
 helper for a new domain), then document it in ``OBSERVABILITY.md``.
@@ -583,20 +582,14 @@ AuthEvent = Literal[
     "auth_failure",
     "appcheck_failure",
     "rate_limit_hit",
-    # « Paramètres → Sécurité » (2026-09-07). Tout s'y joue dans le
-    # navigateur, contre Google : `firebase-admin` 7.7.0 n'a AUCUNE surface
-    # MFA, donc sans ces lignes le serveur n'apprendrait RIEN d'un
-    # changement de mot de passe ou de second facteur — et pour un logiciel
-    # qui tient des dossiers privilégiés, « quand le facteur a-t-il changé,
-    # depuis quelle adresse » est exactement ce qu'on veut après coup.
-    # Vocabulaire FERMÉ : la route refuse tout ce qui n'est pas ici.
+    # Client-side auth events from « Paramètres → Sécurité »: firebase-admin
+    # has no MFA surface, so these server-audit events record password/MFA
+    # changes (closed vocabulary enforced by the route).
     "password_changed",
     "mfa_enrolled",
     "mfa_unenrolled",
     "mfa_unenroll_failed_zero_factors",
-    # 2026-09-13 : un échec d'inscription ne laissait AUCUNE trace — la
-    # route n'était appelée que sur les succès. Il porte `error_code_client`,
-    # le code Firebase tel que le navigateur l'a vu.
+    # Emitted with client Firebase `error_code_client` when enrollment fails.
     "mfa_enroll_failed",
     "reauth_failed",
 ]
@@ -609,66 +602,32 @@ DossierEvent = Literal[
     "court_file_parsed",
     "budget_saved",
     "budget_exported",
-    # Lot 3a (étape 2) : un enregistrement de budget refusé parce qu'une
-    # version plus récente a été enregistrée depuis que le formulaire a été
-    # rendu. Numéros de version seulement.
+    # Refused budget save due to version conflict (version numbers only).
     "budget_version_conflict",
-    # Reclassement de phase (août 2026). La SEULE écriture que
-    # l'application accepte sur une ligne déjà facturée — donc la seule
-    # dont une trace vaut d'être gardée, même si la phase ne porte aucun
-    # chiffre. Codes et identifiants uniquement.
+    # Phase reclassification on already-billed lines (codes & IDs only).
     "phase_reclassified",
-    # Dossiers système (lot 2A, T2, 2026-09-27). « Projets » et « Reçus du
-    # portail » sont désormais trouvés par leur rôle ; un dossier créé par
-    # NOM avant ce lot est adopté UNE fois, et cette ligne le dit.
-    # Identifiants et comptes seulement.
+    # System-folder role adoption, default tree creation, and relocation (IDs, roles, counts only — never names).
     "system_folder_adopted",
-    # L'arborescence par défaut (2026-09-30) : les dix-huit dossiers de
-    # classement d'un dossier — créés ou complétés (comptes par nœud), restés
-    # incomplets (un refus, ou des nœuds qu'on n'a pas pu placer), et un
-    # ancien « Projets » / « Reçus du portail » rangé sous « Travaux » /
-    # « Correspondance ». Identifiants, rôles et comptes seulement — jamais un nom.
     "default_folder_tree_created",
     "default_folder_tree_incomplete",
     "system_folder_relocated",
-    # Visibilité DavX5 d'un dossier (lot 4a, services/dossier_dav). Un
-    # changement de statut qui fait entrer ou sortir la collection du
-    # téléphone, une purge (ou un rétablissement) restée INCOMPLÈTE — à
-    # ERROR, c'est la ligne qui dit « des éléments sont restés sur le
-    # téléphone » —, et une resynchronisation demandée. Identifiants,
-    # statuts, sens et comptes seulement — jamais un titre.
+    # Dossier DavX5 visibility transitions & resyncs (IDs, statuses, counts only — never titles).
     "dossier_status_changed",
     "dossier_dav_visibility_incomplete",
     "dossier_dav_resynced",
-    # Lot 4b : le connecteur a rafraîchi les noms de parties qu'un ou
-    # plusieurs dossiers gardent (update_dossier_party, refresh_names) — un
-    # lot, donc des COMPTES : `mcp_write` n'a pas d'entité unique à nommer.
+    # Bulk party-name snapshot refresh on dossiers (counts & IDs only).
     "dossier_party_names_refreshed",
 ]
-# Séries récurrentes d'audiences. Un seul clic y crée ou détruit jusqu'à 60
-# documents, frappe autant de pierres tombales et pousse autant de VEVENT vers
-# le téléphone : sans ces événements, l'opération la plus conséquente du
-# Calendrier ne laisserait AUCUNE trace (routes/hearings n'en émettait pas).
+# Recurring hearing series (creating/deleting up to 60 VEVENTs/tombstones in one click).
 HearingSeriesEvent = Literal[
     "series_created",
     "series_deleted",
     "series_unlinked",
 ]
-# Contacts (lot 4a). A compliance confirmation turns a Claude inscription
-# into the lawyer's attestation (D7) — the one KYC act worth a trace of its
-# own. IDs and field names only: never a name, a note or a status text.
+# Contacts KYC & identity proofs (IDs, field/file-type metadata, sizes only — never names, notes, paths, or URLs).
 PartieEvent = Literal[
     "kyc_confirmed",
-    # Lot 4b : le connecteur a INSCRIT une vérification (record_kyc_status)
-    # — présumée jusqu'au « Confirmer » du juriste. Champ et drapeaux
-    # seulement : jamais le statut en clair d'un contact nommé, jamais une
-    # note.
     "kyc_recorded",
-    # Lot 2 of the compliance work (2026-11): a contact's proofs of identity
-    # (routes/parties). Ids, the file type and the size only — never a
-    # display name, a file name, a storage path or a signed URL. Filed by
-    # THIS call (never a replay), renamed when the name changed, deleted
-    # when THIS call removed the record (beside its one audit_events row).
     "id_proof_filed",
     "id_proof_renamed",
     "id_proof_deleted",
@@ -682,8 +641,7 @@ DavOperation = Literal[
     "mkcol",
     "sync_collection",
 ]
-# "root" (fixes of lot 4): the /dav/ discovery PROPFIND, which logs only when
-# it could not read what it must list (503, reason lecture_indisponible).
+# "root" covers /dav/ discovery PROPFIND 503 failures (reason lecture_indisponible).
 DavCollectionType = Literal["addressbook", "calendar", "tasks", "dossier",
                             "root"]
 SecurityEvent = Literal[
@@ -694,17 +652,7 @@ SecurityEvent = Literal[
     "appcheck_failure",
     "session_lookup_failure",
     "redirect_rejected",
-    # The two fail-open controls, saying so (2026-09-07). Until now this
-    # vocabulary had no CONFIGURATION event at all: `appcheck_failure` is the
-    # opposite of these — it fires when a token FAILS verification, i.e. when
-    # the control is working. A control that has silently disabled itself
-    # emitted nothing queryable, and `scripts/check_config.py` was the only
-    # thing that would report it. Nothing ran that, which is how
-    # `cf-origin-secret` came to not exist for months with nothing signalling
-    # it. These land in `jsonPayload.event`, so a log-based metric can alert
-    # with nobody looking at a screen.
-    #
-    # Both warn ONCE per process: they describe a deployment, not a request.
+    # Fail-open configuration warnings (emitted once per process into jsonPayload.event).
     "appcheck_disabled",
     "origin_secret_disabled",
 ]
@@ -720,53 +668,23 @@ McpEvent = Literal[
     "mcp_brake_engaged",
     "mcp_initialize",
     "mcp_tool_call",
-    # Write tools (Phase L). IDs and counts only — a note's title and body
-    # are privileged legal work product and are NEVER logged (RedactionFilter
-    # does not auto-scrub titles or free text).
+    # Write tools: IDs and counts only — note titles/bodies are privileged work product (never logged; RedactionFilter does not scrub free-text titles).
     "mcp_note_written",
     "mcp_write_refused",
 
-    # Analyse documentaire (août 2026). Identifiants et CODES seulement —
-    # jamais le résumé, jamais un nom de partie extrait, jamais une ligne
-    # du document : le contenu est privilégié, et tout l'objet de l'outil
-    # est qu'il l'a lu.
+    # Document analysis: IDs and closed codes only — never summaries, party names, or document text.
     "mcp_document_analysed",
-    # The generalized write audit line. endpoint.py has emitted it since
-    # July 2026 and OBSERVABILITY.md has documented it just as long — only
-    # this Literal lied, so a reader checking the type concluded the event
-    # did not exist.
     "mcp_write",
-    # Le lot de reclassement de phase. `mcp_write` se déclenche bien, mais
-    # avec `entity_id: None` — honnête, un lot n'a pas d'entité unique —,
-    # d'où cette ligne de COMPTES à côté. Jamais de liste d'identifiants.
+    # Bulk operations log aggregate counts only (`mcp_write` carries `entity_id: None`; never log ID lists, descriptions, or amounts).
     "mcp_phase_bulk",
-    # Les créateurs en lot (create_time_entries_bulk / create_expenses_bulk).
-    # Même raison que `mcp_phase_bulk` : `mcp_write` part avec
-    # `entity_id: None`, donc les COMPTES vivent ici. Jamais de liste
-    # d'identifiants, jamais une description, jamais un montant.
     "mcp_entry_bulk",
-    # The idempotency store (mcp_idempotency) could not be read or written.
-    # Under the `optional` policy the write went ahead regardless (the store
-    # fails OPEN); under `required` the call was refused (fails CLOSED). `op`
-    # says which operation, `error_type` the exception's class — never its
-    # text, which can carry the stored result. Replaced two raw
-    # `logger.warning`.
+    # Idempotency store failures (`op` and `error_type` class only, never exception text).
     "mcp_idempotency_store_failure",
-    # A write COMMITTED, then a later step of the same call failed; the
-    # client was told « ENREGISTRÉE — NE PAS RÉESSAYER ». WARNING (this
-    # helper cannot emit ERROR) — the ERROR with the traceback is the
-    # `unexpected` line run_write logs beside it. Ids and counts only.
+    # Committed write whose post-commit operation failed (IDs and counts only).
     "mcp_write_partial",
-    # Lot 2A (T7): move_documents refiled a batch. `mcp_write` fires with
-    # `entity_id: None` (a batch has no single entity), so the counts live
-    # here — the `mcp_phase_bulk` precedent. Never an id list, never a name.
+    # Batch document moves (counts only, never ID lists or names).
     "mcp_documents_moved",
-    # Lot 2A (T9): the upload ticket. `mcp_upload_opened` — begin_upload
-    # opened a ticket (ticket_id, purpose, size_bytes, ext, template_mode,
-    # dossier_id). `mcp_upload_finalized` — a ticket SETTLED: filed
-    # (success; document_id | template_id, already_finalized) or refused
-    # (reason ∈ the ticket's refusal codes, `settled`). Never the upload
-    # URL, the MD5, a file name, nor an identifier the leak scan found.
+    # Upload tickets: `mcp_upload_opened` and `mcp_upload_finalized` (IDs, sizes, types, and refusal codes only — never upload_url, MD5, filename, or leak identifiers).
     "mcp_upload_opened",
     "mcp_upload_finalized",
 ]
@@ -813,26 +731,21 @@ TrustEvent = Literal[
     "trust_transaction_reversed",
     "trust_overdraft_refused",
     "trust_transaction_refused",
-    # Lot 5a (step 3) — the fee payment, ONE transaction for the trust
-    # entry, its administration recette and the invoice's payment.
+    # Fee payment from trust (atomic trust entry + admin receipt + invoice payment).
     "trust_fee_payment_recorded",
     "trust_fee_payment_refused",
     "trust_fee_payment_reversed",
     "trust_reconciliation_completed",
     "trust_reconciliation_variance",
     "trust_reconciliation_abandoned",
-    # 2026-11-10 — the bank statement a reconciliation rests on
-    # (models/releve_conciliation): ids, size and type, never a file name.
+    # Bank reconciliation statement attachment events (IDs, size, and type only — never filenames).
     "trust_reconciliation_statement_attached",
     "trust_reconciliation_statement_removed",
     "trust_receipt_attached",
     "trust_export",
 ]
 TrustOutcome = Literal["success", "refused"]
-# Comptabilité d'administration (August 2026) — the operations-account /
-# corporate-card sibling of the trust register. Same discipline: IDs, counts
-# and cents deltas never appear; supplier names and descriptions are NEVER
-# logged (RedactionFilter does not auto-scrub names).
+# Firm administration ledger: IDs and counts only (never supplier names, descriptions, or cents — RedactionFilter does not scrub names).
 AdminLedgerEvent = Literal[
     "admin_transaction_created",
     "admin_transaction_updated",
@@ -842,33 +755,19 @@ AdminLedgerEvent = Literal[
     "admin_transaction_refused",
     "admin_card_payment_created",
     "admin_receipt_attached",
-    # 2026-09-30 : la COPIE d'une pièce justificative de dépense, versée au
-    # dossier lié (Mandat › Déboursés) — identifiants seulement, jamais un
-    # nom de fichier.
+    # Copy of expense receipt filed to linked dossier (IDs only, never filenames).
     "admin_receipt_filed",
     "admin_invoice_payment_projected",
     "admin_reconciliation_completed",
     "admin_reconciliation_variance",
     "admin_reconciliation_abandoned",
-    # 2026-11-10 — the bank (or card) statement a reconciliation rests on
-    # (models/releve_conciliation): ids, size and type, never a file name.
+    # Reconciliation statement events (IDs, size, and type only — never filenames).
     "admin_reconciliation_statement_attached",
     "admin_reconciliation_statement_removed",
     "admin_export",
 ]
 AdminLedgerOutcome = Literal["success", "refused", "failure"]
-# Invoice lifecycle (lot 0b, 2026-09-26). Before this family a status change
-# and a void — the two operations that decide whether an invoice's hours can
-# be billed again — left NO trace at all. IDs, statuses, counts and machine
-# reasons only: never an invoice number, an amount, a client name.
-# Lot 3a (2026-09-28) adds the creation and the draft correction — the two
-# writes that decide what an invoice says before it leaves.
-# 2026-11-11 (lot 2 of « Factures : retard, radiation, intérêts »): the
-# daily lateness sweep's one counter line, emitted by its own helper,
-# log_invoice_overdue_sweep — a run has no invoice of its own.
-# 2026-11-12 (lot 3a): the two write-off doors' lines, emitted by their own
-# typed helper, log_invoice_write_off, whose signature holds no amount and
-# no free text — so none can ride along.
+# Invoice lifecycle & overdue/write-off/interest events (IDs, statuses, counts, and codes only — never invoice numbers, amounts, or client names).
 InvoiceEvent = Literal[
     "invoice_created",
     "invoice_status_changed",
@@ -885,11 +784,7 @@ InvoiceOutcome = Literal["success", "refused"]
 InvoiceWriteOffEvent = Literal["invoice_written_off", "invoice_write_off_reversed"]
 InvoiceInterestEvent = Literal["invoice_interest_charged", "invoice_interest_reversed"]
 InvoiceSweepOutcome = Literal["success", "failure"]
-# Protocol steps and their linked-task cascade (lot 0b, 2026-09-26). A step
-# status change rewrites a DAV-exposed task behind the caller's back; before
-# this family neither the change nor a cascade that deliberately left the
-# task alone (a cancelled task is never un-cancelled) left a trace. IDs,
-# statuses and machine reasons only: never a step or task title.
+# Protocol steps and linked-task cascades (IDs, statuses, and machine codes only — never step/task titles).
 ProtocolEvent = Literal[
     "step_status_set",
     "step_status_refused",
@@ -948,9 +843,7 @@ PortailEvent = Literal[
     "intake_partie_mise_a_jour",
     "intake_adverse_cree",
     "intake_refuse",
-    # Prise de rendez-vous sur le portail (Lot 2). Identifiants et codes
-    # machine seulement — jamais le nom du demandeur, des parties adverses
-    # ni le sujet.
+    # Prise de rendez-vous sur le portail (identifiants et codes machine seulement — jamais noms ni sujets).
     "demande_rdv_recue",
     "demande_rdv_ignoree",
     "rdv_creneau_retenu",
@@ -960,27 +853,18 @@ PortailEvent = Literal[
     "rdv_annule_client",
 ]
 PortailOutcome = Literal["success", "failure", "refused"]
-# Bookings sync (spec L2). Same discipline as portail: IDs, opaque Graph
-# identifiers and counts only — a client's email domain is acceptable (the
-# RedactionFilter scrubs full addresses), a client's NAME is not.
+# Bookings sync (IDs, opaque Graph identifiers, and counts only — never client names).
 BookingsEvent = Literal[
     "bookings_sync_execute",
     "bookings_sync_erreur_graph",
-    # Un mot-clé sans entrée dans la carte des types retombe sur le défaut.
-    # C'était un `logger.warning` NU, donc invisible au flux `pallas.bookings`
-    # qu'un tableau de bord surveille — tolérable tant que la carte vivait
-    # dans `config.py`, et PROBABLE depuis qu'elle s'édite dans l'application.
     "bookings_mot_cle_non_mappe",
     "reception_rdv_confirme",
     "reception_rdv_refuse",
     "reception_rdv_divergence_traitee",
-    # Miroir Outlook (même boîte, mêmes passages cron, même discipline PII —
-    # un sujet d'événement embarque le nom d'un client, JAMAIS journalisé).
+    # Miroir Outlook (même discipline PII : un sujet embarque un nom client, jamais journalisé).
     "miroir_outlook_execute",
     "miroir_outlook_erreur_graph",
-    # Réunions Microsoft Teams (Lot 1) & disponibilités portail (Lot 2) :
-    # identifiants opaques, drapeaux, codes HTTP et compteurs seulement —
-    # jamais un sujet ou un nom.
+    # Réunions Microsoft Teams & disponibilités portail (IDs opaques, drapeaux, codes HTTP et compteurs uniquement).
     "teams_reunion_creee",
     "teams_reunion_modifiee",
     "teams_reunion_annulee",
@@ -988,8 +872,7 @@ BookingsEvent = Literal[
     "teams_connexion_verifiee",
     "disponibilites_synchronisees",
     "disponibilites_sync_echec",
-    # Transcriptions & résumés Copilot post-réunion (Lot 3) : IDs, booléens
-    # et compteurs uniquement — jamais de contenu ni nom client.
+    # Transcriptions & résumés Copilot post-réunion (IDs, booléens et compteurs uniquement — jamais contenu ni nom).
     "teams_transcription_preparee",
     "teams_transcription_aucune",
     "teams_transcription_erreur_graph",
@@ -1007,7 +890,7 @@ CourrierEvent = Literal[
     "courrier_classement",
 ]
 CourrierOutcome = Literal["success", "failure", "refused"]
-# One-way OneDrive mirror (Athena -> OneDrive, 2b). Entity IDs, action codes,
+# One-way OneDrive mirror (Athena -> OneDrive). Entity IDs, action codes,
 # HTTP status codes, and counts ONLY — never filenames, folder names, client
 # names, or amounts.
 MiroirOneDriveEvent = Literal[
@@ -1207,7 +1090,7 @@ def log_template_event(
     dossier_id: Optional[str] = None,
     **extra: Any,
 ) -> None:
-    """Emit a gabarit lifecycle / generation event (Phase H).
+    """Emit a gabarit lifecycle / generation event.
 
     ``generation_failed`` emits at WARNING (with a machine-stable
     ``reason`` in **extra), everything else at INFO. Never pass field
@@ -1328,8 +1211,7 @@ def log_portail_event(
     """Emit a client-portal event — logger ``pallas.portail``.
 
     ``success`` emits at INFO, ``refused`` at WARNING, ``failure`` at ERROR
-    (a ``failure`` means lost work is possible — enqueue failures and every
-    reconciliation repair must be visible in error dashboards, spec L1 §8.4).
+    (enqueue failures and reconciliation repairs must surface in error dashboards).
     ``reason`` is a short machine-stable string ("expired", "revoked",
     "extension_refused", "quota_files") — **never** a client's name, email,
     or a file name; the RedactionFilter does not auto-scrub those. Counters
@@ -1419,8 +1301,7 @@ def log_invoice_overdue_sweep(
     reason: Optional[str] = None,
     **counts: Any,
 ) -> None:
-    """Emit the daily lateness sweep's ONE line — logger ``pallas.invoice``,
-    event ``invoice_overdue_sweep`` (``routes/taches_factures``, 2026-11-11).
+    """Emit the daily lateness sweep's single line (logger ``pallas.invoice``).
 
     ``success`` emits at INFO with the run's counts (``seen``, ``overdue``,
     ``marked``, ``refused``, ``errors``, ``remaining``) in **counts;
@@ -1452,18 +1333,14 @@ def log_invoice_write_off(
     dossier_id: str = "",
     reverses_id: Optional[str] = None,
 ) -> None:
-    """Emit a committed write-off door's ONE line — logger
-    ``pallas.invoice``, at INFO (lot 3a, ``models/invoice``):
+    """Emit a committed write-off event — logger ``pallas.invoice``, INFO:
     ``invoice_written_off`` (« Radier le solde ») or
     ``invoice_write_off_reversed`` (« Annuler la radiation »).
 
-    Ids, the tax flag, the writer's path (``web``, ``script``…) and the
-    invoice's status after: ``write_off_id`` is the event the commit
-    appended, ``reverses_id`` — on a reversal — the radiation it cancels.
-    TYPED on purpose, with no ``**extra``: never an amount (written off, or
-    its TPS/TVQ) and never the reason, a free text — the ``RedactionFilter``
-    scrubs neither. A refusal is an ``invoice_refused`` line (``operation``
-    ``write_off`` or ``write_off_reversal``)."""
+    IDs, tax flag, writer path, and resulting status only; typed without
+    ``**extra`` so amounts and free-text reasons cannot be logged (``RedactionFilter``
+    scrubs neither). Refusals emit ``invoice_refused``.
+    """
     fields: dict[str, Any] = {
         "event": event,
         "outcome": "success",
@@ -1490,8 +1367,7 @@ def log_invoice_interest(
     dossier_id: str = "",
     reverses_id: Optional[str] = None,
 ) -> None:
-    """Emit a committed interest-notice door's ONE line — logger
-    ``pallas.invoice``, at INFO (lot 4a, ``models/invoice``):
+    """Emit a committed interest-notice event — logger ``pallas.invoice``, INFO:
     ``invoice_interest_charged`` (« Facturer des intérêts ») or
     ``invoice_interest_reversed`` (« Annuler l'avis d'intérêts »).
 

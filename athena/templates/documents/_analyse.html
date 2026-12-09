@@ -1,21 +1,4 @@
-{# ── Analyse documentaire (SPEC Phase K §9.1) ────────────────────────────
-   La pastille de RÉGIME vit dans l'en-tête, à côté de la catégorie : c'est
-   là qu'on la cherche, et elle y coûte une ligne au lieu d'une carte.
-
-   Les avertissements tombent à la confirmation — confirmer, c'est dire
-   « j'ai vu ». Ils restent au journal, qui ne s'efface jamais.
-
-   D25, revue (2026-09-29) : une analyse NEUVE n'est jamais confirmée, même
-   quand l'avocat avait confirmé la précédente — sa confirmation couvrait
-   le passage précédent, pas celui-ci (models.document.record_analyse la
-   consigne en `confirmation_precedente`). La carte suit donc le chemin
-   ordinaire : « Présumée », alertes montrées, « Confirmer » offert ; le
-   pied rappelle la confirmation précédente. La catégorie de l'avocat,
-   elle, reste la sienne.
-
-   Mobile d'abord, et SANS variante responsive : l'artefact compilé n'en
-   contient aucune — les 116 `sm:`/`md:`/`lg:` du dépôt sont inertes
-   (mesuré 2026-08-27). Une colonne partout, comme le reste rend déjà. #}
+{# Analyse documentaire — pastille de régime dans l'en-tête ; une analyse neuve demeure « Présumée » (confirmation précédente en pied). #}
 
 {% set a = document.analyse or {} %}
 {% if a.sous_nature %}
@@ -79,13 +62,7 @@
     {% endif %}
   </dl>
 
-  {# ── D25 (2026-09-29) : l'analyse a GARDÉ la catégorie du juriste et sa
-       sous-nature en dérive une autre. Hors du bloc « non confirmé » à
-       dessein : l'écart tient à la CATÉGORIE, pas à la confirmation de
-       l'analyse — il doit rester visible une fois celle-ci confirmée.
-       `categorie_suggeree` vient de la route
-       (models.document.analysis_category_divergence — la règle que lit
-       aussi le connecteur), sur l'état COURANT du document. #}
+  {# Écart de catégorie dérivé de la sous-nature : reste visible même après confirmation de l'analyse. #}
   {% if categorie_suggeree %}
   <div class="mt-3 p-3 bg-amber-50 border border-amber-200 rounded-lg text-sm text-amber-800">
     L'analyse suggère la catégorie
@@ -94,9 +71,7 @@
   </div>
   {% endif %}
 
-  {# ── Ce qui doit être VU — et seulement tant que CE passage n'est pas
-       confirmé. Confirmer, c'est dire « j'ai vu ». Le journal, lui, garde
-       tout. Un passage neuf n'est jamais confirmé (revue de D25). #}
+  {# ── Ce qui doit être vu tant que cette analyse n'est pas confirmée. #}
   {% if not a.confirme %}
 
   {% if a.remplace_un_choix_du_juriste %}
@@ -130,7 +105,7 @@
     {% from "components/_edit_conflict.html" import etag_field %}
     <form method="POST" action="{{ url_for('documents.analyse_confirmer', document_id=document.id) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      {#- Confirmer, c'est dire « j'ai vu CETTE version » (plan, règle 11). #}
+      {#- Confirmer valide cette version (etag). #}
       {{ etag_field(document) }}
       <button type="submit"
               class="px-3 py-1.5 text-sm bg-gray-900 text-white rounded-lg">
@@ -146,7 +121,7 @@
     {% if a.confirme and a.confirme_le and a.confirme_le.strftime is defined %}
     <span>Confirmée le {{ (a.confirme_le|to_mtl).strftime('%d/%m/%Y') }}</span>
     {% elif not a.confirme and a.confirmation_precedente and a.confirmation_precedente.le and a.confirmation_precedente.le.strftime is defined %}
-    {#- Revue de D25 : la confirmation couvrait l'analyse précédente. #}
+    {#- Confirmation de l'analyse précédente. #}
     <span>Analyse précédente confirmée le {{ (a.confirmation_precedente.le|to_mtl).strftime('%d/%m/%Y') }}</span>
     {% endif %}
     {% if a.indices_protection %}

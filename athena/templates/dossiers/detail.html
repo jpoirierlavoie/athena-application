@@ -15,9 +15,7 @@
        }
      }">
 
-  {# Bandeaux d'arrivée : le texte est choisi CÔTÉ ROUTE dans une table
-     fermée (routes/dossiers._DETAIL_*) — la chaîne de requête ne porte
-     qu'une clé, jamais un texte affiché ici. #}
+  {# Bandeaux d'arrivée : libellé résolu côté route via routes/dossiers._DETAIL_*. #}
   {% if banner_message %}
   <div class="mb-6 px-4 py-3 text-sm text-green-800 bg-green-50 border border-green-200 rounded-lg" role="status">
     {{ banner_message }}
@@ -28,12 +26,7 @@
     {{ banner_erreur }}
   </div>
   {% endif %}
-  {# Bandeau ambre : l'écriture principale est faite, une suite reste à
-     reprendre. Le bouton est celui que le bandeau nomme, choisi CÔTÉ ROUTE
-     dans une table fermée (routes/dossiers._DETAIL_WARNING_ACTIONS) :
-     « Resynchroniser le téléphone » après une purge DavX5 incomplète
-     (services/dossier_dav), « Créer l'arborescence par défaut » quand les
-     dossiers de classement n'ont pas pu être créés. #}
+  {# Bandeau ambre : action de reprise résolue côté route (routes/dossiers._DETAIL_WARNING_ACTIONS). #}
   {% if banner_avertissement %}
   <div role="alert" class="mb-6 p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     <p class="font-semibold">{{ banner_avertissement }}</p>
@@ -80,9 +73,7 @@
          class="inline-flex items-center justify-center min-h-[44px] min-w-[44px] p-2.5 text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">
         {{ ms('archive', 20) }}
       </a>
-      {# Toujours offert : sur un dossier fermé, repose la pierre tombale de chaque élément ;
-         sur un dossier ouvert, les rend au téléphone. Sans effet nuisible
-         sur un dossier déjà à jour (écritures idempotentes). #}
+      {# Idempotent : pose les tombstones si clos, sinon republie sur DavX5. #}
       <form method="post" action="{{ url_for('dossiers.dossier_dav_resync', dossier_id=dossier.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button type="submit"
@@ -107,7 +98,7 @@
     </div>
   </div>
 
-  {# ── Generation popup mount point (Phase H) ──────────────────── #}
+  {# ── Generation popup mount point ──────────────────────────────── #}
   <div id="gabarit-modal"></div>
 
   {# ── Header card ─────────────────────────────────────────────── #}
@@ -204,9 +195,7 @@
       {% endif %}
     </div>
 
-    {# The Juridiction / Recours / Prescription / Mandat cards live in the
-       Aperçu tab (_tab_apercu.html) since 2026-07-23 — same 2x2 grid style,
-       loaded through the HTMX tab loader with _apercu_card_context. #}
+    {# Legal-info cards live in the Aperçu tab (_tab_apercu.html). #}
   </div>
 
   {# ── Tabbed sub-sections ─────────────────────────────────────── #}

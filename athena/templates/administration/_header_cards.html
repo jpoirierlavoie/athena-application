@@ -1,9 +1,4 @@
-{# Les cartes d'en-tête du journal — extraites pour que le partial des rangées
-   puisse les ré-émettre hors bande : elles vivent HORS de #admin-rows, la
-   seule région qu'un changement de filtre HTMX échange, et un changement de
-   COMPTE laisserait sinon les chiffres de l'ancien compte au-dessus du
-   registre du nouveau (la classe de bogue des liens d'export, 2026-08-11).
-   Args : account, header. #}
+{# Cartes d'en-tête ré-émises hors bande par _transaction_rows.html (hors de #admin-rows). Args : account, header. #}
 {% if is_all_accounts %}
 <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">
   {% for item in account_headers %}

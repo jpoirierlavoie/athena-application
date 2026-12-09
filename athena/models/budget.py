@@ -1,35 +1,13 @@
 """Budget Firestore model — per-dossier fee/disbursement estimates by phase.
 
-The first sequel of Phase O (SPEC_PHASE_O_PHASAGE.md §10): the protocol ↔
-budget ↔ time join. A budget is a set of lines keyed by litigation-phase
-SUB-CODE (utils/phases.py), each carrying estimated hours and disbursements;
-fees derive from hours × the budget's frozen hourly rate.
+A budget holds estimated hours and disbursements keyed by litigation
+``sous_phase`` (``utils/phases.py``), with fees derived from hours × frozen
+rate. Append-only and versioned (no ``update_*``/``delete_*``): every save
+mints a new immutable version via transactional ``counters/budget-{dossier_id}``
+so proof of timely client cost disclosure is preserved.
 
-APPEND-ONLY, VERSIONED — deliberately NO ``update_*``/``delete_*`` (the
-trust/audit_event pattern). Every save mints a NEW immutable version; the
-newest one is authoritative and the older ones stay readable. The reason is
-deontological, not technical (spec §10): the duty to inform the client of
-the foreseeable cost — and of anything likely to change it — requires
-proving WHEN that information was given. An overwritten budget destroys
-that proof.
-
-Versioning is a TRANSACTIONAL per-dossier counter since lot 3a (step 2),
-``counters/budget-{dossier_id}`` — the invoice/trust/admin counter pattern.
-It used to be Python-side (1 + the max of a non-transactional read): two
-parallel saves (a double-submit, a second tab, the connector's future
-``create_budget_version``) both read the same history and minted two
-documents under ONE version number, and a « based on version N » check on
-top of it would have meant nothing. :func:`create_budget` now reads the
-counter AND the dossier's stored versions inside ONE transaction, refuses
-a stale ``base_version``, and writes the new version and the counter
-together. ``get_latest_budget`` keeps its ``(version, created_at)``
-tie-break for the duplicates minted before.
-
-Phase is DERIVED from the sub-code prefix, never stored per line (the
-prefix IS the relationship — the phases.py doctrine). ADM and HOR are
-REFUSED in a budget (D-14: withdrawn from the client quote). Unlike the
-three phased collections, ``sous_phase`` here is required non-empty — a
-budget has no DAV/MCP/legacy write path, so the hard requirement is safe.
+``phase`` is derived from the sub-code prefix; ``ADM`` and ``HOR`` are refused
+in client budgets, and ``sous_phase`` is required non-empty.
 """
 
 import logging
@@ -56,9 +34,8 @@ COUNTERS_COLLECTION = "counters"
 # — never stored.
 _CREATE_KEYS = ("dossier_id", "hourly_rate", "note", "lines")
 
-# Consumption alert threshold (spec §10: the trigger of the deontological
-# duty to inform the client BEFORE the envelope is exceeded). Computed on
-# DOLLARS (fees + disbursements), not hours — dollars are what was quoted.
+# Consumption alert threshold (deontological duty to inform the client BEFORE
+# exceeding the estimate), evaluated on total dollars rather than hours.
 ALERT_THRESHOLD_PCT = 80.0
 
 
@@ -90,7 +67,7 @@ def _sanitize_data(data: dict) -> dict:
     return out
 
 
-# ── Pure layer (no Firestore — carries the test suite) ─────────────────────
+# Pure layer (no Firestore)
 
 
 def _normalize_lines(raw_lines: list) -> tuple[list[dict], list[str]]:
@@ -133,8 +110,7 @@ def _normalize_lines(raw_lines: list) -> tuple[list[dict], list[str]]:
             errors.append(f"Sous-code de phase inconnu : « {code or '?' } ».")
             continue
         if phases.phase_of(code) in phases.PHASES_NON_FACTURABLES:
-            # D-14: ADM/HOR are withdrawn from the client quote. The form
-            # never offers them; a hand-crafted POST is refused here.
+            # ADM/HOR are excluded from client budgets; reject hand-crafted POSTs.
             errors.append(
                 "Les phases ADM et HOR ne figurent pas dans un budget "
                 "d'honoraires."
@@ -174,10 +150,8 @@ def _next_version(existing: list[dict]) -> int:
     return 1 + max(int(b.get("version") or 0) for b in existing)
 
 
-# Pure budget arithmetic lives in utils/budget_math.py since the audit of
-# 2026-08-26 (utils/budget_pdf.py was the tree's only utils->models import).
-# Re-exported here so every existing models.budget import path and test
-# survives -- the taxonomie/phases re-export shape.
+# Pure budget arithmetic lives in utils/budget_math.py to keep utils free
+# of models imports; re-exported here for callers.
 from utils.budget_math import (  # noqa: E402,F401  (re-exports)
     _phase_order,
     budget_totals,
@@ -327,10 +301,10 @@ def build_budget_view(budget: Optional[dict], actuals: dict) -> dict:
     }
 
 
-# ── Firestore layer (append-only — NO update_*, NO delete_*) ───────────────
+# Firestore layer (append-only — no update_*, no delete_*)
 
 
-# The save's refusal when the version history cannot be read (lot 0b).
+# Read failure refusal for version history.
 VERSION_READ_ERROR = (
     "Les versions existantes de ce budget n'ont pas pu être lues : aucune "
     "version n'a été enregistrée, pour ne pas en créer une en double. "
@@ -338,9 +312,7 @@ VERSION_READ_ERROR = (
 )
 
 
-# The save's refusal when a newer version was minted since the caller read
-# the budget (lot 3a) — a fixed sentence, so a caller recognises it
-# (:func:`is_version_conflict`) without parsing French.
+# Fixed refusal when a newer version exists; callers match via is_version_conflict.
 BASE_VERSION_CONFLICT = (
     "Une version plus récente de ce budget a été enregistrée entre-temps — "
     "dans un autre onglet ou par le connecteur. Rien n'a été enregistré : "
@@ -374,33 +346,14 @@ def _counter_ref(dossier_id: str):
 def create_budget(
     data: dict, *, base_version: Optional[int] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Mint a NEW immutable version. Returns (doc, errors).
+    """Mint a NEW immutable budget version atomically. Returns ``(doc, errors)``.
 
-    ONE transaction (lot 3a, step 2), reads before writes:
-
-    1. the per-dossier counter ``counters/budget-{dossier_id}`` and the
-       dossier's stored versions — the current version is the higher of
-       the two (the stored versions cover every version minted before the
-       counter existed, and any an old instance mints during a rolling
-       deploy). A read failure REFUSES (:data:`VERSION_READ_ERROR`): a
-       version number minted from a failed read would be a duplicate — the
-       lot 0b rule, now inside the transaction;
-    2. *base_version* given and not the current version →
-       :data:`BASE_VERSION_CONFLICT`, nothing written: the caller built its
-       budget on an older version (a stale tab, a concurrent save, the
-       connector). ``None`` asserts nothing — the web page rendered before
-       its form carried the field. ``0`` means « no budget yet »;
-    3. the validation (lines, rate, dossier);
-    4. the new version (current + 1) and the counter, written together.
-
-    Two parallel saves on the same base: the first commits, the second's
-    transaction aborts on the counter it read, and its retry sees the new
-    version and refuses (with a base) or takes the next number (without) —
-    never two documents under one number.
-
-    Only the keys of :data:`_CREATE_KEYS` are taken from *data*; the version
-    and the provenance stamp (``created_via`` included — the path actually
-    writing) are the model's.
+    Reads ``counters/budget-{dossier_id}`` and stored versions first in one
+    transaction (failing closed on read errors so duplicate version numbers
+    cannot be minted), rejects a stale ``base_version`` with
+    :data:`BASE_VERSION_CONFLICT` (``None`` skips the base check; ``0`` asserts
+    no prior budget), validates lines/rate/dossier, and writes the new version
+    and counter together. Only :data:`_CREATE_KEYS` are accepted from *data*.
     """
     if base_version is not None and (
         isinstance(base_version, bool) or not isinstance(base_version, int)
@@ -501,11 +454,10 @@ def _list_budget_versions_strict(
 
 
 def list_budget_versions_strict(dossier_id: str) -> list[dict]:
-    """All versions, newest first — PROPAGATES a read error. The public
-    door of :func:`_list_budget_versions_strict` for a caller outside this
-    module that must tell « no budget » from « unreadable »: the
-    connector's ``get_budget`` and ``create_budget_version`` (lot 3b), whose
-    answer a write — or a client quote — is based on."""
+    """All versions, newest first (strict — propagates read errors).
+
+    Used by callers outside this module that decide or quote on budget existence.
+    """
     return _list_budget_versions_strict(dossier_id)
 
 

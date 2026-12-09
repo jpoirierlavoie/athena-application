@@ -1,26 +1,5 @@
-{# Le champ de contrepartie des deux registres et ses suggestions (lot 6 du
-   2026-11-11). Le champ reste du TEXTE LIBRE : une suggestion n'est
-   qu'une aide, et le nom saisi s'inscrit tel quel.
-
-   L'état vit dans le x-data du FORMULAIRE (jamais un x-data imbriqué : un
-   x-ref s'y inscrirait, hors de portée des méthodes du formulaire) :
-   cpOpen, cpSkip, cpEmpty, cpStatus et la méthode pickCounterparty(b).
-   - Les suggestions arrivent par htmx dans #cp-results ; une réponse sans
-     l'en-tête X-Athena-Fragment (la page de connexion d'une session échue,
-     une erreur) ou un envoi en échec (hors ligne, App Check) affiche
-     « indisponibles ».
-   - Clavier : Flèche bas mène au premier rang ; Échap ferme et rend le
-     focus au champ ; cpSkip empêche le focus de rouvrir la liste après un
-     choix ou Échap.
-   - Le rang choisi inscrit son nom (et, pour un fournisseur, sa catégorie
-     si elle est vide — pickCounterparty, propre à chaque formulaire).
-
-   Paramètres : l'URL des suggestions, les champs qu'elles lisent
-   (hx-include), la valeur, le libellé rendu et son x-text, l'exemple et
-   son :placeholder, et, au besoin, les expressions de :disabled et de
-   x-show (le paiement d'honoraires du fidéicommis, D23). Ces expressions
-   sont des constantes du gabarit appelant, rendues telles quelles
-   (|safe) : n'y passez JAMAIS une valeur de la requête. #}
+{# Champ contrepartie libre avec suggestions (état cpOpen/cpSkip/cpEmpty/cpStatus/pickCounterparty dans le x-data hôte).
+   Paramètres |safe réservés aux constantes de gabarit appelant (jamais de valeurs utilisateur). #}
 {% macro champ_contrepartie(suggest_url, include, value, label, label_bind, placeholder='', placeholder_bind='', disabled_bind='', show_bind='') %}
 <div class="relative" @click.outside="cpOpen = false"{% if show_bind %} x-show="{{ show_bind|safe }}"{% endif %}
      @htmx:before-swap="if ($event.detail.target.id === 'cp-results' &amp;&amp; !$event.detail.xhr.getResponseHeader('X-Athena-Fragment')) { $event.detail.shouldSwap = true; $event.detail.isError = false; $event.detail.serverResponse = document.getElementById('cp-indisponible').innerHTML; }"

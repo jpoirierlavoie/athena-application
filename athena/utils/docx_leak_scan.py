@@ -1,99 +1,28 @@
-"""Leak scan: does a dossier's identity survive inside a .docx? (plan lot 2A, T5)
+"""Dossier identity leak scan and core-property scrubbing for ``.docx`` templates.
 
-A gabarit is FIRM-WIDE: ``doc_templates`` has no dossier scope, so a letter
-registered as a template carries every name, file number, address and phone
-number it was written with into EVERY future letter, for every future
-client. The connector's template writers (lot 2, MCP release) must therefore
-refuse a source that still names the dossier it came from, unless the lawyer
-accepts each residue by name. This module is the check; it decides nothing
-else. ``services/docx_identifiers.dossier_identifiers`` builds the strings to
-look for — from Firestore, fail-closed — and hands them here.
+Templates (``doc_templates``) are firm-wide, so registration refuses sources
+carrying names, file numbers, addresses, or phone numbers from an origin
+dossier unless explicitly accepted by the lawyer.
 
-What is read — every XML part of the package, not only the three the fill
-engine rewrites, because a residue can hide anywhere the file keeps text:
+Reads every XML part (``word/*.xml``, ``*.rels`` percent-decoded targets, and
+other XML/[Content_Types] parts such as ``docProps/*.xml`` and ``customXml``),
+refusing duplicate zip entry names. Does not inspect images or embedded scans.
 
-* ``word/*.xml`` — body, headers, footers, footnotes, endnotes, comments,
-  the glossary, settings. The TEXT between tags, with paragraph-level tags
-  (``w:p``, ``w:br``, ``w:tab``, table cells…) turned into a separator and
-  every other tag removed — so a word Word split across two runs (``Trem`` +
-  ``blay``, the spell-check split) reads back whole, while the last word of
-  one paragraph never glues to the first word of the next (the DrawingML
-  paragraph and a chart's data points separate too). Plus the attributes
-  that carry a person or a value rather than formatting: the author and
-  initials of a comment or a tracked change, the account id of
-  ``word/people.xml``, a hyperlink tooltip, a picture's alternative text
-  and title, a WordArt watermark's text, a simple field's instruction, and
-  the values of document variables, content-control labels and entries,
-  legacy form-field entries and a table's alternative text (``w:docVar``,
-  ``w:alias``, ``w:tag``, ``w:listEntry``, ``w:default``, ``w:tblCaption``,
-  ``w:tblDescription``);
-* ``*.rels`` — the relationship ``Target`` values, percent-decoded: a
-  ``mailto:`` link lives only there;
-* every other XML part — ``docProps/core.xml`` (title, author, last editor),
-  ``app.xml`` (company, manager), ``custom.xml``, ``customXml/item*.xml``
-  (the data a bound content control shows) — with EVERY tag a separator,
-  since there each element is its own value. « XML part » is decided by the
-  NAME (``.xml``) or by ``[Content_Types].xml``: a part declared with an XML
-  content type is read whatever its extension (System.IO.Packaging keeps the
-  core properties in a ``….psmdcp``).
+Matching folds text (NFKD, deleting format chars, stripping accents, case-folding)
+and tokenizes into alphanumeric words so separators (spaces, hyphens, dots, ``@``)
+are ignored while partial-word false positives (« Roy » in « Royaume ») are
+avoided. Short identifiers below :data:`MIN_IDENTIFIER_CHARS` are skipped and
+reported in ``skipped``.
 
-An archive holding two entries under one name is refused: ``ZipFile`` reads
-the last one by name, so the first would go unread.
+Bounds & CWE-1333 linearity: applies ``docx_fill`` structural/decompression caps
+plus :data:`MAX_SCANNED_CHARS` and :data:`MAX_IDENTIFIERS`, raising
+:class:`LeakScanError` instead of returning partial results. Patterns contain no
+``.`` or ``re.DOTALL`` and matching uses linear ``str.count``.
 
-How it matches — by WORDS, never by characters. The text and each identifier
-are folded the same way (Unicode compatibility decomposition, the
-invisible format characters — soft hyphen, zero-width space, direction
-marks — DELETED since the page draws nothing for them, accents stripped,
-case-folded — so « ÉMILE » is « émile » is « Emile »), then cut into
-alphanumeric words; every other character — spaces, the non-breaking
-and narrow ones, apostrophes typed or curly, hyphens, dots, ``@`` — is a
-separator. An identifier matches where its words appear CONSECUTIVELY and
-WHOLE: « Roy » is found in « M. Roy, » and never in « Royaume » or
-« Leroy »; « Jean Tremblay » is found in « TREMBLAY » only if « Jean »
-precedes it. Separators are not compared, which over-matches on purpose:
-« (514) 555-1234 », « 514.555.1234 » and « 514 555 1234 » are the same
-three words, and a leak scan that misses a variant is worse than one that
-asks the lawyer about a false positive (``accept`` is the escape hatch).
-Identifiers shorter than :data:`MIN_IDENTIFIER_CHARS` letters and digits are
-not scanned — reported in ``skipped``, never silently dropped.
-
-The residue — a heuristic, stated plainly: text inside an image, a scanned
-letterhead or an embedded object is invisible here, and so are variants the
-identifier builder does not generate (a nickname, an abbreviation, an
-international phone number typed with spaces). The scan is a guard, not a
-proof.
-
-Bounds — the scan refuses rather than concluding on what it did not read.
-The package is checked by the fill engine's own structural gate
-(``docx_fill._structural_errors``: 10 MB compressed, 2 000 entries, no
-traversal) and every part is read through ``_read_entry_bounded`` against
-the engine's byte caps (25 MB per part, 100 MB in total — the REAL inflated
-size, not the central directory's claim). On top of them, the scanned TEXT
-is capped at :data:`MAX_SCANNED_CHARS` — measured on the tag-stripped text
-BEFORE entity decoding, which can only shrink it. (The fill engine itself has
-no text cap: it rewrites each part in linear passes whose cost the byte caps
-already bound. The scan's cost is per identifier — one pass over the text
-for each — so it needs a cap in characters; one million is the bound the
-lot 2B templatize engine adopts against gunicorn's 60 s timeout.)
-Beyond it, or on any part that cannot be read, :class:`LeakScanError` —
-never a partial result.
-
-Linearity (CWE-1333): every pattern here is a character class or a literal
-with bounded lookahead — no ``.`` outside a character class, no ``DOTALL``,
-no pattern built from data. Matching the identifiers uses ``str.count`` on a
-word-joined text, which is linear by construction. Tripwire:
-``tests/test_docx_leak_scan.py`` derives the check over every compiled
-pattern of this module.
-
-:func:`scrub_core_properties` is the one byte change the lot allows when a
-document is registered as a template UNCHANGED: it empties the five
-``docProps/core.xml`` properties that name people or the matter (title,
-subject, creator, last editor, description) and copies every other entry
-byte-identical. Opt-in — the caller decides. It raises rather than claiming a
-scrub it could not do.
-
-Pure: no Firestore, no Flask, no logging — standard library plus the fill
-engine's caps.
+:func:`scrub_core_properties` empties the five identifying ``docProps/core.xml``
+fields (title, subject, creator, last editor, description) and copies remaining
+entries byte-identical, failing closed if a property cannot be emptied. Pure
+stdlib plus ``docx_fill`` caps (no Firestore, no Flask, no logging).
 """
 
 from __future__ import annotations
@@ -508,18 +437,10 @@ def text_residues(
     *,
     accept: Iterable[str] = (),
 ) -> TextResidues:
-    """The identifiers found in a SHORT text a template carries beside its
-    file — its NAME, above all (review of lot 2A T9).
+    """Scan short metadata text (such as template name) for identifying residues.
 
-    A template's name is not in the package the scan reads, yet it prints
-    into the name of every document generated from it, for every future
-    client (``models.document.projet_document_name`` — « REF - date - Projet
-    {name} »): a name that still says « Tremblay » is the same leak as a
-    body that does. Same folding, same whole-word rule, same *accept*
-    escape hatch and same bounds as :func:`scan_identifiers`; too-short
-    identifiers are not matched. Raises :class:`LeakScanError` beyond
-    :data:`MAX_IDENTIFIERS` or :data:`MAX_SCANNED_CHARS`, never a partial
-    answer.
+    Uses the same word matching, ``accept`` escape hatch, and bounds as
+    :func:`scan_identifiers`, raising :class:`LeakScanError` if limits exceed.
     """
     if isinstance(identifiers, (str, bytes)) or isinstance(accept, (str, bytes)):
         raise TypeError("identifiers and accept are collections of strings")

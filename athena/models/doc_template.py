@@ -1,60 +1,22 @@
-"""Document templates ("gabarits") — Firestore + Storage persistence (Phase H).
+"""Document templates ("gabarits") — Firestore + Storage persistence.
 
-Standard CRUD per CLAUDE.md, with the lot 2A (step T3, 2026-09-27) rules
-layered on. Not DAV-exposed — no DAV UID, no CTag bumping. Template files
-live in Firebase Storage and are NOT ``documents`` records; generated
-outputs are independent copies saved via ``models/document.upload_document``.
+Not DAV-exposed (no UID/CTag). Template files live in Firebase Storage (not
+``documents`` records); generated outputs are saved via
+``models/document.upload_document``. Placeholder extraction runs on upload and
+file replacement via ``utils/docx_fill`` and ``utils/template_fields``.
 
-Placeholder extraction/classification happens at upload and file
-replacement (utils/docx_fill + utils/template_fields) so the template doc
-always carries its current field inventory.
-
-Three rules since T3, each closing a silent defect:
-
-* **Whitelist.** The caller's metadata is read through ``_METADATA_KEYS``
-  (name, description, category, kind) and nothing else: the old
-  ``{**existing, **_sanitize_data(data)}`` merge let any caller overwrite
-  ``storage_path``, ``placeholders``, ``id`` or ``version``. A name or a
-  description that ``security.sanitize`` would ALTER (a ``<…>`` run, an
-  over-long text) is refused with a French message, never truncated.
-
-* **Versions (D11).** A file replacement never overwrites and never
-  deletes: the new bytes go to a FRESH object
-  ``users/{uid}/templates/{template_id}/v{N}/{filename}`` (created with
-  ``if_generation_match=0``, so two racing replacements can never land on
-  one object), and a WRITE-ONCE entry ``doc_templates/{id}/versions/{N}``
-  records that file — its name, size, SHA-256, path, when and by which
-  path it was installed, and its placeholder inventory — in the SAME
-  transaction that moves the template to version N. The previous object
-  stays: it IS version N-1's bytes. The same SHA-256 as the current file
-  is a no-op. « Rétablir » (:func:`restore_template_version`) installs an
-  older version's bytes as a NEW version: history only ever grows.
-  Before T3 a replacement destroyed the previous file (an in-place
-  overwrite, or a delete of the old object) — the one template printed on
-  every client's invoice note could be lost in a click.
-
-* **The « actif » designation (D11).** For each special kind — the invoice
-  note d'honoraires, the note print and, since lot 3d of « Factures :
-  retard, radiation, intérêts », a write-off's credit note — ONE template
-  is DESIGNATED by the lawyer (``active_for`` = the kind,
-  ``active_designated_at``, ``active_designated_by``), through
-  :func:`set_active_template`, whose
-  only callers are the web route and the one-shot migration script — and
-  withdrawn only by him too (:func:`clear_active_template`, web only,
-  fixups of lot 2A).
-  :func:`get_active_template` reads that designation and nothing else: no
-  recency fallback. Before T3 the « most recently updated » template of the
-  kind won, so ANY edit — a description tweak — silently switched the
-  letterhead printed on every client's invoice note. None designated →
-  ``None`` (the generators refuse, naming the fix); an unreadable store →
-  :class:`TemplateReadError`, never « none designated », which would tell
-  the lawyer to designate a template that already is.
-
-Firestore: ``versions`` is a subcollection (keyed ``get()`` and a
-single-field ``order_by("version")``); the designation reads are
-single-field equalities (``active_for``, ``kind``) — every one served by an
-automatic index, no composite index. The version entries follow the
-``audit_events`` exception to Rule 7: write-once, no ``etag``.
+Core invariants:
+* **Metadata whitelist:** updates read only ``_METADATA_KEYS`` and refuse (rather
+  than strip) inputs that ``security.sanitize`` would alter.
+* **Write-once versioning:** replacements upload create-only
+  (``if_generation_match=0``) to ``v{N}`` paths alongside append-only
+  ``doc_templates/{id}/versions/{N}`` entries (Rule 7 exception: no ``etag``)
+  with identical-SHA-256 no-ops and restore-as-new-version semantics.
+* **Explicit « actif » designation:** each special kind has at most one
+  lawyer-designated template (``active_for`` via :func:`set_active_template` /
+  :func:`clear_active_template`, web only); :func:`get_active_template` fails
+  closed (:class:`TemplateReadError`) with no recency fallback.
+* **Indexes:** keyed reads + single-field auto-indexes only (no composite index).
 """
 
 import hashlib
@@ -87,9 +49,7 @@ VERSIONS = "versions"
 EN_VERSIONS = "en_versions"
 VALID_LANGS = ("fr", "en")
 
-# A gabarit's category is a DISTINCT, deliberately-narrow taxonomy — it shares
-# only key names with models/document.VALID_CATEGORIES. Do NOT align it with
-# the (much larger) documents vocabulary (spec §11).
+# Narrow taxonomy distinct from models/document.VALID_CATEGORIES (do not merge).
 VALID_CATEGORIES = ("procédure", "correspondance", "autre")
 CATEGORY_LABELS = {
     "procédure": "Procédure",
@@ -97,22 +57,13 @@ CATEGORY_LABELS = {
     "autre": "Autre",
 }
 
-# Discriminator (Phase H.2, extended H.3): an ordinary gabarit vs the
-# purpose-bound templates — the invoice note-d'honoraires the /factures page
-# fills, the note-print gabarit the /notes page fills (markdown body →
-# formatted Word content) and, since lot 3d of « Factures : retard,
-# radiation, intérêts » (the lawyer's decision 8 of 2026-11-12), the credit
-# note the invoice sheet fills from a standing write-off
-# (``services/note_credit``). Kept separate from `category` so the user's own
-# category taxonomy stays free. For each special kind, the template the
-# LAWYER DESIGNATED is the one used (lot 2A, T3 — before, the most recently
-# updated one won, and any edit could switch it).
+# Discriminator separating ordinary gabarits from purpose-bound templates
+# (invoice notes, note prints, credit notes via ``services/note_credit``,
+# interest notices) — kept separate from `category` so user categories stay
+# free. Special kinds use only the lawyer-designated active template.
 #
-# « modele » (Bibliothèque, 2026-11-11): a contract model — a .docx the
-# lawyer downloads and adapts by hand, listed under Bibliothèque → Modèles
-# instead of Gabarits. It is NEVER filled (the web generation and the
-# connector's fill_gabarit both refuse it) and never designated (not a
-# special kind); the connector sees it like any template, by his choice.
+# ``modele``: static contract model downloaded and adapted manually; never
+# filled or designated active.
 MODELE_KIND = "modele"
 VALID_KINDS = ("gabarit", "note_honoraires", "note_credit", "avis_interets", "note", MODELE_KIND)
 KIND_LABELS = {
@@ -234,10 +185,8 @@ VERSION_INTEGRITY_ERROR = (
 )
 INVALID_TEMPLATE_ID_ERROR = "Identifiant de gabarit invalide."
 SOURCE_DOSSIER_INVALID_ERROR = "Identifiant de dossier source invalide."
-# The rename rule (fixups of lot 2A): a template's name prints into the
-# name of every document generated from it, for every client. The web
-# refusal names NOTHING of the dossier (the lawyer knows it); the
-# connector's names each identifier (services.template_names).
+# Refusal messages for source-dossier residue checks on rename (template names
+# leak into generated client document filenames; web message stays dossier-neutral).
 NAME_RESIDUE_ERROR = (
     "Le nom reprend un identifiant du dossier source de ce gabarit : il "
     "s'imprimerait dans le nom de chaque document tiré de ce gabarit, pour "
@@ -277,8 +226,8 @@ class _NewFile(NamedTuple):
     extraction: dict
     user_segment: str
     base_version: int
-    # The dossier the new file was taken from ("" = none recorded) — kept
-    # on its write-once version entry (fixups of lot 2A).
+    # Source dossier of the uploaded file ("" = none recorded), stored on the
+    # write-once version entry for later rename residue checks.
     source_dossier_id: str = ""
 
 
@@ -301,10 +250,7 @@ def _default_doc() -> dict:
         "passthrough_fields": [],
         "slots_required": [],
         "validation_warnings": [],
-        # The dossier the template's first file was taken from — set at
-        # CREATION only, never by a metadata edit ("" = none recorded: a
-        # web upload, a template older than the fixups of lot 2A, or an
-        # upload ticket that declared none). See check_rename.
+        # Dossier the initial file came from (immutable at create; checked on rename).
         "source_dossier_id": "",
         "created_at": None,
         "updated_at": None,
@@ -361,9 +307,6 @@ def template_filename_for(template: Optional[dict], lang: str = "fr") -> str:
     if lang == "en":
         return str(t.get("en_filename") or t.get("filename") or "template.docx")
     return str(t.get("filename") or "gabarit.docx")
-
-
-# ── Metadata: whitelist, typed, refused rather than mangled ────────────
 
 
 def _metadata_input(data: dict) -> tuple[dict, list[str]]:
@@ -428,9 +371,6 @@ def _changed_metadata(existing: dict, proposed: dict) -> dict:
         key: value for key, value in proposed.items()
         if existing.get(key, defaults.get(key)) != value
     }
-
-
-# ── File validation and extraction ─────────────────────────────────────
 
 
 def _clean_source_dossier_id(value: object) -> tuple[str, list[str]]:
@@ -515,7 +455,7 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-# ── Storage ────────────────────────────────────────────────────────────
+# Storage
 
 
 def _template_object_path(
@@ -525,13 +465,9 @@ def _template_object_path(
     safe_filename: str,
     lang: str = "fr",
 ) -> str:
-    """The ONE builder of a template object path — ``v{N}`` per version.
+    """Build the immutable ``v{N}`` template object path under validated ``require_uid``.
 
-    A version's object is never overwritten, so its path must be unique to
-    it: the version segment guarantees it (and it can never equal a legacy
-    path, which has no version segment). English streams carry ``en/``
-    before ``v{N}`` so FR and EN versioned objects are strictly disjoint.
-    The uid goes through ``require_uid`` whoever computed it (plan rule 8).
+    English streams sit under ``en/`` before the filename so FR/EN objects stay disjoint.
     """
     uid = storage_identity.require_uid(uid)
     leaf = f"en/{safe_filename}" if lang == "en" else safe_filename
@@ -589,11 +525,8 @@ def _referenced(template_id: str, storage_path: str) -> Optional[bool]:
                 return True
         return False
     except Exception as exc:
-        # Unreadable is its own answer — every caller then KEEPS the object
-        # (an orphan costs storage, a version without bytes costs a
-        # template) — but it used to leave no trace at all. The class only,
-        # no traceback: a store error's text can carry the object's path,
-        # and with it the template's file name.
+        # Unreadable returns None so callers retain the object. Log exception
+        # class only (store error text may carry the path/filename).
         log_unexpected("template reference check unreadable", exc_info=False,
                        template_id=template_id, error_type=type(exc).__name__)
         return None
@@ -681,9 +614,6 @@ def _store_version_bytes(
     return None, [UPLOAD_ERROR]  # pragma: no cover — the loop always returns
 
 
-# ── Version entries (write-once) ───────────────────────────────────────
-
-
 def _versions_ref(template_id: str):
     return db.collection(COLLECTION).document(template_id).collection(VERSIONS)
 
@@ -719,9 +649,9 @@ def _version_entry(
 ) -> dict:
     """A version's write-once record — no etag, never updated.
 
-    ``source_dossier_id`` (fixups of lot 2A) — the dossier the file was
-    taken from, ``""`` when none is recorded: a rename is checked against
-    every dossier any version came from (:func:`template_source_dossier_ids`)."""
+    ``source_dossier_id`` records the source dossier checked by
+    :func:`template_source_dossier_ids` on rename.
+    """
     entry = {
         "version": int(version),
         "filename": filename,
@@ -741,13 +671,7 @@ def _version_entry(
 
 
 def _backfilled_entry(current: dict, now: datetime) -> dict:
-    """The entry of a file installed BEFORE versions were recorded.
-
-    A template created before T3 has no entry for its current file; the
-    first replacement records one from the main document, so that version
-    stays listed and restorable. Its installation instant is known only for
-    a version 1 (the template's creation); a later one reads « inconnue ».
-    """
+    """Backfill version entry for a legacy template lacking a versions record."""
     version = int(current.get("version") or 1)
     first = version == 1
     entry = {
@@ -772,8 +696,6 @@ def _backfilled_entry(current: dict, now: datetime) -> dict:
         entry[key] = list(current.get(key) or [])
     return entry
 
-
-# ── CRUD ────────────────────────────────────────────────────────────────
 
 def _reserved_answer(ref, digest: str) -> Optional[tuple[Optional[dict], list[str]]]:
     """What a creation under a RESERVED id answers when that id is taken.
@@ -816,29 +738,13 @@ def create_template(
     en_filename: str = "",
     en_file_size: int = 0,
 ) -> tuple[Optional[dict], list[str]]:
-    """Validate, extract placeholders, upload to Storage, persist the doc.
+    """Validate, extract placeholders, upload to Storage, and persist the doc.
 
-    The metadata goes through the whitelist; a special-kind template is
-    NEVER active on creation — the lawyer designates it (D11). The file is
-    version 1, at its ``v1`` path, recorded in ``versions/1`` in the same
-    batch as the template itself. An optional English `.docx` stream may be
-    uploaded alongside it (`en_versions/1`, at `en/v1/...`).
-
-    ``template_id`` (keyword, lot 2A T9) RESERVES the new template's id — a
-    canonical UUIDv4, refused otherwise; ``None`` mints one. The connector's
-    upload ticket reserves it at ``begin_upload`` so that a finalization
-    retried after a crash — a stale claim reclaimed five minutes later —
-    creates ONE template, never two: under a reserved id, a template already
-    stored with the SAME file is the answer (:func:`_reserved_answer`),
-    checked before anything is written, again when the create-only upload
-    finds the object taken, and again when the record's ``create()`` finds
-    the id taken.
-
-    ``source_dossier_id`` (keyword, fixups of lot 2A) — the dossier the
-    file was taken from (the connector's create_template and upload
-    ticket; ``""`` for the web form, which has none). Stored on the
-    template and on its ``versions/1`` entry, never editable afterwards: a
-    later RENAME is checked against it (:func:`update_template`).
+    Metadata passes through the whitelist; special-kind templates never start
+    active. ``template_id`` reserves a deterministic UUIDv4 (used by MCP upload
+    tickets so crash/reclaim retries return the same template via
+    :func:`_reserved_answer`). ``source_dossier_id`` records the source dossier
+    at create and in ``versions/1`` for later rename residue checks.
     """
     # The uid FIRST — before the stream is read: a template must never be
     # written under a prefix that is not the owner's (users/unknown/…).
@@ -1092,24 +998,7 @@ def list_templates(
     return results
 
 
-# ── The « actif » designation (D11) ────────────────────────────────────
-
-
-def recency_winner(templates: list[dict], kind: str) -> Optional[dict]:
-    """The PRE-T3 selection rule, kept verbatim for the migration script.
-
-    The most recently updated template of *kind* (legacy docs with no
-    ``kind`` never match; a missing ``updated_at`` sorts last; ties keep
-    the stream order). It is no longer how a template is SELECTED — only
-    how ``scripts/designer_gabarits_actifs.py`` designates, once, the
-    template production was already using.
-    """
-    matches = [t for t in templates if t.get("kind") == kind]
-    if not matches:
-        return None
-    epoch = datetime.min.replace(tzinfo=timezone.utc)
-    matches.sort(key=lambda t: t.get("updated_at") or epoch, reverse=True)
-    return matches[0]
+# The « actif » designation
 
 
 def get_active_template(kind: str) -> Optional[dict]:
@@ -1151,35 +1040,23 @@ def get_active_template(kind: str) -> Optional[dict]:
 
 
 def get_note_honoraires_template() -> Optional[dict]:
-    """The DESIGNATED invoice note-d'honoraires template (Phase H.2).
-
-    Raises :class:`TemplateReadError` on a read failure."""
+    """The designated invoice note-d'honoraires template; raises :class:`TemplateReadError`."""
     return get_active_template("note_honoraires")
 
 
 def get_note_template() -> Optional[dict]:
-    """The DESIGNATED note-print template (kind « note », Phase H.3).
-
-    Raises :class:`TemplateReadError` on a read failure."""
+    """The designated note-print template; raises :class:`TemplateReadError`."""
     return get_active_template("note")
 
 
 def set_active_template(
     template_id: str, *, par: str, expected_etag: Optional[str]
 ) -> tuple[Optional[dict], list[str]]:
-    """Designate *template_id* as THE template of its special kind.
+    """Designate *template_id* as the active template of its special kind.
 
-    The lawyer's act (D11): the web route and the migration script are its
-    only callers — a source sweep pins it, and no connector path reaches
-    it. One transaction reads the target, every template of its kind and
-    every current holder of the designation (reads first), then clears the
-    previous holder and designates the target — so two racing designations
-    can never leave two active templates: the loser re-runs on the
-    winner's commit and clears it.
-
-    ``expected_etag`` — the version the button was rendered from:
-    designating says « I read THIS template » (``None``: no check). A
-    template that already is the sole designation writes nothing.
+    Web-only act. Reads the target, all templates of its kind (so concurrent
+    designations abort even when none was active yet), and current holders in
+    one transaction before clearing prior holders and setting ``active_for``.
     """
     ref = db.collection(COLLECTION).document(template_id)
 
@@ -1249,20 +1126,10 @@ NOT_ACTIVE_ERROR = (
 def clear_active_template(
     template_id: str, *, expected_etag: Optional[str]
 ) -> tuple[Optional[dict], list[str]]:
-    """Withdraw the « actif » designation of *template_id* (D11).
+    """Withdraw the « actif » designation of *template_id* (web only).
 
-    The lawyer's act, like :func:`set_active_template` — the web route is
-    its ONLY caller (a source sweep pins it; the ``active_template`` NEVER
-    keeps it out of the connector). Before it, the only way for a lone
-    active template to stop being printed was to designate another or to
-    delete it (completeness critic of lot 2A). Afterwards NO template of the
-    kind is designated, and its generation REFUSES (« désignez-en un ») —
-    never a recency fallback.
-
-    ``expected_etag`` — the version the button was rendered from (``None``:
-    no check). A template that is not the designation of its kind refuses
-    (:data:`NOT_ACTIVE_ERROR`) and writes nothing. The read, the checks and
-    the partial update share ONE transaction.
+    Clears ``active_for`` transactionally (no recency fallback after removal).
+    Refuses with :data:`NOT_ACTIVE_ERROR` if not currently designated.
     """
     ref = db.collection(COLLECTION).document(template_id)
 
@@ -1297,9 +1164,6 @@ def clear_active_template(
         return None, [SAVE_ERROR]
     provenance.note_commit(COLLECTION, template_id)
     return doc, []
-
-
-# ── Update, file replacement, restore ──────────────────────────────────
 
 
 def _prepare_new_file(
@@ -1542,42 +1406,14 @@ def update_template(
     en_filename: Optional[str] = None,
     en_file_size: Optional[int] = None,
 ) -> tuple[Optional[dict], list[str], bool]:
-    """Update metadata; optionally install a new version of the FR and/or EN file.
+    """Update whitelisted metadata and/or install a new FR/EN file version.
 
-    Returns ``(template, errors, changed)``. *data* is read through the
-    metadata whitelist (name, description, category, kind) — nothing else
-    a caller sends is ever written — and the write is a PARTIAL update of
-    what changed, so it can never resurrect a field another writer moved
-    (the « actif » designation, a concurrent version). A value is checked
-    only where it CHANGES.
-
-    A file replacement never overwrites and never deletes (module
-    docstring). The same SHA-256 as the current file is a no-op for the
-    file; nothing changed at all → nothing written, ``changed`` False.
-
-    ``expected_etag`` / ``expected_version`` (keyword-only): the write
-    commits only against that version of the template — a stale one
-    returns ``[STALE_ETAG_ERROR]`` and writes nothing. Without them a
-    replacement is still refused if ANOTHER version was installed since
-    this call read the template: it would silently replace that one.
-
-    Changing the kind of the DESIGNATED template of a special kind is
-    refused (the kind would be left with a designation that no longer
-    matches it).
-
-    A RENAME is checked against the template's source dossiers (fixups of
-    lot 2A — :func:`services.template_names.check_rename`): the one it was
-    created from and every one a later version was taken from. A new name
-    carrying one of their identifiers — a party's name, a file number — is
-    refused (:data:`NAME_RESIDUE_ERROR`), unless it is in *name_accept*
-    (the connector's ``accept_residual``, on the lawyer's word; the web
-    form has none); a check that cannot read is refused too
-    (:data:`NAME_CHECK_UNAVAILABLE_ERROR`), never « nothing found ». With
-    no source dossier recorded, there is nothing to check against.
-
-    ``source_dossier_id`` (keyword) — the dossier a NEW FILE was taken from,
-    recorded on its version entry (never on the template, whose own field
-    is its creation's).
+    Returns ``(template, errors, changed)``. Partially updates only changed
+    fields (preserving ``active_for`` and versions), treats identical SHA-256
+    uploads as no-ops, checks ``expected_etag``/``expected_version``, refuses
+    changing ``kind`` while designated active, and validates renames against
+    all recorded ``source_dossier_id`` values (:func:`services.template_names.check_rename`).
+    ``source_dossier_id`` records provenance only on the new version entry.
     """
     proposed, errors = _metadata_input(data or {})
     if errors:
@@ -1769,14 +1605,7 @@ def restore_template_version(
 def list_versions(
     template_id: str, limit: int = 50, *, strict: bool = False, lang: str = "fr",
 ) -> list[dict]:
-    """The template's recorded versions, newest first — DISPLAY only.
-
-    Fails open to ``[]`` (a history pane, never a guard). A template
-    created before T3 lists nothing until its first replacement records
-    the file it had. ``strict=True`` RAISES :class:`TemplateReadError` on a
-    read failure instead, for a caller that must tell « no history
-    recorded » from « history unreadable » (the connector says which).
-    """
+    """Recorded template versions, newest first. Fails open unless ``strict=True``."""
     ref = _en_versions_ref(template_id) if lang == "en" else _versions_ref(template_id)
     try:
         query = (
@@ -1792,29 +1621,18 @@ def list_versions(
         return []
 
 
-# More versions than any template will carry: the list is read WHOLE —
-# a source dossier missed past the window would be a rename checked
-# against nothing, in silence. A window that comes back FULL is therefore
-# refused as unreadable, never taken for the whole list (review of the
-# fixups: the comment promised « WHOLE » and nothing enforced it).
+# Upper bound for reading all versions on rename checks; a full window is
+# treated as truncated and raises TemplateReadError.
 _SOURCE_VERSIONS_WINDOW = 1000
 
 
 def template_source_dossier_ids(
     template: dict, template_id: Optional[str] = None,
 ) -> list[str]:
-    """Every dossier *template*'s files were taken from — its creation's
-    (``source_dossier_id``) first, then each recorded version's — distinct,
-    in that order. ``[]`` when none is recorded.
+    """Distinct source dossier IDs from *template* and all recorded versions.
 
-    *template_id* — the id its versions live under; defaults to the
-    record's own ``id`` field. A caller holding the id passes it: a record
-    read without that field would otherwise skip its versions in silence.
-
-    RAISES :class:`TemplateReadError` when the versions cannot be read — or
-    fill the whole window, which cannot be told from a truncated list: a
-    rename check that reads « no source » on an outage would pass a name
-    it should refuse. Fixups of lot 2A.
+    Raises :class:`TemplateReadError` on read error or window saturation so
+    rename residue checks never pass silently on partial data.
     """
     ids: list[str] = []
     own = str(template.get("source_dossier_id") or "")
@@ -1902,15 +1720,10 @@ def get_template_bytes(template_id: str, *, lang: str = "fr") -> Optional[bytes]
 def template_file_bytes(
     template: Optional[dict], *, lang: str = "fr"
 ) -> Optional[bytes]:
-    """The bytes of the file THIS record names — the version it reports.
+    """Download the bytes matching *template*'s recorded version path (``lang="fr"`` or ``"en"``).
 
-    A replacement writes a NEW object (``v{N}`` paths) and never overwrites
-    one, so a record a caller already holds keeps naming its own bytes. A
-    caller that reports « gabarit X, version N » fills from this, never from
-    :func:`get_template_bytes`, whose re-read could pick up a replacement
-    committed in between and print version N+1 under the name of N (lot 2A,
-    T8). ``None`` when the record names no file (or lacks an EN stream when
-    ``lang="en"``) or the download fails.
+    Avoids re-reading Firestore so callers report and fill the exact same version.
+    Returns ``None`` if absent or download fails.
     """
     if not template:
         return None

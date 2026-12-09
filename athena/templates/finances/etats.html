@@ -1,12 +1,7 @@
 {% extends "base.html" %}
 {% block title %}États financiers — Pallas Athena{% endblock %}
 {% block content %}
-{#- Les états financiers (lot B, 2026-11-07) — tout chiffre et toute
-    étiquette viennent de models/financial_statements.present : ce gabarit
-    ne calcule ni ne compare rien. Navigation par pages entières (un
-    formulaire GET et des liens), jamais htmx : voir la docstring de
-    routes/financial_statements.py. Aucun script ; le gabarit ne calcule
-    rien — il colore seulement un montant négatif. -#}
+{#- États financiers présentés par models/financial_statements.present (navigation GET pleine page, aucun calcul ici). -#}
 <div class="max-w-4xl mx-auto px-4 py-6">
   <div class="mb-6">
     <h1 class="text-xl font-semibold text-gray-900">États financiers</h1>

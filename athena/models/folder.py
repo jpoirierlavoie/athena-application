@@ -1,50 +1,17 @@
 """Folder Firestore CRUD — logical folder hierarchy for document organization.
 
-Folders live in the TOP-LEVEL ``folders`` collection, keyed by id, each
-carrying its ``dossier_id`` — not in a ``dossiers/{id}/folders``
-subcollection (CLAUDE.md described one until 2026-09-27; the code never
-did). Folders are Firestore-only: a document's bytes stay at their flat
-Storage path whatever folder it is filed in.
+Stored in top-level ``folders`` keyed by ID (linking ``dossier_id``; Rule 2).
+Storage paths stay flat regardless of folder placement.
 
-Lot 2A, step T2 (2026-09-27) — hardened before the connector reaches it:
-
-* every rule that needs the dossier's folders (duplicate name, parent in the
-  same dossier, depth, cycle) is computed in Python from ONE read of them,
-  inside the transaction that writes, and that read FAILS CLOSED: a read
-  error refuses the write. The duplicate check used to go through
-  ``list_folders``, which answers ``[]`` on an outage — so an unreadable
-  store read as « no folder of that name » and minted a duplicate, and the
-  depth and cycle walks stopped silently at the first unreadable parent;
-* a name is judged AS SUBMITTED and refused when storage would change it.
-  It used to be validated raw, then ``sanitize()``d: « <x> » was stored as
-  an empty name, « a<b>c » as « ac »;
-* folders gain an ``etag`` and the provenance stamps (Architecture Rule 7's
-  folder exception is lifted — the connector will edit them), and a rename
-  or a move is a PARTIAL ``update()`` of its own key, optionally guarded by
-  ``expected_etag`` (``models.concurrency``). Both used to ``set()`` the
-  whole folder from an earlier read;
-* the two SYSTEM folders — « Projets » (every generated document) and
-  « Reçus du portail » (every portal versement) — are found by their
-  ``system_role``, never by name, and live at a DETERMINISTIC id
-  (:func:`system_folder_id`) created with ``create()``: parallel generations
-  can no longer fork « Projets », and renaming or moving it (now refused)
-  could no longer make the next generation mint a second one. The old
-  ``get_or_create_folder`` found them by name, swallowed its creation
-  errors, and duplicated on a read error; it is gone (see
-  :func:`ensure_system_folder`).
-
-The default tree (2026-09-30, rationalized 2026-12-07) — every dossier receives
-eighteen folders (:data:`DEFAULT_TREE`) under four roots (``Mandat``,
-``Procédures``, ``Correspondance``, ``Travaux``), seven of them the
-application's own — « Mandat » with « Factures » and « Déboursés »,
-« Correspondance » with « Reçus du portail », « Travaux » (formerly
-« Interne », keeping key/role ``interne`` so deterministic ids never fork)
-with « Projets ». ONE writer (:func:`_ensure`) and ONE pure planner
-(:func:`_plan`) serve the tree (:func:`ensure_default_tree`, at a dossier's
-creation, the Fichiers tab's button and the backfill) and a single system
-folder (:func:`ensure_system_folder`, at use time). The legacy rules — the
-names reserved at the root, the adoption of an unstamped root folder by its
-name — stay the two old roles' alone (:data:`LEGACY_ROLES`).
+Key invariants:
+* Structural rules (duplicate name, parent same dossier, max depth, cycle checks)
+  compute in Python over one strict transactional read of the dossier's folders.
+* Folder names are rejected rather than altered if ``security.sanitize`` changes them.
+* Rename and move partially ``update()`` only their field + Rule 7 stamps
+  (optionally guarded by ``expected_etag``).
+* System folders (:data:`DEFAULT_TREE`: 4 roots / 18 folders) resolve by
+  ``system_role`` at deterministic UUIDv5 IDs via :func:`ensure_default_tree` and
+  :func:`ensure_system_folder` (``LEGACY_ROLES`` handles unstamped root adoption).
 """
 
 import hashlib
@@ -91,18 +58,8 @@ CONTENTS_MOVE = "move"
 CONTENTS_DELETE = "delete"
 VALID_CONTENTS = (CONTENTS_MOVE, CONTENTS_DELETE)
 
-# ── The default tree and its system folders (2026-09-30) ──────────────────
-#
-# Every dossier receives the same eighteen folders (the lawyer's decision of
-# 2026-09-30). SEVEN of them are the application's own — the ones it files
-# into (« Projets », « Reçus du portail », « Factures », « Déboursés ») and
-# their parents: a ROLE, never a name, identifies them, and they neither
-# rename nor move (is_system_folder). The other eleven are ordinary folders
-# the lawyer renames, moves or deletes like his own.
-#
-# Every node lives at a DETERMINISTIC id (node_folder_id): creating the tree
-# twice — a retry, the button, the backfill, two parallel generations — can
-# only ever target the same documents.
+# Default per-dossier folder tree (18 nodes, 7 role-identified system folders
+# that cannot be renamed or moved; deterministic UUIDv5 IDs make tree creation idempotent).
 
 
 @dataclass(frozen=True)
@@ -124,12 +81,10 @@ SYSTEM_ROLE_PORTAIL = "portail"
 SYSTEM_ROLE_INTERNE = "interne"
 SYSTEM_ROLE_PROJETS = "projets"
 
-# All generated documents (gabarits + notes d'honoraires) land in this
-# per-dossier folder (Phase H.2).
+# Generated documents (gabarits + notes d'honoraires) land here.
 GENERATED_FOLDER_NAME = "Projets"
 
-# Documents versés depuis la quarantaine du portail client (spec L1 §9.2)
-# land in this per-dossier folder (routes/reception.py).
+# Documents released from portal quarantine land here.
 PORTAL_FOLDER_NAME = "Reçus du portail"
 
 # Parent first. The display names of « Projets » and « Reçus du portail »
@@ -163,12 +118,8 @@ VALID_SYSTEM_ROLES: tuple[str, ...] = tuple(SYSTEM_FOLDER_NAMES)
 SYSTEM_FOLDER_PARENTS: dict[str, str] = {
     n.role: (_NODES[n.parent].role if n.parent else "") for n in DEFAULT_TREE if n.role
 }
-# The two system folders that existed before the tree, at the ROOT, and were
-# created BY NAME before roles existed (lot 2A, T2). Only they keep the
-# legacy rules — a name reserved at the root, the adoption of an unstamped
-# root folder bearing that name. Extended to the new roles, those rules
-# would silently reserve, lock and report as « système » the lawyer's own
-# root « Mandat » or « Déboursés ».
+# Legacy system folders created at root by name before system_role existed;
+# only they retain root-name reservation and adoption rules.
 LEGACY_ROLES: tuple[str, ...] = (SYSTEM_ROLE_PROJETS, SYSTEM_ROLE_PORTAIL)
 
 # The label of the button that creates (or completes) the tree — shared by
@@ -203,14 +154,8 @@ def _check_default_tree() -> None:
 
 # (Called once the name rules below are defined.)
 
-# FROZEN FOREVER. A tree node's id is uuid5(this, "{dossier_id}:{key}") —
-# for a system folder the key IS its role, so the ids of « Projets » and
-# « Reçus du portail » are the ones lot 2A minted. Changing it would make
-# every existing system folder invisible to the deterministic lookup and let
-# the next generation create a second one.
+# Frozen UUIDv5 namespace for deterministic default folder IDs (changing breaks lookups).
 _SYSTEM_FOLDER_NAMESPACE = uuid.UUID("f099e64f-83da-4661-9140-997f294dcac1")
-
-# ── French messages ───────────────────────────────────────────────────────
 
 READ_ERROR = (
     "Impossible de vérifier les dossiers de classement — réessayez. "
@@ -276,50 +221,31 @@ class _Refused(Exception):
         self.errors = list(errors)
 
 
-# ── Pure helpers ──────────────────────────────────────────────────────────
-
-
 def _fold(name: object) -> str:
-    """The comparison form of a folder name: trimmed, case-folded.
-
-    Deliberately NOT Unicode-normalized: it is the lookup the deleted
-    ``get_or_create_folder`` made (``strip().lower()`` against the NFC
-    constants), which is what decides which LEGACY folder holds the app's
-    generated documents (:func:`_legacy_candidates`). Every other comparison
-    uses :func:`_fold_equivalent`.
-    """
+    """Case-fold folder name without Unicode normalization (matches legacy NFC lookup)."""
     return name.strip().casefold() if isinstance(name, str) else ""
 
 
 def _fold_equivalent(name: object) -> str:
-    """:func:`_fold` after NFC normalization — the form two names that LOOK
-    identical share (review of T2). « Pièces » can arrive precomposed (NFC,
-    U+00E8) or decomposed (NFD, e + U+0300); unnormalized, the two passed
-    the duplicate check side by side, and a decomposed « Reçus du portail »
-    slipped past the reserved-root-name rule.
-    """
+    """NFC-normalize and case-fold *name* to detect visually identical NFC/NFD duplicates."""
     if not isinstance(name, str):
         return ""
     return unicodedata.normalize("NFC", name).strip().casefold()
 
 
-# LEGACY_ROLES only — see LEGACY_ROLES for why the new roles reserve nothing.
+# Only LEGACY_ROLES reserve names at dossier root.
 _RESERVED_ROOT_NAMES = {
     _fold_equivalent(SYSTEM_FOLDER_NAMES[role]): role for role in LEGACY_ROLES
 }
 
 
 def _reserved_role(name: object) -> str:
-    """The LEGACY system role whose name *name* is (case-insensitively,
-    whatever its Unicode normalization), or ``''``."""
+    """Return legacy system role matching *name* at root, else ``''``."""
     return _RESERVED_ROOT_NAMES.get(_fold_equivalent(name), "")
 
 
 def _is_invisible_break(char: str) -> bool:
-    """A control character (C0, DEL and C1 — Unicode category ``Cc``) or a
-    line/paragraph separator (``Zl``/``Zp``, U+2028/U+2029). The review of
-    T2 found U+0085 (NEL), U+2028 and U+2029 accepted: each is a line break
-    to ``str.splitlines`` and to a browser, and none shows in the name."""
+    """Return True for control/separator chars (``Cc``, ``Zl``, ``Zp`` incl. U+0085/2028/2029)."""
     return unicodedata.category(char) in ("Cc", "Zl", "Zp")
 
 
@@ -361,9 +287,7 @@ def node_folder_id(dossier_id: str, key: str) -> str:
 
 
 def system_folder_id(dossier_id: str, role: str) -> str:
-    """The deterministic id of *dossier_id*'s system folder of *role* — its
-    tree node's (the key IS the role), byte-identical to the ids lot 2A
-    minted for « Projets » and « Reçus du portail »."""
+    """Return deterministic UUIDv5 ID of *dossier_id*'s system folder for *role*."""
     if role not in SYSTEM_FOLDER_NAMES:
         raise ValueError(f"unknown system folder role: {role!r}")
     return node_folder_id(dossier_id, role)
@@ -378,9 +302,7 @@ def _age_key(folder: dict) -> tuple:
 
 
 def _legacy_candidates(folders: Iterable[dict], role: str) -> list[dict]:
-    """ROOT folders bearing *role*'s name and no role — the system folders
-    ``get_or_create_folder`` created before system roles existed. Only the
-    LEGACY roles have any: a root « Mandat » is the lawyer's own folder."""
+    """Return unstamped root folders matching a legacy system role's name."""
     if role not in LEGACY_ROLES:
         return []
     wanted = _fold(SYSTEM_FOLDER_NAMES[role])
@@ -546,21 +468,9 @@ def find_folder_named(
     return None
 
 
-# _count_items (one query per folder, and fail-OPEN: doc_count = 0 on a read
-# error, so a populated folder read as empty) was removed in August 2026. Its
-# last caller, the browser's per-folder counts, moved to subtree_index, and
-# the emptiness guard that justified it no longer exists — delete_folder now
-# takes the whole subtree explicitly. Do not reinstate it: a fail-open
-# counter is exactly what must never feed a destructive dialog, and leaving
-# one in this module invites the reuse the comments below exist to prevent.
-
-
-# ── Subtree enumeration (TWO queries for a whole dossier) ─────────────────
-#
-# The idiom build_folder_zip_url already proved (models/document.py): read
-# every folder once and every document once, then work in Python — never one
-# query per node. Both readers below fail CLOSED (they propagate), because
-# they feed a destructive confirmation and a destructive write.
+# Subtree enumeration (two queries for a whole dossier)
+# Reads all folders and documents once and walks in Python; fails closed because
+# destructive confirmations and folder deletions depend on complete counts/sets.
 
 
 def _folders_query(dossier_id: str):
@@ -729,9 +639,6 @@ def subtree_members(dossier_id: str, folder_id: str) -> tuple[list[str], list[di
     return ids, documents
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
-
-
 def create_folder(
     dossier_id: str,
     name: str,
@@ -822,13 +729,7 @@ def _mark_onedrive_deleted(kind: str, *parts: str) -> None:
         )
 
 
-# ── The default tree: one planner, one writer ─────────────────────────────
-#
-# Three callers share ONE pure planner (:func:`_plan`) — the fast path (a
-# plain read: nothing to write, nothing committed), the transaction (which
-# re-reads and re-plans on what it locks) and the dry-run
-# (:func:`plan_default_tree`) — so what the button announces, what the
-# backfill simulates and what a generation writes cannot disagree.
+# Default tree creation shares one pure planner (_plan) across fast path, transaction, and dry-run.
 
 
 @dataclass
@@ -1090,20 +991,11 @@ def ensure_system_folder(
     dossier_id: str,
     role: str,
 ) -> tuple[Optional[dict], list[str]]:
-    """The dossier's system folder of *role*, created if it does not exist.
+    """Ensure the dossier's system folder for *role* exists, creating if needed.
 
-    Returns ``(folder, [])`` or ``(None, french_errors)`` — never a silent
-    fallback: a caller that cannot get « Projets » REFUSES to save rather
-    than dropping the document at the dossier root, which is what the three
-    callers of the old ``get_or_create_folder`` did on its ``None``.
-
-    Leaf first (:func:`_plan`): the role's folder wherever it is — stamped,
-    or the legacy root « Projets » / « Reçus du portail », adopted IN PLACE
-    (only the button and the backfill move it); missing, it is created under
-    its parent, which is found or created first (« Travaux » for
-    « Projets », « Mandat » for « Factures »…). Two generations racing on a
-    new dossier land in ONE folder: the ids are deterministic, and the
-    writing transaction re-reads what it locks.
+    Returns ``(folder, errors)`` and fails closed rather than silently falling
+    back to the dossier root. Resolves leaf-first via :func:`_plan` at a
+    deterministic UUIDv5 ID (adopting legacy root folders in place).
     """
     if role not in SYSTEM_FOLDER_NAMES:
         raise ValueError(f"unknown system folder role: {role!r}")
@@ -1476,10 +1368,8 @@ def move_folder(
     return folder, [], True
 
 
-# A chunk of the documents phase. Production has had no per-commit write cap
-# since 2023-03-29 (tests/_fake_firestore.py cites the release note); the
-# chunk only bounds how much ONE transaction rewrites — each chunk re-reads
-# the subtree anyway.
+# Bounds how many document writes one transaction chunks across; each chunk
+# re-reads the subtree.
 _BATCH_CHUNK = 450
 
 SUBTREE_CHANGED_DURING = (
@@ -1499,21 +1389,11 @@ def _documents_query(dossier_id: str):
 def _subtree_now(
     dossier_id: str, folder_id: str, transaction,
 ) -> tuple[Optional[dict], set[str], dict[str, dict]]:
-    """``(the folder record, the subtree's folder ids, {doc id: document
-    filed inside it})``, read THROUGH *transaction* — both queries.
+    """Read ``(folder, subtree_ids, member_docs)`` inside *transaction*.
 
-    Read in the transaction that writes, so a connector write landing on
-    ANY folder or document of the dossier between this read and the commit
-    aborts the commit (the real client re-runs the body on fresh data, as
-    the fake server does), and the re-run then sees the change and refuses.
-    That is what closes the window the batched deletes of 2026-08-14 left
-    open (review of T7): a ``move_documents`` or ``update_document`` refile
-    INTO the subtree used to land after the read and before the folder
-    records were deleted — the document then pointed at a dead
-    ``folder_id``, in no folder and at no root; and in « move » mode the
-    reparent write, unguarded, moved a document the connector had just
-    filed ELSEWHERE back to the parent. A read failure is the French
-    refusal, never « empty ».
+    Transactional reads abort the commit if concurrent folder/document writes
+    modify the dossier before delete/move chunks land, closing orphaned-folder
+    and moved-file races. Raises ``_Refused`` on read error.
     """
     try:
         folders = [
@@ -1537,12 +1417,7 @@ def _subtree_now(
 
 
 def _refusal_message(message: str, contents: str, done: int) -> str:
-    """A refusal of the documents or the folder phase, saying what the
-    committed chunks ALREADY did (not undone). :data:`SUBTREE_CHANGED_DURING`
-    carries the phrase in its slot; any other refusal — the subtree
-    re-read failing after files were already moved or deleted — gets it
-    appended (review of the fixups of lot 2A: « Impossible de lire… » alone
-    hid that some files were already gone)."""
+    """Format a phase refusal message appending counts already processed by prior chunks."""
     if message == SUBTREE_CHANGED_DURING:
         return message.format(done=_done_phrase(contents, done))
     if done:
@@ -1575,61 +1450,18 @@ def delete_folder(
     expected_folders: Optional[int] = None,
     expected_fingerprint: Optional[str] = None,
 ) -> tuple[bool, str, dict]:
-    """Delete a folder and its whole subtree. ``contents`` decides the files.
+    """Delete a folder and its subtree; ``contents`` controls document handling.
 
-    * ``"move"`` (the default, and the fallback for ANY unrecognised value —
-      a forged or missing form field must never destroy): every document of
-      the subtree moves to the deleted folder's parent, in ONE write each.
-      The previous implementation bubbled documents up one level per
-      recursion step, so a document three levels down was rewritten three
-      times, minting three etags.
-    * ``"delete"``: every document of the subtree is deleted, GCS bytes
-      included. This is the application's ONLY destructive cascade, and it
-      exists solely because the user is asked first and told the count.
+    * ``"move"`` (default/fallback): moves subtree documents directly to the
+      deleted folder's parent.
+    * ``"delete"``: deletes subtree document records transactionally (in chunks),
+      then erases their GCS files.
 
-    ``expected_documents`` / ``expected_folders`` (lot 2A, T2) are the
-    subtree counts the confirmation dialog ANNOUNCED, and
-    ``expected_fingerprint`` (review of T2) its :func:`_subtree_fingerprint`
-    — which records, not only how many (the counts alone let a SWAP
-    through). When given, the deletion is refused — nothing touched — unless
-    the subtree read at execution time still matches them. ``None`` asserts
-    nothing (a page rendered before the dialog posted them).
-
-    Every DESTRUCTIVE write re-reads the subtree in its own transaction
-    (fixups of lot 2A — the T7 review's race, left open until then). The
-    documents go by chunks, each chunk ONE transaction that re-reads the
-    dossier's folders and documents (:func:`_subtree_now`) and refuses
-    unless the subtree is still exactly the one announced, minus what the
-    earlier chunks already handled: same folder ids, the folder still under
-    the same parent, and exactly the documents still to handle — a
-    document refiled INTO the subtree or OUT of it by the connector (or by
-    another tab) in between refuses the rest, fail CLOSED. Then the folder
-    records go in ONE transaction that re-reads the same way and refuses
-    while ANY document still points into the subtree or its folder set
-    changed. A write racing either transaction aborts its commit (the
-    reads are in the transaction) and the re-run refuses. So no document is
-    ever left under a dead ``folder_id``, a move never reverts a refile made
-    meanwhile, and « Tout supprimer » never destroys a document moved out
-    meanwhile — nor one moved in after the lawyer read the count.
-
-    ORDER IS LOAD-BEARING: documents first, folder records second. A refusal
-    or a failure in the document phase ABORTS without touching the folders
-    (fail CLOSED): the tree stays navigable and the operation replays over
-    what is left. In « delete » mode a chunk deletes the document RECORDS in
-    its transaction, then their stored files — records first, the order
-    ``delete_template`` uses: a file that cannot be erased is an orphan
-    under the owner's prefix, referenced by nothing, with a log line; the
-    old order (file first, outside any transaction) could erase the bytes
-    of a document the connector had just moved out of the subtree, leaving
-    a record with no file. The count of such orphans travels in the report
-    (``orphaned_files``).
-
-    Returns ``(ok, french_message, report)`` where *report* carries the
-    folders and documents ACTUALLY destroyed, so the route can mint one
-    deletion event per entity (the house invariant); the old
-    ``(bool, str)`` return made that impossible, and only the top folder was
-    ever journalled. A refusal after committed chunks still reports what
-    those chunks destroyed.
+    When provided, ``expected_documents``, ``expected_folders``, and
+    ``expected_fingerprint`` verify the subtree has not changed since the
+    dialog opened. Each chunk re-reads inside its transaction so concurrent
+    moves/deletes abort; document operations always complete before folder
+    records are deleted deepest-first. Returns ``(ok, french_message, report)``.
     """
     if contents not in VALID_CONTENTS:
         contents = CONTENTS_MOVE
@@ -1828,9 +1660,6 @@ def _folders_by_ids(dossier_id: str, folder_ids: list[str]) -> list[dict]:
         return []
 
 
-# ── Navigation helpers ────────────────────────────────────────────────────
-
-
 def get_folder_breadcrumb(
     dossier_id: str,
     folder_id: Optional[str],
@@ -1875,12 +1704,9 @@ def get_folder_tree(dossier_id: str) -> list[dict]:
 
 
 def folders_in_transaction(dossier_id: str, transaction) -> list[dict]:
-    """Every folder of *dossier_id* read INSIDE *transaction* — errors
-    PROPAGATE (the caller refuses). For ``models/dossier.delete_dossier``:
-    since the default tree (2026-09-30) every dossier holds folders, and a
-    dossier with no other child deletes them WITH itself, in its own
-    transaction — a folder created meanwhile (a generation, the button)
-    aborts the commit instead of surviving its dossier."""
+    """Strict transactional folder read for ``models/dossier.delete_dossier``
+    so concurrent folder creations abort the dossier deletion.
+    """
     return [
         doc.to_dict()
         for doc in _folders_query(dossier_id).stream(transaction=transaction)
@@ -1969,9 +1795,6 @@ def system_roles(folders: Iterable[dict]) -> dict[str, str]:
         if stamped and folder.get("id"):
             roles.setdefault(folder["id"], str(stamped))
     return roles
-
-
-# ── Internal helpers ─────────────────────────────────────────────────────
 
 
 def _touch_folder(dossier_id: str, folder_id: str) -> None:
