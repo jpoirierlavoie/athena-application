@@ -1,102 +1,21 @@
 """Bank statements of reconciliations — the copy each one rests on.
 
-Art. 32, 3°, of the Règlement sur la comptabilité et les normes d'exercice
-professionnel des avocats (RLRQ c. B-1, r. 5) has the lawyer keep, for at
-least 7 years, « les livrets ou relevés d'institutions financières » behind
-his journals and registers. Since 2026-11-10 (the lawyer's decisions of
-that day) each bank reconciliation — of a trust account
-(``trust_reconciliations``) or of an administration account or card
-(``admin_reconciliations``) — carries ONE copy of the statement it was made
-from:
+Art. 32, 3° of the Règlement sur la comptabilité et les normes d'exercice
+professionnel des avocats (RLRQ c. B-1, r. 5) requires retaining bank
+statements for at least 7 years. Each reconciliation in
+``trust_reconciliations`` or ``admin_reconciliations`` stores up to one
+statement copy (``statement_*`` fields in :data:`FIELDS`): drafts may attach,
+replace, or remove one; completing requires an attached statement
+(:data:`REQUIRED_TO_COMPLETE`); completed legacy reconciliations may catch up
+later (:func:`statement_missing`), after which the statement is frozen.
 
-* a « brouillon » takes one, replaces it, or gives it up;
-* completing REQUIRES it — ``trust.complete_reconciliation`` and
-  ``admin_ledger.complete_reconciliation`` refuse without one
-  (:data:`REQUIRED_TO_COMPLETE`);
-* a « complétée » that has none — every reconciliation completed before
-  this lot — takes one whenever the lawyer gets to it, with no deadline
-  (the catch-up: « Relevés manquants », :func:`statement_missing`);
-* a statement joined to a completed reconciliation is FROZEN: never
-  replaced, never removed.
-
-This module is the ONE door of those statements: their fields on the
-reconciliation document, their Storage objects, and every rule on both.
-
-Shape — six fields on the reconciliation's own document (:data:`FIELDS`),
-absent until a statement is attached; a legacy reconciliation simply lacks
-them::
-
-    "statement_id": str,             # UUIDv4 reserved when the session opened
-    "statement_storage_path": str,   # users/{uid}/{register}/conciliations/
-                                     #   {reconciliation_id}/releve-{statement_id}{ext}
-    "statement_file_type": str,      # the SNIFFED MIME type
-    "statement_file_size": int,      # bytes: the staged object's REAL size
-    "statement_md5": str,            # the staged object's base64 MD5, or ""
-    "statement_attached_at": datetime,  # an instant (UTC)
-
-and, once a draft's statement has been removed or replaced, the ids those
-writes RETIRED — never attached again (:data:`RETIRED_FIELD`; kept when
-the six fields go)::
-
-    "statement_retired_ids": list[str],  # in the order they were retired
-
-No file name is stored, and none reaches an object name (data
-minimisation, as for the proofs of identity): « Consulter » serves
-``releve-AAAA-MM{ext}``, from the period's end.
-
-The upload — browser → GCS, never through the application (App Engine caps
-a request at 32 MB):
-
-1. :func:`open_statement_upload` judges the extension, the declared size
-   and the reconciliation (a strict read: it must exist and accept a
-   statement) BEFORE a byte moves, reserves the statement's id and opens a
-   create-only resumable session on ``staging/{uid}/releve/{id}/upload{ext}``,
-   typed by the whitelist, never by the browser;
-2. :func:`file_staged_statement` checks that name's exact shape under the
-   request's uid, the real size and a 512-byte sniff, copies the object
-   GCS-side and create-only to its final path — the object BEFORE the
-   record — and sets the fields in a transaction that re-reads the
-   reconciliation. The staging object is consumed whatever the outcome,
-   bar an unknown one (``incertain``: both objects are kept, as in
-   ``models/piece_identite``).
-
-The five-segment staging shape and its literal third segment ``releve``
-are refused by every other finalizer — the documents' and the receipts'
-(four segments), the proofs' (``identite``), the connector's (``mcp``) —
-and this module refuses theirs.
-
-Declared exceptions to the house rules:
-
-* **Both registers, one module** — beside « mirror, never share », the rule
-  that keeps the two registers free to diverge. A statement moves no money
-  and reads no entry; the register only chooses the collection and the
-  path segment (:data:`REGISTERS`). This module imports neither register's
-  model: they import it.
-* **Writers return (doc, errors, code)** — :class:`Outcome`, as in
-  ``models/piece_identite``: a route maps the closed codes to a status
-  without parsing French.
-* **The record first, then the object, when a statement goes** — a draft's
-  removal, a draft's replacement, an abandoned draft
-  (:func:`erase_statement_object`): the reverse of ``piece_identite``'s
-  deletion. A COMPLETED reconciliation must never point at an erased
-  object, and only a draft's statement ever goes. A removal or a
-  replacement RETIRES that statement's id in its own transaction
-  (:data:`RETIRED_FIELD`), and no finalization attaches a retired id again
-  — not even a re-post of that very upload (the third review of the
-  rebase, 2026-11-11) —, so no record can come back to the object erased
-  after it. A completion re-reads the statement inside its transaction
-  and refuses one changed since its pre-pass checked the object (its id,
-  then the reconciliation's etag). A record found pointing at an erased
-  path is therefore a defect, raised as « erased object referenced ». An
-  erase that fails leaves an object no screen reaches, logged by ids for
-  an operator.
-* **No etag on these writes.** The transaction re-reads the
-  reconciliation's status and statement — the only state these rules
-  judge — and regenerates its etag with the provenance stamps.
-
-Never reachable by the connector: no module of ``mcp/``, ``services/`` or
-``dav/`` imports this one (pinned by a sweep), and its writers are among
-the calls the « register_setup » promise forbids (``mcp/disclosure.py``).
+No browser file name is persisted or placed in GCS object paths (data
+minimization). Browser uploads go direct-to-GCS via create-only resumable
+sessions under ``staging/{uid}/releve/{id}/upload{ext}`` and are verified
+(size + 512-byte sniff), copied create-only, and committed transactionally.
+Draft removals and replacements retire outgoing IDs in
+``statement_retired_ids`` before deleting the old GCS object so a retired ID
+can never be re-attached. Never exposed to the MCP connector.
 """
 
 from __future__ import annotations
@@ -124,7 +43,7 @@ from utils.logging_setup import (
 
 logger = logging.getLogger(__name__)
 
-# ── Constants (one source; labels derived, pinned by tests) ──────────────
+# Constants (one source; labels derived)
 
 TRUST = "fideicommis"
 ADMIN = "administration"
@@ -244,7 +163,7 @@ STATEMENT_CHANGED = (
 UPLOAD_HINT = f"{FORMATS_LABEL} — {MAX_SIZE_LABEL} au plus."
 
 
-# ── Results and exceptions ───────────────────────────────────────────────
+# Results and exceptions
 
 
 class Outcome(NamedTuple):
@@ -281,7 +200,7 @@ class _Exists(Exception):
         self.current = current
 
 
-# ── Pure checks ──────────────────────────────────────────────────────────
+# Pure checks
 
 
 def has_statement(rec: object) -> bool:
@@ -426,7 +345,7 @@ def consult_filename(rec: dict, ext: str) -> str:
     return f"releve-{day:%Y-%m}{ext}" if day else f"releve{ext}"
 
 
-# ── Readers ──────────────────────────────────────────────────────────────
+# Readers
 
 
 def _ref(register: str, rec_id: str):
@@ -442,7 +361,7 @@ def get_reconciliation_strict(register: str, rec_id: str) -> Optional[dict]:
     return {**(snap.to_dict() or {}), "id": snap.id} if snap.exists else None
 
 
-# ── Logging and Storage helpers ──────────────────────────────────────────
+# Logging and Storage helpers
 
 
 def _ids(register: str, rec_id: object, statement_id: object = None) -> dict:
@@ -485,15 +404,12 @@ def _log_removed(register: str, rec_id: str, statement_id: str) -> None:
 def _erase_generation(path: str, generation: Optional[int],
                       metageneration: Optional[int], ids: dict) -> None:
     """Erase *path* at *generation* — the one THIS call created — for good,
-    and only while its *metageneration* is still the last one THIS call saw.
-    ``None`` (an adopted object, or nothing written) erases nothing. A live
-    object of another generation is not this call's, and one whose
-    metageneration moved was ADOPTED meanwhile by a parallel finalization of
-    the same upload (an adoption always patches the object, which raises its
-    metageneration) — that call may be about to point a reconciliation at
-    it: 412, untouched (the race the review of 2026-11-10 found: a check of
-    the record, then an erase, could otherwise freeze a reconciliation on an
-    erased object)."""
+    while its *metageneration* matches the last one THIS call saw.
+
+    ``None`` erases nothing; a metageneration mismatch means a parallel
+    finalization adopted and patched the object, so 412 leaves it untouched
+    for that caller to link without freezing on an erased object.
+    """
     if generation is None:
         return
     try:
@@ -617,13 +533,11 @@ def _not_accepted(rec: dict) -> list[str]:
 
 
 def completion_refusal(register: str, rec: dict) -> str:
-    """The French reason *rec* may not be completed on its statement — ``""``
-    when it may: a statement is attached, its stored path is this module's
-    shape, and its object EXISTS. A completion freezes the statement, so it
-    checks the bytes it freezes, not only the fields (the review of
-    2026-11-10). Called by both registers' ``complete_reconciliation``
-    before their transaction, which then refuses a statement id that moved.
-    Never raises: a failed read is « indisponible », logged by ids."""
+    """French refusal reason when *rec* cannot complete on its statement, or ``""``.
+
+    Requires an attached statement, valid storage path shape, and existing GCS
+    object (since completion freezes the statement). Fails closed on read error.
+    """
     if not has_statement(rec):
         return REQUIRED_TO_COMPLETE
     ids = _ids(register, rec.get("id"), rec.get("statement_id"))
@@ -646,7 +560,7 @@ def completion_refusal(register: str, rec: dict) -> str:
     return ""
 
 
-# ── Writers ──────────────────────────────────────────────────────────────
+# Writers
 
 
 def open_statement_upload(
@@ -851,13 +765,8 @@ def _file(staging, register: str, rec_id: str, uid: str, statement_id: str,
                 token, _, _ = dest.rewrite(staging, token=token,
                                            if_generation_match=0)
         except PreconditionFailed:
-            # The object exists: only this upload's finalizations write its
-            # reserved path (a parallel one, an « incertain » predecessor,
-            # or this call's own retried rewrite). ADOPTED only when it
-            # holds these very bytes — and then never erased by this call.
-            # An occupant that cannot be reloaded is UNKNOWN, never « other
-            # bytes » (document._object_verdict — the shared ingestion's
-            # rule since d4a7965, and the receipts' door's): « indisponible ».
+            # Adopt only when the occupant holds identical bytes; an unreadable
+            # occupant fails closed as « indisponible ».
             verdict = document_model._object_verdict(dest, staging)
             if verdict is None:
                 log_unexpected("reconciliation statement: occupant unreadable",
@@ -876,12 +785,8 @@ def _file(staging, register: str, rec_id: str, uid: str, statement_id: str,
             dest.patch(if_generation_match=dest.generation)
         else:
             try:
-                # Pinned to the metageneration THIS call's copy produced: a
-                # parallel finalization that adopted the object patched it
-                # FIRST (the second review of 2026-11-10), or this call's
-                # own first patch landed with its answer lost. Either way
-                # the object is no longer this call's alone: ADOPTED from
-                # here on, never erased by this call.
+                # Guarded by metageneration so parallel adoption (or a retried
+                # patch) hands ownership over instead of racing an erase.
                 dest.patch(if_generation_match=created_generation,
                            if_metageneration_match=created_metageneration)
             except PreconditionFailed:

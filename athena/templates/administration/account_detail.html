@@ -32,11 +32,7 @@
     <div><p class="text-xs text-gray-500">Statut</p><p class="text-gray-900">{{ account_status_labels.get(account.status, account.status) }}</p></div>
   </div>
 
-  {# L'« Avoir de l'avocat » de l'année civile en cours (du 1er janvier à
-     aujourd'hui, calendrier de Montréal — routes/admin_ledger
-     ._avoir_annee_civile). Une lecture en échec dit « indisponible »,
-     jamais 0 ; une lecture tronquée n'affiche rien plutôt qu'un chiffre
-     partiel. #}
+  {# Avoir de l'avocat pour l'année civile en cours (échec = « indisponible », jamais 0). #}
   {% if avoir %}
   <div class="bg-white rounded-xl border border-gray-200 p-4 mb-4">
     <p class="text-xs text-gray-500 mb-2">Avoir de l'avocat — {{ avoir_period }}</p>

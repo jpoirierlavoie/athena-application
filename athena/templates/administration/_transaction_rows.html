@@ -36,9 +36,7 @@
       </tr>
     </thead>
     <tbody class="divide-y divide-gray-100">
-      {# Newest first (2026-11-10): each row's « Solde » is the balance AFTER
-         it, so the top row carries the latest one, and the balance carried
-         into the period closes the LAST page, under its oldest entry. #}
+      {# Ordre décroissant : « Solde » est le solde APRÈS l'écriture ; le report clôt la dernière page. #}
       {% for r in rows %}
       <tr class="hover:bg-gray-50">
         <td class="px-3 py-2 whitespace-nowrap"><a href="{{ url_for('admin_ledger.entry_detail', tx_id=r.id) }}" class="text-indigo-600 hover:underline">{{ r.date.strftime('%Y-%m-%d') if r.date else '' }}</a></td>
@@ -82,19 +80,12 @@
 {% endif %}
 {% endif %}
 
-{# OOB swap of the export links — the period the register covers. The links
-   live OUTSIDE #admin-rows, the only region an HTMX filter change swaps, so
-   without this they keep the period of the initial page load and the export
-   silently covers everything. OUTSIDE the rows/no-rows branches on purpose:
-   a period with no entries must refresh them too. Guarded on HX-Request so
-   a full-page render does not emit the id twice. #}
+{# Échange hors bande (liens et en-tête hors de #admin-rows) ; gardé sur HX-Request pour éviter les doublons d'id. #}
 {% if request.headers.get('HX-Request') == 'true' %}
 <div id="admin-export" class="ml-auto flex gap-2" hx-swap-oob="true">
   {% include "administration/_export_links.html" %}
 </div>
-{# L'en-tête aussi : il vit hors de #admin-rows, et un changement de COMPTE
-   laisserait sinon les soldes de l'ancien compte au-dessus du registre du
-   nouveau — des chiffres d'argent faux à côté d'un livre de compte. #}
+{# En-tête mis à jour hors bande lors d'un changement de compte ou de période. #}
 <div id="admin-header" hx-swap-oob="true">
   {% include "administration/_header_cards.html" %}
 </div>

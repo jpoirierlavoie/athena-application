@@ -1,74 +1,39 @@
 <!DOCTYPE html>
-{# translate="no" / .notranslate : l'interface est en français par choix et
-   n'a jamais à être traduite. Les extensions de traduction (DeepL, Google
-   Translate) RÉÉCRIVENT le DOM pour traduire — ce qui cassait la barre de
-   navigation latérale (rapport 2026-07-27). L'attribut est la façon normalisée
-   de leur dire de ne pas toucher à cette page. NE PAS l'ajouter au portail
-   client (client/templates/base.html) : un client anglophone peut légitimement
-   vouloir traduire ces pages-là.
-
-   data-theme / color-scheme (règle 10) : le thème de CET appareil, rendu
-   depuis son témoin par routes/_helpers.theme_context. Aucun défaut écrit
-   ici : un attribut absent veut dire clair — la règle même qui garde le
-   portail clair. La meta vient AVANT la feuille de style : c'est elle qui
-   règle le fond du navigateur avant que la feuille s'applique. #}
+{# translate="no"/.notranslate empêche les extensions de traduction de réécrire le DOM (absent du portail client).
+   data-theme / color-scheme (Règle 10) : thème de cet appareil (absent = clair) ; meta avant la feuille de style. #}
 <html lang="fr" translate="no" class="notranslate"{% if ui_theme is defined %} data-theme="{{ ui_theme }}"{% endif %}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   {% if ui_color_scheme is defined %}<meta name="color-scheme" content="{{ ui_color_scheme }}">{% endif %}
   <meta name="csrf-token" content="{{ csrf_token() }}">
-  {# htmx keeps NO page snapshot (2026-11-11). By default each URL push
-     (hx-push-url: the pagers, the filter bars, the dossier tabs) saved the
-     page being left, whole, in localStorage: client names, amounts and
-     balances, up to ten pages, kept past logout; Back restored that copy,
-     however stale. historyCacheSize 0 saves nothing; refreshOnHistoryMiss
-     makes Back and Forward between pushed URLs reload the URL as a full
-     page, instead of the bare XHR htmx sends on a miss (HX-Request without
-     the App Check token: a 401 that leaves the old page under the new URL).
-     So every pushed URL renders a full page on a plain GET (Rule 8), and
-     Back needs the network like any page: offline, it shows /offline. The
-     list saved before this setting is deleted by a script at the end of
-     <body>, at every page load. htmx reads this meta at DOMContentLoaded,
-     before it processes the body; tests/test_htmx_history.py. #}
+  {# Disable htmx localStorage snapshots (refreshOnHistoryMiss reloads pushed URLs via GET, Rule 8). #}
   <meta name="htmx-config" content='{"historyCacheSize": 0, "refreshOnHistoryMiss": true}'>
   <title>{% block title %}Pallas Athena{% endblock %}</title>
 
   <!-- Favicon + App Icons -->
-  <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='favicon.ico') }}">
+  <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='icons/favicon.ico') }}">
   <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
 
   <!-- PWA -->
   <link rel="manifest" href="/manifest.json">
-  {# The one literal colour a themed shell keeps (Rule 10's declared
-     exception): it paints the browser and status-bar chrome, outside the
-     page, where no --color-* token reaches — and the same dark #1a1a1a
-     suits both themes, as manifest.json's theme_color does. #}
+  {# Rule 10 exception: browser/status-bar chrome outside CSS palette tokens. #}
   <meta name="theme-color" content="#1a1a1a">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
 
-  {# Frontend dependencies are vendored at exact versions (static/vendor/) and
-     served same-origin — no CDN trust, no floating-version supply-chain risk.
-     CSS is PRECOMPILED (static/src/app.input.css → vendor/app.<hash>.css);
-     regenerate + re-hash when class names change — see CLAUDE.md. #}
+  {# Vendored same-origin assets; precompiled CSS (app.input.css -> vendor/app.<hash>.css). #}
   <!-- Application stylesheet (precompiled Tailwind + hand-written rules) -->
   <link rel="stylesheet" href="{{ url_for('static', filename='vendor/app.62dae42f.css') }}">
 
   {% if config.RECAPTCHA_ENTERPRISE_SITE_KEY %}
-  {# App Check loads reCAPTCHA Enterprise from these origins at runtime —
-     pre-opening the connections shaves the TLS handshake off that path. #}
+  {# Preconnect for runtime App Check reCAPTCHA Enterprise origins. #}
   <link rel="preconnect" href="https://www.gstatic.com">
   <link rel="preconnect" href="https://www.google.com">
   {% endif %}
 
-  {# JS lives at the END of <body>, ordered: Firebase/App Check boot →
-     page scripts → htmx → Alpine. Document order IS execution order:
-     the boot/setup scripts are synchronous (parse-time) and htmx/Alpine
-     are `defer` (DOMContentLoaded), and both phases preserve order — keep
-     it that way. (Rocket Loader, which also preserved order, was disabled
-     at the edge 2026-07-11.) #}
+  {# Script order at end of <body>: App Check boot (sync) -> page scripts (sync) -> htmx (defer) -> Alpine (defer). #}
   {% block head %}{% endblock %}
 </head>
 <body class="min-h-screen bg-canvas text-gray-900"
@@ -135,9 +100,7 @@
           {{ ms('check_circle', 20) }}
           Tâches
         </a>
-        {# « Bibliothèque » (2026-11-11) replaces « Documents » and
-           « Gabarits »: its tabs (bibliotheque/_onglets.html) — Gabarits,
-           Modèles, Documents — open on Gabarits. #}
+        {# Bibliothèque (bibliotheque/_onglets.html) : Gabarits, Modèles, Documents. #}
         <a href="/gabarits/" class="flex items-center gap-3 px-3 py-2 rounded-lg text-sm hover:bg-gray-100 text-gray-500">
           {{ ms('local_library', 20) }}
           Bibliothèque
@@ -155,8 +118,7 @@
         </a>
       </div>
 
-      {# L'argent du cabinet, ensemble (2026-11-10) : les honoraires (la page
-         des factures, /factures), les registres, les états financiers. #}
+      {# Finances du cabinet : Honoraires (/factures), Comptabilité, Finances. #}
       <div class="mt-6 pt-6 border-t border-gray-200 flex flex-col gap-1">
         <a href="/factures" class="flex items-center gap-3 px-3 py-2 rounded-lg text-sm hover:bg-gray-100 text-gray-500">
           {{ ms('description', 20) }}
@@ -231,11 +193,10 @@
          @click.outside="moreOpen = false"
          x-cloak
          class="absolute bottom-18 right-2 bg-white rounded-xl shadow-xl border border-gray-200 py-2 w-48">
-      {# Icônes identiques à la barre latérale (harmonisation 2026-08-10 —
-         le menu était purement textuel). #}
+      {# Icônes alignées avec la barre latérale. #}
       <a href="/parties" class="flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{{ ms('group', 20, 'text-gray-400') }}Impliqués</a>
       <a href="/taches" class="flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{{ ms('check_circle', 20, 'text-gray-400') }}Tâches</a>
-      {# « Bibliothèque » (2026-11-11), as in the sidebar. #}
+      {# Bibliothèque, comme dans la barre latérale. #}
       <a href="/gabarits/" class="flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{{ ms('local_library', 20, 'text-gray-400') }}Bibliothèque</a>
       <a href="/reception" class="flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">
         {{ ms('archive', 20, 'text-gray-400') }}
@@ -246,7 +207,7 @@
       </a>
       <a href="/notes" class="flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{{ ms('edit', 20, 'text-gray-400') }}Notes</a>
       <hr class="my-1 border-gray-200">
-      {# L'argent du cabinet, ensemble (2026-11-10), comme dans la barre latérale. #}
+      {# Finances du cabinet, comme dans la barre latérale. #}
       <a href="/factures" class="flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{{ ms('description', 20, 'text-gray-400') }}Honoraires</a>
       <a href="/comptabilite" class="flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{{ ms('payments', 20, 'text-gray-400') }}Comptabilité</a>
       <a href="/finances/" class="flex items-center gap-3 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100">{{ ms('monitoring', 20, 'text-gray-400') }}Finances</a>
@@ -268,18 +229,9 @@
   </nav>
 
   {# ── Firebase App Check (all pages) ────────────────────────────── #}
-  {# Logic lives in the vendored, hash-named appcheck-boot script (CSP- and
-     Rocket-Loader-friendly); this JSON block is data only, never executed. #}
+  {# App Check boot logic lives in vendor/appcheck-boot.*.js; JSON block below is non-executable data. #}
 
-  {# The App SDK is UNCONDITIONAL (2026-09-07). firebase-auth-compat opens by
-     dereferencing `globalThis.firebase.INTERNAL` AT PARSE TIME, so any page
-     pulling the auth SDK in `page_scripts` died on the very tag that loads it
-     whenever RECAPTCHA_ENTERPRISE_SITE_KEY was unset — i.e. every local dev
-     run of /parametres/securite (and of the MFA pages before it). 31 KB,
-     immutable for a year, already in sw.js PRECACHE, and in production the
-     key IS set, so this changes nothing there. appcheck-boot keeps its own
-     `typeof firebase === 'undefined'` and `!cfg.recaptchaSiteKey` guards, so
-     no vendored file changes and no Early-Hints list moves. #}
+  {# Load firebase-app-compat unconditionally: firebase-auth-compat dereferences firebase.INTERNAL at parse time. #}
   <script src="{{ url_for('static', filename='vendor/firebase-app-compat-10.12.2.js') }}"></script>
   {% if config.RECAPTCHA_ENTERPRISE_SITE_KEY %}
   <script src="{{ url_for('static', filename='vendor/firebase-app-check-compat-10.12.2.js') }}"></script>
@@ -289,9 +241,7 @@
       "projectId": {{ firebase_project_id|tojson }},
       "appId": {{ firebase_app_id|tojson }},
       "recaptchaSiteKey": {{ config.RECAPTCHA_ENTERPRISE_SITE_KEY|tojson }}{% if config.ENV == 'development' %},
-      {# Empty config value → JSON true (SDK auto-generates a debug token).
-         The old `|tojson|default(...)` form never fired: tojson ran first
-         and '""' is truthy, so dev silently attempted real attestation. #}
+      {# Empty string is truthy before |tojson; evaluate `or true` before serializing. #}
       "debugToken": {{ (config.APPCHECK_DEBUG_TOKEN or true)|tojson }}{% endif %}
     }
   </script>
@@ -304,10 +254,7 @@
     }
   </script>
 
-  {# CSP-safe replacements for inline on* handlers (removed so script-src can
-     drop 'unsafe-inline'). Delegated listeners drive data-* attributes:
-     [data-print] -> print, [data-reload] -> reload, <form data-confirm="..">
-     -> confirm() gate before submit (covers Enter as well as the button). #}
+  {# CSP-safe delegated handlers replacing inline on* attributes. #}
   <script nonce="{{ csp_nonce }}">
     document.addEventListener('click', function (e) {
       if (e.target.closest('[data-print]')) window.print();
@@ -319,21 +266,14 @@
     });
   </script>
 
-  {# The page copies htmx saved before the htmx-config meta (<head>) turned
-     them off: deleted at every page load. htmx itself deletes them only at
-     its next URL push, which a visit may never make. #}
+  {# Purge any pre-existing htmx history cache on every page load. #}
   <script nonce="{{ csp_nonce }}">
     try { localStorage.removeItem('htmx-history-cache'); } catch (e) {}
   </script>
 
   {% block page_scripts %}{% endblock %}
 
-  {# htmx and Alpine come LAST: the App Check gate above must register its
-     htmx listeners before htmx fires hx-trigger="load" requests, and pages
-     define their Alpine components (inline, in content/page_scripts blocks)
-     before Alpine evaluates x-data. These two are `defer` (run at
-     DOMContentLoaded, after the synchronous boot/setup above); document
-     order is what keeps htmx initializing before Alpine. #}
+  {# htmx and Alpine run last (defer): App Check listeners register first, and page Alpine components define before x-data evaluates. #}
   <!-- HTMX (deferred — initializes on DOMContentLoaded) -->
   <script defer src="{{ url_for('static', filename='vendor/htmx-2.0.4.min.js') }}"></script>
   <!-- Alpine.js -->

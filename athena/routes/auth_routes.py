@@ -47,8 +47,6 @@ def verify_token() -> tuple[Response, int]:
 
     success, error_msg = verify_and_create_session(id_token)
     if success:
-        # The login's ``next`` is a request-supplied target like any
-        # ``return_to``: the one door, where it is read.
         next_url = safe_internal_redirect(
             request.args.get("next"), url_for("dashboard.index")
         )
@@ -57,18 +55,7 @@ def verify_token() -> tuple[Response, int]:
     return jsonify({"ok": False, "error": error_msg or "Accès non autorisé."}), 403
 
 
-# Les deux pages MFA sont absorbées par « Paramètres → Sécurité »
-# (2026-09-07). Les ROUTES et les NOMS d'endpoint survivent pour que tout
-# `url_for` et tout signet tiennent — `/auth/mfa-manage` était dans la barre
-# de navigation depuis des mois. **302, jamais 301** : un 301 est mis en
-# cache indéfiniment par le navigateur et rendrait pénible toute future
-# re-séparation.
-#
-# Ce qui disparaît avec `auth/mfa_manage.html` est un bouton de
-# désinscription NU du seul facteur enregistré : sous `REQUIRE_MFA`, il
-# annonçait « Vérification en deux étapes désactivée » pour l'acte de se
-# verrouiller dehors, la session en cours continuant jusqu'à 12 h de sorte
-# que la conséquence arrivait sans lien de cause visible.
+# Keep 302 (never cached 301) redirects to « Paramètres → Sécurité » for old links.
 
 
 @auth_bp.route("/mfa-setup")

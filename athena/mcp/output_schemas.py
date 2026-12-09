@@ -1,39 +1,14 @@
-"""Declared ``outputSchema`` for every MCP tool (wired into tools/list).
+"""Declared JSON ``outputSchema`` definitions for every MCP tool.
 
-These schemas are a CONTRACT, not documentation: per the MCP spec
-(2025-06-18), a tool that declares an ``outputSchema`` MUST return
-``structuredContent`` conforming to it. Two consequences drive the style:
-
-* **Never ``additionalProperties: false``.** Correct on inputs (a security
-  control), poison on outputs: adding one field to a payload would make
-  every strict client reject an otherwise valid response. Schemas here
-  constrain what exists; they never forbid growth.
-* **``required`` lists only always-present keys.** Conditionally emitted
-  keys (``list_documents.folder_path``, only when ``folder_id`` was given)
-  are typed but not required. ``tests/test_mcp_output_schemas.py`` runs
-  every REAL handler over fixtures covering each ``anyOf`` branch and
-  validates the actual payload against these schemas — a declared contract
-  the handlers violate fails the deploy gate, not the client.
-
-Multi-shape payloads (found/not-found, global/dossier) use ``anyOf`` with
-an ``enum`` discriminator on the branch key, so a wrong-shape payload can
-never satisfy the other branch by accident.
-
-Conventions (§10.1): money is ``<field>_cents`` (int) + ``<field>_display``
-(fr-CA string); date-only values are ``YYYY-MM-DD`` strings; true
-timestamps are ISO-8601 America/Montreal strings. Nullable fields use JSON
-Schema union types (``["string", "null"]``).
-
-Pure data — imports nothing from the package, so ``mcp/tools.py`` can
-import it with no cycle.
+Rules: never set ``additionalProperties: false`` on outputs (additive growth-safe);
+list only always-present keys in ``required``; discriminate multi-shape branches via ``anyOf`` + ``enum``;
+represent money as ``_cents`` + ``_display`` and dates as ``YYYY-MM-DD`` or America/Montreal ISO-8601.
+Pure data module (no package imports).
 """
 
 from typing import Any, Optional
 
-# ── Fragment helpers ────────────────────────────────────────────────────
-# Fresh dicts everywhere (no shared mutable fragments): a schema is data
-# that ends up serialized into tools/list, and a shared reference edited
-# "just for one tool" would silently edit them all.
+# Return fresh dicts everywhere so per-tool customizations never alias shared fragments.
 
 
 def _obj(
@@ -42,10 +17,7 @@ def _obj(
     description: str = "",
     optional: tuple[str, ...] = (),
 ) -> dict:
-    """An object schema. ``required=None`` requires EVERY listed key —
-    the common case, since handlers build their dicts unconditionally —
-    except those named in *optional*, the explicit carve-out for keys added
-    to an existing contract (see :data:`_PROVENANCE_KEYS`)."""
+    """Object schema requiring all keys by default unless listed in *optional*."""
     schema: dict[str, Any] = {"type": "object", "properties": properties}
     keys = (
         [k for k in properties if k not in optional]
@@ -65,10 +37,7 @@ def _arr(items: dict, description: str = "") -> dict:
     return schema
 
 
-# The seven system roles of the default filing tree — a literal of
-# models/folder.VALID_SYSTEM_ROLES (this module imports nothing, see its
-# docstring); tests/test_mcp_disclosure.py checks every role-bearing
-# description names each of them.
+# Mirrors models/folder.VALID_SYSTEM_ROLES without importing models.
 _SYSTEM_ROLES = (
     "« mandat » | « factures » | « debourses » | « correspondance » "
     "| « portail » | « interne » | « projets »"
@@ -114,12 +83,7 @@ def _bool(description: str = "") -> dict:
 
 
 def _money(key: str, description: str = "") -> dict[str, Any]:
-    """The §10.1 money pair, to splat into a properties dict.
-
-    The optional description lands on the ``_cents`` field — the figure a
-    reader computes with. Use it whenever the amount means something less
-    obvious than its name suggests (a frozen figure, a derived one).
-    """
+    """Money field pair (``_cents`` + ``_display``); optional description attaches to ``_cents``."""
     cents: dict[str, Any] = {"type": "integer"}
     if description:
         cents["description"] = description
@@ -144,21 +108,14 @@ def _list_envelope(item_schema: dict, extra: Optional[dict] = None,
 
 
 def _next_offset() -> dict[str, Any]:
-    """G07 paging key of the materialized list tools — present ONLY when a
-    next page exists (typed, never required)."""
+    """Offset paging key for materialized lists (present only when a next page exists)."""
     return {"next_offset": _int(
         "Pass as `offset` to fetch the next page. Absent on the last page."
     )}
 
 
 def _next_cursor(note: str = "") -> dict[str, Any]:
-    """Keyset paging key — ALWAYS present, null on the last page.
-
-    Deliberately unlike ``_next_offset`` (typed but optional): an absent key
-    is one a client forgets to test for, and « no more pages » must be an
-    explicit null rather than an omission. Callers pass it through
-    ``extra_required`` so the contract enforces the presence.
-    """
+    """Keyset paging cursor (always present, null on final page; enforce via ``extra_required``)."""
     return {"next_cursor": _nstr(
         "Pass as `cursor` for the next page; null when this is the last "
         "page." + (" " + note if note else "")
@@ -166,15 +123,7 @@ def _next_cursor(note: str = "") -> dict[str, Any]:
 
 
 def _found_or_not(found_schema: dict, notfound_props: dict[str, Any]) -> dict:
-    """anyOf(found=true shape, found=false shape), enum-discriminated.
-
-    The root carries ``type: "object"`` BESIDE the anyOf: the MCP wire
-    schema for ``Tool.outputSchema`` requires a top-level ``type`` with
-    const ``object`` (the official SDK zod-parses the whole ListToolsResult,
-    so ONE bare-anyOf descriptor would fail EVERY tool at once). Draft
-    2020-12 applies type and anyOf conjunctively and every branch is itself
-    an object, so payload acceptance is unchanged.
-    """
+    """Enum-discriminated ``anyOf`` with top-level ``type: "object"`` required by MCP ``Tool.outputSchema`` validation."""
     notfound = _obj(
         {"found": _found(False), **notfound_props},
         description="The requested record does not exist — absence is data, "
@@ -187,14 +136,11 @@ def _found(value: bool) -> dict[str, Any]:
     """The anyOf discriminator, as a FRESH dict per usage (module rule)."""
     return {"type": "boolean", "enum": [value]}
 
-# A model-owned summary passed through verbatim. Typed loosely on purpose:
-# constraining a shape this module does not build would make the schema a
-# SECOND copy of the model's contract, drifting silently.
+# Untyped model summary pass-through so schemas do not duplicate model contracts.
 def _model_summary(description: str) -> dict:
     return {"type": "object", "description": description}
 
 
-# ── Shared row schemas ──────────────────────────────────────────────────
 
 def _dossier_entity() -> dict:
     """A dossier write's entity snapshot (``handlers._dossier_entity``)."""
@@ -213,14 +159,7 @@ def _dossier_write_result(
     verb: str, extra: Optional[dict[str, Any]] = None,
     optional: tuple[str, ...] = (),
 ) -> dict:
-    """The success payload of a dossier write — plus *extra* keys (lot 4b's
-    status and link tools), *optional* naming those not always emitted.
-
-    NO ctag_bumped / dav_synced: dossiers are not a DAV collection, and this
-    module's rule is never to declare a sync key a write cannot honour.
-    set_dossier_status reports what its status did to the phone in its own
-    ``dav`` block instead.
-    """
+    """Dossier write payload (omits ``ctag_bumped``/``dav_synced``; dossiers are not a DAV collection)."""
     return _obj({
         verb: {"type": "boolean", "enum": [True]},
         "entity_type": _str("Always « dossier »."),
@@ -298,15 +237,7 @@ def _party_refresh_row() -> dict:
 def _partie_write_result(
     verb: str, extra: Optional[dict[str, Any]] = None,
 ) -> dict:
-    """The success payload of a contact write — plus *extra* keys (lot 4b's
-    representation and compliance tools).
-
-    Carries ctag_bumped/dav_synced because parties ARE DAV-exposed (CardDAV,
-    /dav/addressbook/) — unlike time entries and disbursements, whose result
-    deliberately declares neither rather than fake a sync that does not
-    exist. Both are ``false`` on a lot-4b no-op, with no warning: nothing
-    was written, so nothing had to reach the phone.
-    """
+    """Contact write payload including CardDAV ``ctag_bumped``/``dav_synced`` (false on no-op writes)."""
     return _obj({
         verb: {"type": "boolean", "enum": [True]},
         "entity_type": _str("Always « partie »."),
@@ -351,13 +282,7 @@ def _audit_block() -> dict[str, Any]:
 
 
 def _phase_pair() -> dict[str, Any]:
-    """The Phase O classification carried by a time entry, expense or task.
-
-    Code AND bare label. The connector writes this pair and, until August
-    2026, no row read it back — a classification it could not verify. The
-    empty string is a real value in the vocabulary (« non renseignée »), not
-    a missing field, so every key is always present.
-    """
+    """Litigation phase code and label (empty string means « non renseignée », so both keys are always present)."""
     return {
         "phase": _str(
             "Litigation phase code, e.g. « CTS ». '' = non renseignée, which "
@@ -372,34 +297,21 @@ def _phase_pair() -> dict[str, Any]:
     }
 
 
-# The concurrency token and the provenance stamps, added to existing
-# contracts on 2026-09-25 (plan lot 0a). The handlers ALWAYS emit them, yet
-# every schema declares them OPTIONAL — never required — for two reasons: an
-# idempotency replay may hand back a write result stored before they existed
-# (the cache lives 24 h), and a key an existing contract never promised must
-# not become one a strict client can reject a response over.
-# ``tests/test_mcp_output_schemas.py`` sweeps every schema for it.
+# Keep provenance/etag optional on existing schemas so 24h idempotency replays never violate strict clients.
 _PROVENANCE_KEYS: tuple[str, ...] = (
     "etag", "created_via", "updated_via", "mcp_updated_at",
 )
 
 _VIA_VOCABULARY = "web | dav | mcp | cron | script"
 
-# list_time_entries / list_expenses already REQUIRED created_via before the
-# provenance keys existed (it was « 'mcp' or '' »): it stays required there,
-# only the three new keys are carved out.
+# Billing list rows always emit created_via; keep only the remaining provenance keys optional.
 _BILLING_ROW_OPTIONAL: tuple[str, ...] = tuple(
     k for k in _PROVENANCE_KEYS if k != "created_via"
 )
 
 
 def _provenance() -> dict[str, Any]:
-    """The four keys of :data:`_PROVENANCE_KEYS`, typed and described.
-
-    No date in these texts, on purpose: the boundary between an unrecorded
-    and a recorded path is the day provenance was DEPLOYED, which no commit
-    can know — a date written here would be false for every record written
-    between it and the deploy. « Not recorded » is true whatever the day."""
+    """Provenance stamp fields (intentionally omits deploy cutoff dates)."""
     return {
         "etag": _str(
             "Concurrency token of the stored record, regenerated by every "
@@ -421,13 +333,7 @@ def _provenance() -> dict[str, Any]:
 
 
 def _written_etag() -> dict[str, Any]:
-    """``etag`` on the entity of an EDITABLE record's write result.
-
-    Declared OPTIONAL wherever it is spread (``optional=("etag",)``): the
-    handlers always emit it since 2026-09-25, but an idempotency replay may
-    return a result stored before then (the cache lives 24 h), and a key an
-    existing contract never promised must not become one a strict client
-    rejects a response over."""
+    """Optional ``etag`` for editable entity write results (kept optional for 24h replay compatibility)."""
     return {
         "etag": _str(
             "The record's etag AS STORED after this write — pass it as "
@@ -440,13 +346,7 @@ _STEP_OVERDUE_STAMP = "« en_retard »"
 
 
 def _step_provenance() -> dict[str, Any]:
-    """The four keys on a PROTOCOL STEP row — the generic texts, but for
-    the etag: steps are stamped since lot 1a, and every write to one moves
-    its etag EXCEPT the deadline-derived « en_retard » stamp a protocol page
-    view applies (``check_overdue_steps``) — a mere page view must not
-    invalidate the etag a caller holds. That exception is the only thing a
-    step row says differently, and ``tests/test_mcp_output_schemas.py`` pins
-    it to step rows alone."""
+    """Protocol step provenance (etag advances on all writes except ``check_overdue_steps`` UI sync)."""
     return {
         **_provenance(),
         "etag": _str(
@@ -459,8 +359,7 @@ def _step_provenance() -> dict[str, Any]:
 
 
 def _billing_created_via() -> dict:
-    """created_via on a time-entry / expense row — a contract that predates
-    provenance, so its old values keep their old meaning."""
+    """Legacy ``created_via`` contract for billing rows."""
     return _str(
         f"Path that recorded the entry: {_VIA_VOCABULARY}. « mcp » still "
         "means this connector recorded it — it has stamped its own entries "
@@ -471,12 +370,7 @@ def _billing_created_via() -> dict:
 
 
 def _stamps() -> dict[str, Any]:
-    """The stamps every row carries: created_at/updated_at (PA-G05) — true
-    instants (iso_mtl), nullable on pre-Rule-7 legacy docs; updated_at is
-    NOISY: DAV round-trips, protocol-step syncs and bulk folder moves all
-    re-stamp it without visible content changing — plus the four
-    :data:`_PROVENANCE_KEYS`. An ``_obj`` that spreads this passes
-    ``optional=_PROVENANCE_KEYS``."""
+    """Standard ``created_at``/``updated_at`` (nullable on legacy rows) plus optional ``_PROVENANCE_KEYS``."""
     return {
         "created_at": _nstr("ISO-8601 Montréal."),
         "updated_at": _nstr(
@@ -486,11 +380,7 @@ def _stamps() -> dict[str, Any]:
     }
 
 
-# Keys a list_hearings row carries ONLY in the bookings "pending" mode — the
-# requester and the contact a confirmation would link. Typed, never
-# required: the window and serie modes never emit them (the folder_path
-# rule), and a CONFIRMED Bookings event's requester stays out of the
-# ordinary agenda rows.
+# Bookings requester fields appear only in "pending" mode, never in confirmed agenda rows.
 _PENDING_ROW_KEYS: tuple[str, ...] = (
     "confirmation", "client_nom", "client_email", "partie_suggeree_id",
     "partie_suggeree_nom",
@@ -621,7 +511,6 @@ def _step_row(extra: Optional[dict[str, Any]] = None) -> dict:
         "key_milestone": _str("« reponse » | « inscription » | ''."),
         **_phase_pair(),
         **_stamps(),
-        # After _stamps: the step etag's one exception (the overdue stamp).
         **_step_provenance(),
     }
     if extra:
@@ -692,8 +581,7 @@ def _invoice_row(extra: Optional[dict[str, Any]] = None,
                 "forgiven, never paid — with \"none\", the whole of it."
             ),
         },
-        # 2026-11-11: required — these three READ outputs (never a write's,
-        # which a same-key retry replays) always carry them.
+        # Required on READ invoice outputs only.
         "is_overdue": _bool(
             "The server's lateness, today in Montréal: status envoyée or "
             "en_retard, a balance owing, and the due date — prorogued to the "
@@ -712,8 +600,7 @@ def _invoice_row(extra: Optional[dict[str, Any]] = None,
                  "it is never updated and stays non-zero on a paid invoice. "
                  "Use `balance` for what is still owed."),
         **_money("amount_paid", "Recorded payment; 0 when none was entered."),
-        # Lot 3a (2026-11-12): required — these three READ outputs always
-        # carry it; no write output does.
+        # Required on READ invoice outputs only.
         **_money("written_off",
                  "What stands written off (« radiation »), taxes included: "
                  "the remainder of an overdue invoice the lawyer forgave — a "
@@ -729,9 +616,7 @@ def _invoice_row(extra: Optional[dict[str, Any]] = None,
 
 
 def _partie_ref() -> dict:
-    # roles/avocat_* (July 2026) are typed but NOT required: read paths
-    # normalize them in, but the contract only promises what every stored
-    # generation of the document guarantees.
+    # Optional for backward compatibility with older stored dossiers.
     return _obj(
         {
             "id": _str(),
@@ -771,21 +656,12 @@ def _written_note() -> dict:
                                "against what was sent to detect any loss."),
         "created_at": _nstr(),
         "updated_at": _nstr(),
-        # The note AS WRITTEN: etag is the new one.
         **_provenance(),
     }, optional=_PROVENANCE_KEYS)
 
 
 def _write_protocol_keys() -> dict[str, Any]:
-    """idempotent_replay — emitted by EVERY write result (WP15).
-
-    ``dry_run`` was emitted here too until 2026-08-27, when the preview
-    was removed from the write protocol (see
-    ``mcp/write_support.run_write``). Both the key and its entry in every
-    ``required`` list went with it: an output schema is a MUST-conform
-    contract, so leaving a required key the handlers no longer emit would
-    have made a strict client reject every write response.
-    """
+    """``idempotent_replay`` flag emitted by every write result."""
     return {
         "idempotent_replay": _bool(
             "true = this call replayed a previous write's stored result "
@@ -796,8 +672,7 @@ def _write_protocol_keys() -> dict[str, Any]:
 def _written_entity(
     extra: dict[str, Any], optional: tuple[str, ...] = ()
 ) -> dict:
-    """The WP16 creators' entity snapshot — common core + per-tool keys.
-    *optional* names keys added to an existing contract (``etag``)."""
+    """Common entity snapshot keys for write results (``etag`` stays optional)."""
     props: dict[str, Any] = {
         "id": _str("The stored id."),
         "dossier_id": _str("Empty for a « Général » (standalone) entity."),
@@ -812,10 +687,7 @@ def _written_entity(
 
 
 def _dossier_etag() -> dict[str, Any]:
-    """``dossier_etag`` — the dossier's etag AS STORED after a recorder
-    wrote to it (review correction, lot 0a). Top-level, never inside the
-    signification/event entity, which is an ARRAY ENTRY with no etag of
-    its own. Optional for the same reason as :func:`_written_etag`."""
+    """Updated dossier etag (top-level for array entries; optional for replay compatibility)."""
     return {
         "dossier_etag": _str(
             "The DOSSIER's etag as stored after this write — pass it as "
@@ -828,23 +700,7 @@ def _entity_write_result(
     extra: Optional[dict[str, Any]] = None, relocates: bool = False,
     optional: tuple[str, ...] = (), entity_optional: tuple[str, ...] = (),
 ) -> dict:
-    """Result contract of a WP16 creator / WP17 recorder.
-
-    DAV-exposed entities (task, hearing) carry ctag_bumped/dav_synced;
-    time entries, expenses and dossier-array additions are not DAV-exposed
-    and deliberately do NOT declare those keys — faking them would claim a
-    sync that does not exist.
-
-    *relocates* — for a tool whose write can MOVE the record to another
-    dossier, and whose handler therefore passes ``previous_dossier_id`` to
-    ``handlers._entity_write_result`` (lot 1b's movers: update_task,
-    update_note, update_hearing). It adds
-    ``previous_collection_cleared``, REQUIRED because such a handler emits
-    it on every call. A tool that does not relocate never declares it —
-    ``_obj`` requires every listed key, so declaring it on a tool that
-    never emits it would ship a violated contract;
-    ``tests/test_mcp_dav_resync.py`` derives the pairing from the
-    handlers."""
+    """Common write result payload; omits DAV flags on non-DAV models and requires ``previous_collection_cleared`` when *relocates* is True."""
     if relocates and not dav:
         raise ValueError("only a DAV-exposed entity has a collection to leave")
     props: dict[str, Any] = {
@@ -874,9 +730,7 @@ def _entity_write_result(
     return _obj(props, optional=optional)
 
 
-# The hearing entity keys lot 1b (L7) added — every write result of an
-# event carries them. On create_hearing (a contract that predates them)
-# they are declared optional, the _written_etag rule.
+# Optional on create_hearing to preserve compatibility with replays stored before these keys existed.
 _HEARING_ENTITY_ADDED: tuple[str, ...] = (
     "end", "status", "modalite", "conference_uri", "reminder_minutes",
     "serie_id", "source",
@@ -901,10 +755,7 @@ def _hearing_entity_extra() -> dict[str, Any]:
 
 
 def _hearing_series_result() -> dict:
-    """create_hearing_series' contract. The series bumps its DAV
-    collection INSIDE its write batch (models.hearing
-    .create_hearing_series), so ``ctag_bumped`` is true on every success —
-    the handler never bumps a second time."""
+    """``create_hearing_series`` contract (batch bumps CTag internally, so ``ctag_bumped`` is always true)."""
     occurrence = _obj({
         "id": _str("The occurrence's stored id."),
         "start": _nstr("ISO-8601 Montréal (timed) or YYYY-MM-DD (all-day)."),
@@ -939,14 +790,7 @@ def _hearing_series_result() -> dict:
 
 
 def _decide_rendez_vous_result() -> dict:
-    """decide_rendez_vous' contract — the decision, and what reached the
-    client. The two DAV keys keep their meaning: a confirmation puts the
-    event in its collection (and bumps it); a refusal concerns no
-    collection — a pending request was never on the phone — so both read
-    false there, which is not a failure. The one exception: a request
-    confirmed elsewhere while Outlook was being asked to cancel it — the
-    refusal wins and the service tombstones the event out of its
-    collection, and ctag_bumped says so."""
+    """``decide_rendez_vous`` contract (DAV flags stay false on pending refusals unless an already-confirmed event was tombstoned)."""
     return _obj({
         "decided": {"type": "boolean", "enum": [True]},
         "entity_type": _str("« hearing »."),
@@ -1136,17 +980,7 @@ def _created_expense_extra() -> dict[str, Any]:
 
 
 def _entry_bulk_result(entity_type: str, entity_extra: dict[str, Any]) -> dict:
-    """The result of a bulk creator (create_time_entries_bulk,
-    create_expenses_bulk).
-
-    ALL OR NOTHING: a result exists only when EVERY row was written — a
-    refused row refuses the whole call, so there is no per-row outcome to
-    report, unlike ``_phase_bulk_result``. ``entities`` mirrors the
-    request's ``entries`` ONE-FOR-ONE AND IN ORDER, each the SAME entity the
-    single creator returns (built by the same helper) — its ``etag``
-    optional there too: a provenance key is never auto-required
-    (``_written_etag``; tests/test_mcp_output_schemas pins it), though the
-    handler always emits it."""
+    """All-or-nothing bulk entry creation result; ``entities`` mirrors input ``entries`` in order (``etag`` optional for replay compatibility)."""
     label = "time entry" if entity_type == "time_entry" else "disbursement"
     return _obj({
         "created": {"type": "boolean", "enum": [True]},
@@ -1163,21 +997,9 @@ def _entry_bulk_result(entity_type: str, entity_extra: dict[str, Any]) -> dict:
     })
 
 
-# ── The registry ────────────────────────────────────────────────────────
 
 def _phase_bulk_result(entity_type: str) -> dict:
-    """The report a bulk phase reclassification returns.
-
-    ``results`` mirrors the request's ``entries`` ONE-FOR-ONE AND IN ORDER,
-    so a caller can zip the two. That ordering is the whole contract: a
-    batch that applied some rows and refused others must be readable line by
-    line, or it degrades into the silent partial success this codebase
-    treats as the worst available failure.
-
-    ``reason`` is the one conditional key — non-null only on a refusal — so
-    it is typed and deliberately NOT required, per the output-schema rule
-    that ``required`` lists only always-present keys.
-    """
+    """Bulk phase reclassification result; ``results`` mirrors input ``entries`` in order with conditional ``reason`` on refusals."""
     label = "time entry" if entity_type == "time_entry" else "disbursement"
     return _obj({
         "updated": {"type": "boolean", "enum": [True]},
@@ -1223,7 +1045,6 @@ def _phase_bulk_result(entity_type: str) -> dict:
     })
 
 
-# ── Lot 1b (L6) — the protocol writes ───────────────────────────────────
 
 _PROTOCOL_TASK_SYNC = (
     "About the LINKED TASKS this write created or moved (the protocol and "
@@ -1306,10 +1127,7 @@ def _protocol_sync_keys() -> dict[str, Any]:
     }
 
 
-# The template kinds, a literal (this module imports nothing from the
-# package) pinned to models.doc_template.VALID_KINDS by
-# tests/test_mcp_template_reads.py — a description, never an enum: an
-# output schema never forbids growth.
+# Mirrors models/doc_template.VALID_KINDS descriptively (never enum) to allow additive kinds.
 _TEMPLATE_KIND_NAMES = ("gabarit", "note_honoraires", "note_credit",
                         "avis_interets", "note", "modele")
 
@@ -1357,18 +1175,12 @@ def _template_summary() -> dict:
     }, optional=_PROVENANCE_KEYS)
 
 
-# ── Lot 2A (T7) — FILES: the document and folder edits ──────────────────
 
 _CATEGORY_SOURCE_ENUM = ("juriste", "analyse", "mcp")
 
 
 def _document_write_entity() -> dict:
-    """A document AS STORED after update_document — filing fields only.
-
-    Never ``notes_internes`` (the lawyer's text, which this tool cannot
-    write and has no business echoing into a 24-hour idempotency record),
-    never a filename, a path or a URL. ``etag`` is optional, the
-    :func:`_written_etag` rule for a replayed result."""
+    """Filing metadata returned after ``update_document`` (omits ``notes_internes``, filenames, paths, and URLs; optional ``etag``)."""
     return _obj({
         "id": _str("The document's id."),
         "dossier_id": _str(),
@@ -1422,7 +1234,7 @@ def _folder_write_entity() -> dict:
 
 
 def _generated_folder() -> dict:
-    """Where a generated or copied document landed (lot 2A, T8)."""
+    """Destination folder for a generated or copied document."""
     return _obj({
         "id": _nstr("The folder's id; null = the dossier root."),
         "name": _str(
@@ -1454,7 +1266,6 @@ def _template_ref(*, nullable: bool = False) -> dict:
     return schema
 
 
-# ── Lot 2A (T10) — TEMPLATES from a stored document ─────────────────────
 
 
 def _template_leak_report(*, nullable: bool = False) -> dict:
@@ -1567,21 +1378,14 @@ def _scrubbed_properties() -> dict:
     }
 
 
-# ── Lot 3b — BILL fragments ─────────────────────────────────────────────
 
 
-# OPTIONAL in the schema though always emitted (finitions, contracts-4):
-# lot 3b added them to two tools already in production, and a same-key
-# retry within 24 h replays the payload STORED before the deploy — without
-# them. Required there, a strict SDK client would reject that replay, and
-# the model's natural reaction — a retry under a NEW key — writes again.
+# Optional on existing tools so 24h replays predating added keys never fail strict validation.
 _BILLING_MOVE_OPTIONAL = ("moved", "previous_dossier_id")
 
 
 def _billing_move_keys() -> dict[str, Any]:
-    """What update_time_entry / update_expense say about a MOVE (lot 3b):
-    always emitted, false/null on an edit that stays in its dossier — and
-    optional in the schema (:data:`_BILLING_MOVE_OPTIONAL`)."""
+    """Dossier-move metadata on billing edits (always emitted, optional in schema for replay compatibility)."""
     return {
         "moved": _bool(
             "true = this call filed the row under another dossier (its "
@@ -1666,11 +1470,7 @@ def _invoice_write_entity(extra: dict[str, Any]) -> dict:
     return _obj(props, optional=("etag",))
 
 
-# ── Lot 5b — ACCOUNTING fragments ───────────────────────────────────────
-# A register row never carries a transit, an account number or a receipt's
-# storage path (tests/test_mcp_accounting sweeps every real payload for
-# them): the two bank-account fields are a payment credential, the path a
-# capability.
+# Register rows omit bank transit/account numbers (credentials) and receipt storage paths (capabilities).
 
 
 def _nullable(schema: dict, description: str = "") -> dict:
@@ -1842,16 +1642,13 @@ def _admin_register_props() -> dict[str, Any]:
 
 
 def _admin_register_row() -> dict:
-    """An administration entry AS STORED after an accounting write.
-    ``transfer_purpose`` (2026-11-08) is optional here: a same-key retry
-    replays a payload written before it existed."""
+    """Administration ledger entry as stored after write (``transfer_purpose`` optional for replay compatibility)."""
     return _obj({**_admin_register_props(), **_written_etag()},
                 optional=("etag", "created_via", "updated_via", "transfer_purpose"))
 
 
 def _receipt_meta() -> dict:
-    """An entry's pièce justificative as the connector reads it (2026-11-10)
-    — never a link nor a storage path."""
+    """Entry receipt metadata without download links or storage paths."""
     return _nullable(_obj({
         "filename": _str("The name it was attached under."),
         "file_type": _str(
@@ -2033,9 +1830,7 @@ def _reverse_branch(register: str, row: dict, extra: dict[str, Any]) -> dict:
 
 
 
-# The register fields list_trust_transactions rows carry beside their
-# original columns (finitions, contracts-3) — the accounting entities'
-# (_trust_register_row) names, never a bank number.
+# Additional register fields matching _trust_register_row without bank numbers.
 _TRUST_ROW_EXTRA = {
     "account_id": _str("The trust account the entry is in."),
     "dossier_id": _str("'' for a bank interest or fee entry."),
@@ -2138,8 +1933,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         _obj({
             "found": _found(True),
             "dossier": _obj({
-                # Base row… except clients/opposing_parties, which are
-                # {id, name} OBJECTS here (strings in list_dossiers rows).
+                # Clients/opposing_parties are {id, name} objects here (vs string lists in list_dossiers).
                 "id": _str(),
                 "file_number": _str(),
                 "title": _str(),
@@ -2467,11 +2261,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "Provenance d'un document produit par la machine (« Générée "
             "depuis la facture 2026-003-03 »); '' sinon."),
             "tags": _arr(_str()),
-        # ── L'état de l'analyse documentaire ─────────────────────────
-        # Aucun outil de lecture ne le disait, si bien qu'un appelant ne
-        # pouvait pas savoir ce qu'il avait déjà qualifié. Étroit à
-        # dessein : de quoi décider s'il reste du travail, pas de quoi
-        # dispenser d'ouvrir le document.
+        # Exposes document analysis status only (no analysis text).
         "analysee": _bool(
             "true = ce document porte une analyse. Lisez-le AVANT de "
             "relancer une qualification : une réanalyse écrit une "
@@ -2506,14 +2296,11 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "non une détermination de l'avocat."),
             **_stamps(),
         }, optional=_PROVENANCE_KEYS),
-        # Present ONLY when the request carried folder_id — typed, never
-        # required (kept for compatibility; the per-row folder_path is the
-        # general resolver).
+        # Emitted only when folder_id was supplied (kept optional).
         extra={
             "folder_path": _str("Breadcrumb of the REQUESTED folder. "
                                 "Only present when folder_id was given."),
-            # Present ONLY with include_folders (dossier scope) — typed,
-            # never required.
+            # Emitted only with include_folders (dossier scope).
             "folders": _arr(_obj({
                 "id": _str(),
                 "name": _str(),
@@ -2558,8 +2345,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
     ),
 
     "list_templates": {
-        # Root `type: object` BESIDE the anyOf — the wire schema demands it
-        # (see _found_or_not).
+        # Root type: object beside anyOf for Tool.outputSchema validation.
         "type": "object",
         "anyOf": [
             _obj({
@@ -2773,8 +2559,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         {"partie_id": _str()},
     ),
 
-    # Root type beside the anyOf — the Tool.outputSchema wire shape
-    # requires it (see _found_or_not).
+    # Root type: object beside anyOf for Tool.outputSchema validation.
     "get_billing_snapshot": {"type": "object", "anyOf": [
         _obj({
             "scope": {"type": "string", "enum": ["global"]},
@@ -2855,8 +2640,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         "invoice_id": _nstr("null until invoiced."),
         **_phase_pair(),
         **_stamps(),
-        # After _stamps, so this description — the billing contract's own —
-        # is the one declared.
         "created_via": _billing_created_via(),
         **_money("rate"),
         **_money("amount"),
@@ -2875,8 +2658,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         "invoice_id": _nstr("null until invoiced."),
         **_phase_pair(),
         **_stamps(),
-        # After _stamps, so this description — the billing contract's own —
-        # is the one declared.
         "created_via": _billing_created_via(),
         **_money("amount"),
     }, optional=_BILLING_ROW_OPTIONAL), extra=_next_cursor(), extra_required=["next_cursor"]),
@@ -2922,7 +2703,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                 **_money("amount"),
             })),
             "warnings": _arr(_str(), "French; empty when nothing is amiss."),
-            # Lot 3b: what update_invoice needs, read here.
             "etag": _str(
                 "Concurrency token of the stored invoice — update_invoice's "
                 "expected_etag. '' on a legacy invoice that never had one."),
@@ -2936,8 +2716,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "created_via": _str(
                 f"Path that created the invoice: {_VIA_VOCABULARY}. '' = not "
                 "recorded."),
-            # Lot 3a (2026-11-12): both always present — required, in this
-            # READ output.
+            # Required on READ invoice outputs.
             "settlement_label": _str(
                 "How the status reads: « Payée », « Soldée par radiation » "
                 "(a write-off settled it, nothing paid) or « Payée en partie "
@@ -2964,8 +2743,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                 "reverses_id": _str(
                     "'' on a radiation; on a contre_passation, the id of the "
                     "radiation it cancels (same figures)."),
-                # Lot 3b (2026-11-12): always present — required, in this
-                # READ output.
+                # Required on READ invoice outputs.
                 "credit_note_number": _str(
                     "A radiation's credit note number, « AAAA-NC### » (a "
                     "yearly series, never reused); '' on a contre_passation. "
@@ -2983,7 +2761,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         {"invoice_id": _str("Echo of the id that was not found.")},
     ),
 
-    # ── Lot 3b — BILL (reads) ───────────────────────────────────────────
     "preview_invoice": _obj({
         "dossier": _obj({
             "id": _str(), "file_number": _str(), "title": _str(),
@@ -3054,7 +2831,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
 
     "create_partie": _partie_write_result("created"),
     "update_partie": _partie_write_result("updated"),
-    # ── Lot 4b — CONTACTS ────────────────────────────────────────────────
     "update_partie_mandataire": _partie_write_result("updated", extra={
         "action": {"type": "string", "enum": ["add", "update", "remove"]},
         "outcome": {
@@ -3145,12 +2921,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         **_write_protocol_keys(),
     }, optional=_BILLING_MOVE_OPTIONAL),
 
-    # ── Reclassement de phase (août 2026) ──────────────────────────────
-    # The one write family whose entity may come back with
-    # ``invoiced: true`` — the phase is on no invoice, so the wall that
-    # freezes the money figures does not apply to it. The two `update_*`
-    # schemas above still say « always false », and they still tell the
-    # truth: their handlers refuse an invoiced row.
+    # Phase reclassification permits invoiced rows because phases are independent of frozen invoice totals.
 
     "set_time_entry_phase_bulk": _phase_bulk_result("time_entry"),
     "set_expense_phase_bulk": _phase_bulk_result("expense"),
@@ -3182,7 +2953,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         "idempotent_replay",
     ]),
 
-    # ── Lot 3b — BILL (writes) ──────────────────────────────────────────
     "create_invoice": _obj({
         "created": {"type": "boolean", "enum": [True]},
         "entity_type": _str("Always « invoice »."),
@@ -3259,7 +3029,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
 
     "create_dossier": _dossier_write_result("created"),
     "update_dossier": _dossier_write_result("updated"),
-    # ── Lot 4b — DOSSIERS ────────────────────────────────────────────────
     "set_dossier_status": _dossier_write_result("updated", extra={
         "outcome": {
             "type": "string", "enum": ["applied", "unchanged"],
@@ -3481,9 +3250,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
     "list_deletions": _list_envelope(_obj({
         "id": _str(),
         "at": _nstr("ISO-8601 Montréal — the deletion instant."),
-        # Lot 4b (step 4): the two LINK rows name something else in each
-        # column — said here, where a reader of a row looks. Descriptions
-        # only: no key, type or `required` moved.
         "entity_type": _str(
             "dossier_party / mandataire = a LINK detached, never a record: "
             "the contact stays."),
@@ -3533,8 +3299,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "closed_at": _nstr("ISO-8601 Montréal; null while actif."),
             "steps": _arr(_step_row()),
             **_stamps(),
-            # After _stamps: the protocol etag is the one update_protocol
-            # expects.
             "etag": _str(
                 "Concurrency token of the stored protocol — pass it as "
                 "update_protocol's `expected_etag`. Moved by every write to "
@@ -3589,8 +3353,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
     ),
 
     "list_trust_transactions": _obj({
-        # Deliberately `transactions`, not the usual `items` — the register
-        # is a domain document, not a generic listing.
+        # Domain key name `transactions` instead of generic `items`.
         "transactions": _arr(_obj({
             "id": _str(),
             "sequence": _int("Continuous per account, never reused."),
@@ -3609,11 +3372,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "balance_after_client_cents": _int(
                 "FROZEN running balance (carte-client view)."),
             **_money("amount"),
-            # Finitions (contracts-3): what record_trust_entry WRITES and
-            # clear_register_entries needs to match a statement line — the
-            # read the trust writes name as theirs could show none of it.
-            # OPTIONAL: added to an existing contract (a replay, a client
-            # pinned to the older shape).
+            # Optional ledger-matching metadata for replay compatibility.
             **_TRUST_ROW_EXTRA,
         }, optional=tuple(_TRUST_ROW_EXTRA))),
         "count": _int(),
@@ -3970,10 +3729,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         "sous_phase": _str("Sous-code de phase ('' = non renseignée)."),
     }, dav=True),
 
-    # The keys added in lot 1b (L7) are EMITTED on every call but declared
-    # optional: an idempotency replay may return a result stored before the
-    # deploy (the cache lives 24 h) — the _written_etag rule, which CLAUDE.md
-    # states as « required gains only always-present keys ».
+    # Keep post-shipped keys optional so 24h replays never violate strict clients.
     "create_hearing": _entity_write_result({
         "hearing_type": _str(),
         "forum": _str("Derived from the type."),
@@ -4086,12 +3842,9 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
 
     "record_prescription_event": _record_prescription_event_result(),
 
-    # ── Lecture du contenu d'un document + analyse documentaire ─────────
 
     "get_document_text": {
-        # Root type BESIDE the anyOf — the wire-mandated shape (see
-        # _found_or_not). Three branches, enum-discriminated: readable,
-        # honestly-unreadable, not-found.
+        # Root type: object beside anyOf; branches cover readable, unreadable, and not found.
         "type": "object",
         "anyOf": [
             _obj({
@@ -4193,8 +3946,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                     "previous one's confirmation (which covered that one "
                     "only)."),
             },
-            # Finitions (contracts-6): the document's NEW etag, for a next
-            # expected_etag. Optional — a key added to a shipped output.
+            # Optional document etag for replay compatibility.
             "entity": {
                 "type": "object",
                 "properties": {
@@ -4208,12 +3960,10 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                 "items": {"type": "string"},
             },
         },
-        # `required` ne porte que ce qui est TOUJOURS présent : un refus
-        # n'a ni catégorie ni provenance à rapporter, rien n'étant stocké.
+        # Only always-present keys belong in required (refusals emit no category/provenance).
         "required": ["recorded", "document_id", "analyse", "warnings"],
     },
 
-    # ── Lot 2A (T7) — FILES ─────────────────────────────────────────────
     "update_document": _obj({
         "updated": {"type": "boolean", "enum": [True]},
         "entity_type": _str("Always « document »."),
@@ -4285,10 +4035,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         **_write_protocol_keys(),
     }),
 
-    # ── Lot 2A (T8) — FILES: new Word documents, never a changed one ────
-    # Names and counts only — never a value the fill resolved, never the
-    # text written (the result is kept 24 h in mcp_idempotency), never a
-    # filename, a path or a URL.
+    # Emits names/counts only (never filled content, filenames, paths, or URLs).
     "fill_gabarit": _obj({
         "created": {"type": "boolean", "enum": [True]},
         "entity_type": _str("Always « document »."),
@@ -4363,18 +4110,10 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         },
         "warnings": _arr(_str(), "French; empty when clean."),
         **_write_protocol_keys(),
-    # `reused` and `invoice` came with lot 3 (invoice_note) to a tool lot 2
-    # shipped: OPTIONAL though always emitted — a replay stored before them
-    # lacks them (finitions, contracts-4).
+    # Kept optional for 24h replay compatibility.
     }, optional=("reused", "invoice")),
 
-    # ── Lot 2A (T9) — FILES: the upload ticket (plan D4) ────────────────
-    # `upload_url` is the ONE capability URL any output carries — the
-    # documented exception, allowlisted by name in
-    # tests/test_mcp_framework_guards and by value in
-    # tests/test_mcp_output_schemas; never stored (the tool's persist hook
-    # strips it from mcp_idempotency). Nothing here names a file name, a
-    # storage path or an MD5.
+    # `upload_url` is the sole capability exception (write-only staging session, stripped from replay storage).
     "begin_upload": _obj({
         "opened": {"type": "boolean", "enum": [True]},
         "entity_type": _str("Always « upload_ticket »."),
@@ -4478,9 +4217,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                 "warnings": _arr(_str(), "French; empty when clean."),
                 **_write_protocol_keys(),
             }, description="purpose gabarit: the template as stored."),
-            # 2026-11-10: a pièce justificative. Every REQUIRED path is one
-            # the tool already shipped (tests/test_mcp_replay_contract.py);
-            # `receipt` and `dossier_copy` are new, hence optional.
+            # Kept optional to preserve shipped replay contract.
             _obj({
                 "finalized": {"type": "boolean", "enum": [True]},
                 "purpose": {"type": "string", "enum": ["piece_justificative"]},
@@ -4512,8 +4249,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                optional=("receipt", "dossier_copy")),
         ],
     },
-    # Lot 2B — the templatize preview (a READ). Every key is emitted on
-    # every call, null where it does not apply: all required.
     "preview_templatize": _obj({
         "document_id": _str(),
         "dossier_id": _str(
@@ -4582,9 +4317,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "whose two copies differ, a check that could not run.")),
         "warnings": _arr(_str(), "French; empty when clean."),
     }),
-    # Lot 2A (T10) — explicit `required` lists: every key below is emitted
-    # on every call (null where it does not apply), so a strict client can
-    # rely on each.
     "create_template": _obj({
         "created": {"type": "boolean", "enum": [True]},
         "entity_type": {"type": "string", "enum": ["template"]},
@@ -4593,7 +4325,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "The stored document the file was taken from — never modified."),
         "leak_scan": _template_leak_report(),
         "scrubbed_properties": _scrubbed_properties(),
-        # Lot 2B — always emitted: null without `substitutions`.
         "templatized": {
             **_obj({
                 "substitution_count": _int(),
@@ -4622,9 +4353,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         },
         "warnings": _arr(_str(), "French; empty when clean."),
         **_write_protocol_keys(),
-    # `templatized` came with lot 2B to a tool lot 2A shipped: NOT required,
-    # for a replay stored before it (finitions, contracts-4) — the handler
-    # still emits it on every call.
+    # Optional for replay compatibility.
     }, required=["created", "entity_type", "entity", "source_document_id",
                  "leak_scan", "scrubbed_properties",
                  "warnings", "idempotent_replay"]),
@@ -4652,8 +4381,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
             "or a file identical to the version in force)."),
         "leak_scan": _template_leak_report(nullable=True),
         "scrubbed_properties": _scrubbed_properties(),
-        # Fixups of lot 2A: a RENAME is checked against the dossiers the
-        # template's files came from — when any is recorded.
         "name_check": {
             **_obj({
                 "performed": _bool(
@@ -4681,7 +4408,6 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
                  "replaced_version", "leak_scan", "scrubbed_properties",
                  "name_check", "warnings", "idempotent_replay"]),
 
-    # ── Lot 5b — ACCOUNTING ───────────────────────────────────────────────
     "get_admin_ledger": _obj({
         "accounts": _arr(_admin_account_row(),
                          "Every administration account, even filtered."),
@@ -4700,11 +4426,7 @@ OUTPUT_SCHEMAS: dict[str, dict] = {
         "warnings": _arr(_str(), "French; empty when nothing is amiss."),
     }),
 
-    # 2026-11-10 — an entry's pièce justificative, consulted. Root type
-    # BESIDE the anyOf (the wire-mandated shape, see _found_or_not); five
-    # branches, enum-discriminated: not found, no receipt, its text, its
-    # image (the bytes travel as an MCP image item, never in this object),
-    # nothing transmissible. Never a link nor a storage path.
+    # Root type: object beside anyOf; never exposes links or storage paths (images return via MCP image item).
     "get_admin_receipt": {
         "type": "object",
         "anyOf": [

@@ -15,10 +15,7 @@
   </a>
   {% else %}
   <div class="bg-white rounded-2xl shadow-sm border border-gray-200 p-6">
-    {# Short on purpose (the lawyer, 2026-11-10: « cut to the chase »):
-       tests/test_mcp_oauth.py holds the whole screen to a word budget.
-       READ — hand-written (CLAUDE.md, Change Impact 1): a new kind of data
-       read updates this list. #}
+    {# READ capabilities list (keep aligned with mcp/disclosure.py). #}
     <p class="text-sm text-gray-700">
       <strong>{{ params.client_name }}</strong> demande à <strong>lire</strong>
       Pallas Athéna&nbsp;:
@@ -47,9 +44,7 @@
       <input type="hidden" name="state" value="{{ params.state }}">
       <input type="hidden" name="resource" value="{{ params.resource }}">
 
-      {# The ONLY path to a write grant — the accounting tools included.
-         Default unchecked; the server treats an absent field as read-only,
-         so an early submit fails closed. #}
+      {# Write grant: default unchecked; absent field fails closed to read-only. #}
       <div class="space-y-3">
         <label class="flex items-start gap-3 p-4 bg-gray-50 rounded-xl cursor-pointer">
           <input type="checkbox" name="grant_write" value="on"
@@ -62,11 +57,7 @@
           </span>
         </label>
 
-        {# WRITE — ASSEMBLED from mcp/disclosure.py: one line per write
-           family (title_fr, consent_fr), then one clause per promise
-           (Never.fr), each list in the registry's order. A lot that adds a
-           family adds its line there; one that lifts a promise deletes it
-           there, and this page follows. #}
+        {# WRITE families & Never invariants assembled from mcp/disclosure.py. #}
         <div class="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
           <p class="font-medium">Avec la case, Claude pourra&nbsp;:</p>
           <ul class="list-disc list-inside mt-1 space-y-1">

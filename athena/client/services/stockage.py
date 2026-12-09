@@ -1,10 +1,4 @@
-"""Quarantine-bucket storage for the portal (spec L1 §4, §7).
-
-The portal's ONLY write surface besides the task queue: object CREATION in
-the quarantine bucket (IAM: ``storage.objectCreator`` — no read, no list,
-no overwrite). File bytes never transit the portal service — the browser
-PUTs chunks straight to the GCS resumable-session URL.
-"""
+"""Quarantine-bucket storage for the portal (create-only; direct browser PUTs to GCS)."""
 
 import json
 import unicodedata
@@ -24,13 +18,7 @@ def _bucket() -> storage.Bucket:
 
 
 def assainir_nom(nom: str) -> str:
-    """Sanitize a client-supplied file name for use as an object-name segment.
-
-    NFC normalization, path separators → ``_``, control characters removed,
-    no leading/trailing dots, ≤ 180 chars (extension preserved), fallback
-    ``document``. The FULL original name is preserved in the envelope
-    (valeur probante) — this sanitized form only names the object.
-    """
+    """Sanitize client filename for the GCS object key (original name stays in envelope)."""
     nom = unicodedata.normalize("NFC", str(nom or ""))
     nom = nom.replace("\\", "_").replace("/", "_")
     nom = "".join(c for c in nom if unicodedata.category(c)[0] != "C")
@@ -45,20 +33,12 @@ def assainir_nom(nom: str) -> str:
 
 
 def horodatage_utc_compact() -> str:
-    """Batch identifier: compact UTC timestamp (e.g. ``20260725T143059``)."""
+    """Compact UTC timestamp for batch IDs (``YYYYMMDDTHHMMSS``)."""
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
 
 
 def ouvrir_session_reprenable(objet: str, content_type: str, size: int) -> str:
-    """Open a GCS resumable-upload session and return its URL.
-
-    Two properties are load-bearing (spec §7.2):
-    - ``origin`` sets the CORS policy OF THE SESSION itself — no bucket-level
-      CORS configuration is needed for the browser's chunk PUTs.
-    - ``size`` becomes ``X-Upload-Content-Length`` — GCS ITSELF refuses any
-      upload larger than declared, so the per-file cap holds even against a
-      hostile client.
-    """
+    """Open a GCS resumable-upload session binding session CORS origin and exact size."""
     blob = _bucket().blob(objet)
     return blob.create_resumable_upload_session(
         content_type=content_type,
@@ -68,13 +48,7 @@ def ouvrir_session_reprenable(objet: str, content_type: str, size: int) -> str:
 
 
 def ecrire_enveloppe(inv_id: str, batch: str, envelope: dict) -> None:
-    """Write ``envelope.json`` create-only (``if_generation_match=0``).
-
-    A second finalization of the same batch raises PreconditionFailed (412),
-    which the route maps to 409 « Transmission déjà soumise ». The envelope
-    is the DURABLE TRUTH of a submission — reconciliation replays anything
-    whose envelope exists (spec §8.4).
-    """
+    """Write ``envelope.json`` create-only (``if_generation_match=0``; raises 412 on replay)."""
     blob = _bucket().blob(f"submissions/{inv_id}/{batch}/envelope.json")
     blob.upload_from_string(
         json.dumps(envelope, ensure_ascii=False, default=str),
@@ -84,12 +58,7 @@ def ecrire_enveloppe(inv_id: str, batch: str, envelope: dict) -> None:
 
 
 def ecrire_objet_json(chemin: str, payload: dict) -> None:
-    """Write a create-only JSON payload under ``submissions/`` (<= 1 level deep).
-
-    Keeping RDV envelopes at 0- or 1-level depth under ``submissions/`` ensures
-    the 90-day quarantine lifecycle applies while ``reconciliation()``'s 2-level
-    walk never treats them as abandoned document uploads.
-    """
+    """Write a create-only JSON payload under ``submissions/`` (<= 1 level deep so upload reconciliation ignores it)."""
     if (
         not isinstance(chemin, str)
         or not chemin.startswith("submissions/")

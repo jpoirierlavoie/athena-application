@@ -1,23 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Radier le solde {{ invoice.invoice_number }} — Pallas Athena{% endblock %}
 
-{# « Radier le solde » (lot 3b du plan « Factures : retard, radiation,
-   intérêts » ; décision 8 de l'avocat, 2026-11-12) : la radiation du solde
-   ENTIER d'une facture en retard — une réduction du prix que documente au
-   client une note de crédit numérotée « AAAA-NC### », et une créance
-   irrécouvrable aux états financiers. Rien ne s'y tape que le motif et la
-   case des taxes : le solde, sa TPS et sa TVQ sont calculés par le modèle
-   (invoice.balance_of, invoice.write_off_tax_parts), et le numéro de la note
-   de crédit est attribué à l'enregistrement, dans la transaction — jamais
-   réservé d'avance. La route calcule tout ce que la page affiche ; ce
-   gabarit ne compare aucune date (règle 5). Un refus revient ici à 200 avec
-   sa raison (règle 8). Classes déjà compilées (tests/test_compiled_classes.py)
-   et cibles d'au moins 44 px (règle 9) : le bouton py-3, la case dans une
-   étiquette py-3. #}
+{# Radiation du solde entier (note de crédit AAAA-NC### générée en transaction ; calculs côté route). #}
 
 {% block content %}
-{# Importé DANS le bloc : un test qui ne rend que ce bloc ne verrait pas un
-   import de niveau racine (components/_edit_conflict.html). #}
+{# Importé dans le bloc pour les rendus partiels en test. #}
 {% from "components/_edit_conflict.html" import etag_field, conflict_banner %}
 <div class="max-w-3xl mx-auto px-4 py-6">
 

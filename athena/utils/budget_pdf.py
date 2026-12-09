@@ -1,20 +1,9 @@
-"""Budget PDF builder — the two client-facing variants.
+"""Budget PDF builder (portrait « Estimation des frais et honoraires » and landscape « Suivi budgétaire »).
 
-« Estimation des frais et honoraires » (portrait, no actuals — handed to
-the client) and « Suivi budgétaire » (landscape, budget vs actuals). A
-dedicated builder rather than export_pdf/export_pdf_grouped because the
-document needs per-group SUBTOTAL rows, a grand total, the hourly-rate
-block, the model sheet's disclaimer note, and a paginated firm footer —
-none of which the generic table exporters offer. Styles, palette and
-margins mirror utils/export_pdf.py; amounts are pre-formatted fr-CA with
-utils/format_fr (never _format_value_pdf, whose « 1150.00 $ » is not a
-client-grade rendering).
-
-Font trap (documented in export_pdf.py): importing utils.export_pdf is
-what registers NotoSerif/NotoSerif-Bold; SimpleDocTemplate needs
-``initialFontName`` (a canvasmaker partial does NOT survive _makeCanvas),
-and the footer callbacks must ``canvas.setFont("NotoSerif", …)``
-explicitly — the test suite pins « NotoSerif present, Helvetica absent ».
+Requires pre-formatted fr-CA amounts via ``utils/format_fr`` rather than generic
+exporters. Font trap (see ``export_pdf.py``): importing ``utils.export_pdf``
+registers NotoSerif; ``SimpleDocTemplate`` needs ``initialFontName`` and footer
+callbacks must call ``canvas.setFont`` explicitly to avoid Helvetica fallback.
 """
 
 import io
@@ -225,8 +214,7 @@ def _build_story(
     variant: str, dossier: dict, budget: dict, view: dict | None,
     actuals: dict | None, styles: dict, usable_width: float,
 ) -> list:
-    """The flowable list — separated from doc.build so tests can inspect
-    the pre-formatted fr-CA strings (PDF streams are compressed)."""
+    """Build the flowable list separately from ``doc.build`` for test inspection."""
     from utils.budget_math import budget_totals, group_lines_by_phase
 
     groups = group_lines_by_phase(

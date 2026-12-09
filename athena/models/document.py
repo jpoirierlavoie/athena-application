@@ -1,4 +1,4 @@
-"""Document Firestore CRUD and Firebase Storage operations."""
+"""Document Firestore CRUD and Firebase Storage operations (``documents`` + ``analyses``)."""
 
 import base64
 import binascii
@@ -20,8 +20,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from firebase_admin import storage
 from werkzeug.utils import secure_filename
 from models import aggregation_values, concurrency, db, provenance
-# Re-exported: ``document.is_addressable_id`` is the name the house rules
-# and the callers use; it lives in models/record_ids, which imports nothing.
+# Re-exported: callers import document.is_addressable_id from here.
 from models.record_ids import is_addressable_id
 from pagination import PAGE_SIZE, decode_cursor, encode_cursor
 from security import sanitize
@@ -37,17 +36,11 @@ from utils.noms_fichiers import (
 
 logger = logging.getLogger(__name__)
 
-# Firestore collection path
 COLLECTION = "documents"
 
 
 def projet_document_name(reference: str, template_name: str, day: date) -> str:
-    """Uniform display name for a generated document (Phase H.2):
-    ``"REF - YYYY-MM-DD - Projet Nom du gabarit"``.
-
-    ``reference`` is the dossier's internal file number (« notre référence »);
-    an empty reference is simply dropped from the front.
-    """
+    """Format uniform display name: ``"REF - YYYY-MM-DD - Projet Nom"``."""
     parts = [
         (reference or "").strip(),
         day.isoformat(),
@@ -55,34 +48,18 @@ def projet_document_name(reference: str, template_name: str, day: date) -> str:
     ]
     return " - ".join(p for p in parts if p)
 
-# Allowed MIME types and extensions (39 extensions / 37 MIME types; widened in
-# 2026-12; macro-enabled Office, SVG/HTML, and executables remain blocked).
+# Allowed MIME types and extensions (macro-enabled Office, SVG/HTML, and executables remain blocked).
 ALLOWED_MIME_TYPES = set(EXTENSION_MIME_TYPES.values())
 
-# Allowed extensions (single source of truth in utils/noms_fichiers.py)
 ALLOWED_EXTENSIONS = set(EXTENSION_MIME_TYPES)
 
-# Max document size: 200 MB (user decision 2026-08-12 — was 25 MB; the
-# ceiling became a pure POLICY once the byte paths stopped transiting the
-# application: App Engine Standard caps any request AND response at 32 MB,
-# so uploads go browser→GCS direct and ingestion is a GCS-side rewrite).
+# Pure policy cap (bytes upload directly browser -> GCS and ingest via GCS rewrite).
 MAX_FILE_SIZE = 200 * 1024 * 1024
 
-# Phase N — the ONE whole-object read-to-memory path for documents
-# (get_document_bytes), and its ceiling. 40 MB, from arithmetic, not taste:
-# the tool that consumes it (get_document_text) runs on the DEFAULT service
-# too (external MCP connector — F2, ~512 MB RAM, gunicorn --timeout 60), and
-# pypdf's parse memory peaks around 2-3x file size on object-stream-heavy
-# PDFs; 40 MB × 3 ≈ 120 MB over the ~200 MB baseline stays comfortably
-# inside the instance, and the parse time stays inside the 60 s SIGKILL
-# ceiling. A 200 MB (MAX_FILE_SIZE) document would OOM the instance
-# mid-request — hence the refusal happens on the Firestore SIZE METADATA,
-# BEFORE any byte moves (the ingest_blob_as_document doctrine).
+# Whole-object read cap for in-memory text extraction: keeps pypdf (~2-3x peak) within App Engine F2 RAM/60s limits.
 DOCUMENT_TEXT_MAX_BYTES = 40 * 1024 * 1024
 
-# Valid document categories. NOTE (spec §6): « facture » and « déboursé »
-# here mean DOCUMENTS (the PDF of a received invoice, a disbursement receipt),
-# NOT the Honoraires / Dépenses records — a deliberate name overlap.
+# Document categories (``facture`` and ``déboursé`` are received PDFs, distinct from billing records).
 VALID_CATEGORIES = (
     "procédure",
     "pièce",
@@ -116,40 +93,17 @@ CATEGORY_LABELS = {
     "autre": "Autre",
 }
 
-# The categories OFFERED AT INPUT — the labels minus the legacy
-# « procès_verbal », split in two on 2026-08-26 because the two documents
-# share nothing: a signification PV is drawn by a huissier under oath and
-# art. 119 C.p.c. closes its list of mentions; an audience PV is the
-# clerk's record of what happened and may CARRY the judgment itself. One
-# key could not express two disjoint sets of expected fields.
-#
-# ⚠ This is NOT the render vocabulary. `CATEGORY_LABELS` stays complete
-# and is what the EDIT form and the list filter iterate: a legacy document
-# still carrying « procès_verbal » must keep a selected option, or the
-# browser falls back to the first one (« procédure ») and the next
-# innocuous metadata save REWRITES the category in silence — the exact
-# reclassification this split exists to avoid, introduced by the split
-# itself. Reclassing is a human gesture, one document at a time, for ever
-# (no bulk pass: « aucune capacité de suppression » forbids overwriting a
-# classification the lawyer made).
-#
-# The legacy key is deliberately NOT in `_CATEGORY_MIGRATION`: folding it
-# would have to GUESS between signification and audience, and the
-# migration table's own invariant (a source key is never still valid)
-# forbids it anyway.
+# Input vocabulary omits retired ``procès_verbal`` while CATEGORY_LABELS keeps it so legacy docs keep a selected option.
+# Deliberately absent from _CATEGORY_MIGRATION: folding cannot safely guess signification vs audience.
 CATEGORY_CHOICES = {
     key: label
     for key, label in CATEGORY_LABELS.items()
     if key != "procès_verbal"
 }
 
-# Removed category keys → live key, applied ON READ (_migrate_category),
-# BEFORE validation. Mirrors models/dossier._MANDATE_TYPE_MIGRATION.
+# Read-time folding of retired category keys (source keys must not remain in VALID_CATEGORIES).
 _CATEGORY_MIGRATION = {
-    # A settlement is neither a judgment nor a mandate: explicit fallback.
     "entente": "autre",
-    # « note » is redundant since notes became a distinct entity (late
-    # July 2026 split).
     "note": "autre",
 }
 
@@ -229,35 +183,14 @@ def _default_doc() -> dict:
         "file_size": 0,
         "storage_path": "",
         "category": "autre",
-        # LE champ du juriste — le seul texte libre qu'il saisit.
-        # `description` a été retiré le 2026-08-31 : il était une TROISIÈME
-        # zone de texte, et `record_analyse` y recopiait le résumé de
-        # l'analyse, donc après toute analyse les deux disaient la même
-        # chose. Un document porte désormais le texte du juriste (ici) et
-        # celui du modèle (`analyse.resume`). Rien d'autre.
+        # Lawyer's sole free-text field (machine provenance stays in genere_depuis / portail_*).
         "notes_internes": "",
-        # La PROVENANCE d'un document produit par la machine — « Générée
-        # depuis la facture 2026-003-03 ». Ni l'un ni l'autre des deux
-        # textes ci-dessus : elle ne paraît sur aucun formulaire et ne
-        # s'édite pas, exactement comme les champs `portail_*` qui ont
-        # quitté `description` pour la même raison le 2026-08-27.
         "genere_depuis": "",
         "tags": [],
-        # The DOCUMENT'S OWN date (a procès-verbal's service date, a
-        # judgment's date…) — MANUAL, date-only at midnight UTC, never
-        # derived: created_at is the upload/generation instant, which for
-        # scanned or received papers is days after the event (PA-G03).
-        # Absent on legacy docs; no backfill exists or is possible (the
-        # display-name convention only dates generated docs, with the
-        # upload date).
+        # Date-only midnight UTC (document's own event/service date; never auto-derived from created_at).
         "document_date": None,
         "folder_id": None,
-        # Optional link to a calendar hearing/meeting (Lot B).
         "hearing_id": None,
-        # Provenance du portail, en champs DÉDIÉS (2026-08-27). Elle vivait
-        # dans `description` — le seul champ de texte libre offert au
-        # juriste —, qu'elle rendait inutilisable. Vides sur tout document
-        # qui ne vient pas du portail.
         "portail_invitation_id": "",
         "portail_lot": "",
         "portail_sha512": "",
@@ -270,12 +203,7 @@ def _default_doc() -> dict:
 
 
 def _sanitize_data(data: dict) -> dict:
-    """Sanitize all string values in *data*.
-
-    Since lot 2A (T1) its only caller is the analysis derivation (the
-    extract a model returns). The metadata a caller WRITES is refused
-    rather than passed through here — see ``_metadata_value_errors``.
-    """
+    """Sanitize extracted analysis string values (caller metadata uses strict refusal instead)."""
     out: dict = {}
     for key, val in data.items():
         if isinstance(val, str):
@@ -288,13 +216,7 @@ def _sanitize_data(data: dict) -> dict:
 
 
 def _coerce_document_date(raw) -> Optional[datetime]:
-    """Coerce a form/date value into a date-only midnight-UTC datetime.
-
-    Accepts a datetime (time dropped), a date, or a "YYYY-MM-DD" string;
-    anything else — including "" (the form's « no date ») — is None. The
-    convention mirrors dossier.opened_date / partie.birth_date: render with
-    strftime/date_str, never to_mtl.
-    """
+    """Coerce a date value into midnight-UTC datetime (date-only convention, Rule 5)."""
     if isinstance(raw, datetime):
         return datetime(raw.year, raw.month, raw.day, tzinfo=timezone.utc)
     if isinstance(raw, date):
@@ -308,41 +230,18 @@ def _coerce_document_date(raw) -> Optional[datetime]:
     return None
 
 
-# ── Metadata written by a caller: whitelisted, refused rather than mangled ──
-#
-# Lot 2A, T1 (2026-09-27). Two defects lived here:
-#
-# * ``_prepare_document_record`` merged ``{**_default_doc(), **metadata}``:
-#   any key a caller handed in was persisted — ``analyse``, ``confirme``,
-#   ``category_source``, ``storage_path``, ``version``… A document could be
-#   born « analysed and confirmed » without any analysis, or pointing at
-#   another document's bytes. The metadata a caller may give is now a
-#   WHITELIST; the machine provenance of a portal document travels through
-#   its own keyword (``portail=``), never through the metadata.
-# * ``_sanitize_data`` TRUNCATED at 2000 characters and DELETED every
-#   ``<…>`` run (``security.sanitize``), in silence: « Lettre <brouillon> »
-#   was stored « Lettre », a long note lost its end, and the save reported
-#   success. A value that ``sanitize`` would alter is now REFUSED, with a
-#   French message naming the field and never quoting it.
-#
-# A malformed ``document_date`` used to become ``None`` — the stored date
-# ERASED by a typo. It is refused too; only an empty value clears the date.
-
 DISPLAY_NAME_MAX = 300
 NOTES_INTERNES_MAX = 2000
 GENERE_DEPUIS_MAX = 2000
 TAG_MAX = 200
 TAGS_MAX_ITEMS = 30
 
-# What a creator's caller may choose. `genere_depuis` stays here — it is set
-# by the application's own generators, never by a form — while the portal's
-# three provenance fields travel through `portail=` (see above).
+# Caller metadata keys on create; internal/portal provenance uses dedicated keywords.
 _RECORD_METADATA_KEYS = (
     "display_name", "category", "tags", "document_date", "folder_id",
     "hearing_id", "notes_internes", "genere_depuis",
 )
-# What an EDIT may change. The folder moves through `move_document` only;
-# the linked calendar event changes through `set_document_hearing` only.
+# Editable metadata keys (folder moves via move_document; hearing links via set_document_hearing).
 _METADATA_EDIT_KEYS = (
     "display_name", "category", "tags", "document_date", "notes_internes",
 )
@@ -369,14 +268,9 @@ DOCUMENT_DATE_ERROR = "Date du document invalide : attendu AAAA-MM-JJ."
 CATEGORY_ERROR = "Catégorie invalide."
 INVALID_DOCUMENT_ID = "Identifiant de document invalide."
 
-# `category_source` a CALLER may pose. « analyse » is minted by
-# `record_analyse` alone — a creator or an edit that claimed it would make a
-# category read as derived from an analysis that never ran.
+# Only "juriste" or "mcp" may be passed directly; "analyse" is minted only by record_analyse.
 _POSABLE_CATEGORY_SOURCES = ("juriste", "mcp")
 
-# D15 (2026-09-25): Claude may set a category directly, as PRESUMED — but
-# never on an analysed document, whose category DERIVES from the analysis's
-# closed sub-nature. `record_document_analysis` stays the path there.
 MCP_CATEGORY_ON_ANALYSED = (
     "Ce document a été analysé : sa catégorie dérive de l'analyse et ne se "
     "pose pas directement. Enregistrez une nouvelle analyse, ou laissez le "
@@ -384,88 +278,23 @@ MCP_CATEGORY_ON_ANALYSED = (
 )
 
 
-# D18 (2026-09-28, confirmed by the lawyer): Claude's PRESUMED category
-# (D15) never replaces a category the LAWYER chose or confirmed. See
-# :func:`category_set_by_lawyer` for how a lawyer's choice is told apart
-# from an untouched default — and why a legacy document counts as his
-# unless its category is « autre » or empty.
 MCP_CATEGORY_ON_LAWYERS = (
     "La catégorie de ce document a été choisie ou confirmée par le juriste "
     "dans l'application — ou posée avant ce suivi, et tenue pour la sienne : "
     "une catégorie présumée ne la remplace pas. "
     "Signalez-lui l'écart ; lui seul la corrige."
 )
-# Where the web UPLOAD form starts (the select's pre-selected value): a
-# NEW upload still equal to it was not chosen, and a LEGACY document (no
-# marker) holding it is the one legacy category Claude may replace — see
-# category_set_by_lawyer.
-# Réception's versement form starts ELSEWHERE (« pièce »,
-# routes/reception.VERSEMENT_DEFAULT_CATEGORY): each form is judged against
-# its own pre-selection, never this one.
+# Pre-selected default in the web upload form (distinguished from routes/reception.VERSEMENT_DEFAULT_CATEGORY).
 UPLOAD_DEFAULT_CATEGORY = "autre"
 
 
 def category_set_by_lawyer(doc: Optional[dict]) -> bool:
-    """True when *doc*'s category is the LAWYER's own choice (D18).
+    """Return ``True`` when *doc*'s category reflects an explicit lawyer choice.
 
-    The marker ``category_set_by_lawyer`` (a bool) is written:
-
-    * True by an explicit lawyer gesture — the web edit form CHANGING the
-      category (``update_metadata`` with a « juriste » source), « Confirmer
-      la catégorie » (:func:`confirmer_categorie`), the confirmation or the
-      edition of an analysis (:func:`confirmer_analyse`,
-      :func:`update_analyse` — both make the category « a determination of
-      the lawyer »), or an upload whose form the lawyer moved OFF its own
-      pre-selected value (the web upload: other than
-      :data:`UPLOAD_DEFAULT_CATEGORY`; Réception's versement: other than
-      ``routes.reception.VERSEMENT_DEFAULT_CATEGORY``);
-    * False by every other writer of a category — a connector category
-      (presumed, D15), an upload left on the default, a generation (the
-      template's own category). An analysis never writes it: one that
-      REPLACES a category leaves the « analyse » source, never his, and one
-      that meets a category of his KEEPS it (D25, :func:`record_analyse`) —
-      writing the marker True only when his category was his solely through
-      the analysis confirmation that run is about to supersede (below).
-
-    A copy inherits its source's answer (:func:`copy_document`). And a
-    category whose provenance is not « juriste » (a presumed « mcp » one,
-    or one an analysis derived) is never the lawyer's, whatever the marker
-    — save under a CONFIRMED analysis (below).
-
-    LEGACY documents (no marker — every document stored before
-    2026-09-28; nothing is migrated): the lawyer's when
-    ``category_confirmed_by`` is present (a « Confirmer la catégorie »), OR
-    when their category is anything but empty or the upload default
-    :data:`UPLOAD_DEFAULT_CATEGORY` (« autre »). The lawyer's own words
-    (2026-09-28): « refuse on a confirmed one » — and before the marker
-    existed, nothing recorded whether a non-default category was typed on
-    the form, left on Réception's « pièce » or printed by a generation, so
-    every one of them is read as his. That errs on the side he chose:
-    Claude may fail to replace a category nobody chose (he fixes it in the
-    application), never overwrite one he did. Only a legacy « autre » (or
-    empty) — the one value an untouched upload stores — stays replaceable,
-    beside the « mcp » and « analyse » sources, which are never his. An
-    « autre » the lawyer wants kept is made his by choosing it in the edit
-    form (a change, then back), or by confirming it once Claude presumed
-    another.
-
-    *doc* must be read through :func:`_migrate_category` (every reader of
-    this module does): a retired value (« entente », « note ») is judged as
-    the « autre » it reads as.
-
-    D25 (2026-09-29): a CONFIRMED analysis (``analyse.confirme``) makes the
-    category his, and it is judged FIRST. :func:`confirmer_analyse` writes
-    the « juriste » source and the marker too, so this clause decides only
-    a record the marker never reached (a legacy « autre » whose analysis he
-    confirmed) or one stored in a contradictory shape — erring, like the
-    legacy rule, toward his choice. It is the rule :func:`record_analyse`
-    keeps a category under: an analysis never replaces a category this
-    function calls his. And since a NEW analysis is always unconfirmed (its
-    predecessor's confirmation covered the predecessor, not it),
-    :func:`record_analyse` first makes such a protection EXPLICIT — the
-    marker, the « juriste » source, and ``category_confirmed_by`` / ``_at``
-    taken from that confirmation — so the category stays his once the
-    analysis flag resets.
+    True under a confirmed analysis, or when ``category_source == "juriste"``
+    and either ``category_set_by_lawyer`` is True or (for legacy marker-free
+    rows) ``category_confirmed_by`` is set or ``category`` is non-default.
+    *doc* must pass through :func:`_migrate_category` first.
     """
     doc = doc or {}
     if (doc.get("analyse") or {}).get("confirme") is True:
@@ -512,8 +341,7 @@ def is_canonical_uuid4(value: object) -> bool:
 
 
 def has_analysis(doc: Optional[dict]) -> bool:
-    """True when *doc* carries an analysis (its category then DERIVES —
-    unless the category is the lawyer's, which an analysis keeps: D25)."""
+    """Return True when *doc* carries an analysis (derives category unless lawyer-chosen)."""
     doc = doc or {}
     return bool((doc.get("analyse") or {}).get("sous_nature")) or (
         doc.get("category_source") == "analyse"
@@ -521,21 +349,10 @@ def has_analysis(doc: Optional[dict]) -> bool:
 
 
 def analysis_category_divergence(doc: Optional[dict]) -> str:
-    """The category *doc*'s analysis derives, when the STORED category
-    differs from it — ``""`` otherwise (no analysis, or no gap). PURE.
+    """Return analysis-derived category when it differs from stored lawyer category, else ``''``.
 
-    D25 (2026-09-29): an analysis keeps a category the lawyer chose or
-    confirmed (:func:`category_set_by_lawyer`) and records what its
-    sub-nature would have derived (``analyse.categorie_derivee``, beside
-    the ``divergence_categorie`` flag of the write). This reads the gap
-    from the document's CURRENT state rather than from that flag, so it
-    stays true once the lawyer changes the category afterwards — aligned
-    with the analysis (no gap left) or set to a third value (still one) —
-    and it also surfaces a category he re-set by hand on an analysed
-    document before D25. The document page and the connector's
-    ``list_documents`` read this one rule. An analysis stored before D25
-    has no ``categorie_derivee``: its ``nature_detectee`` is the same
-    derivation.
+    Reads from current document state (falling back to ``nature_detectee`` on
+    legacy records without ``categorie_derivee``).
     """
     doc = doc or {}
     analyse = doc.get("analyse") or {}
@@ -710,20 +527,11 @@ def _portail_fields(portail: Optional[dict]) -> tuple[dict, list[str]]:
     return out, []
 
 
-# The link a GENERATED note d'honoraires keeps to its invoice (lot 3a, step
-# 2): which invoice it renders, and the fingerprint of what it printed —
-# ``services.note_honoraires`` finds an identical note again instead of
-# filing a duplicate. Set by that service alone, through the
-# ``generated_from_invoice`` keyword; never a metadata key a form can post.
-GENERATION_FINGERPRINT_LENGTH = 64   # a SHA-256, lowercase hex
+# Provenance link kept by generated billing documents (set via generated_from_invoice only).
+GENERATION_FINGERPRINT_LENGTH = 64  # SHA-256 lowercase hex
 _GENERATED_FROM_INVOICE_ERROR = "Provenance de génération invalide."
-#: The tag of a CREDIT NOTE (lot 3d of « Factures : retard, radiation,
-#: intérêts », ``services.note_credit``), which carries the same invoice
-#: link as a note d'honoraires: what tells the two apart (the connector's
-#: « a note d'honoraires is filed », ``mcp.handlers._note_on_file``).
+# Distinguishes credit notes and interest notices from invoices sharing source_invoice_id.
 CREDIT_NOTE_TAG = "note_credit"
-#: The tag of an OVERDUE INTEREST NOTICE (lot 4a / services.avis_interets),
-#: telling generated interest notices apart from notes d'honoraires and credit notes.
 INTEREST_NOTICE_TAG = "avis_interets"
 
 
@@ -749,13 +557,7 @@ def _generated_from_invoice_fields(
             "generation_fingerprint": fingerprint}, []
 
 
-# The link a COPY of an administration receipt keeps to its register entry
-# (2026-09-30): the dépense whose pièce justificative it copies, and the MD5
-# of the receipt it copied — ``services.pieces_justificatives`` finds a copy
-# of the CURRENT receipt again instead of filing a duplicate, and tells it
-# apart from a copy of a receipt since replaced. Set by that service alone,
-# through the ``from_admin_receipt`` keyword; never a metadata key a form
-# can post.
+# Provenance link kept by copies of admin-ledger supporting receipts (set via from_admin_receipt only).
 _FROM_ADMIN_RECEIPT_ERROR = "Provenance de la pièce justificative invalide."
 
 
@@ -1102,9 +904,6 @@ def get_file_icon(file_type: str) -> str:
     return FILE_TYPE_ICONS.get(file_type, "file")
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
-
-
 def _storage_uid(user_id: object) -> tuple[Optional[str], list[str]]:
     """The uid a Storage path may be written under, or a French refusal.
 
@@ -1135,45 +934,11 @@ def _prepare_document_record(
     generated_from_invoice: Optional[dict] = None,
     from_admin_receipt: Optional[dict] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Build the Firestore record + storage path shared by the two
-    ingestion paths (through-app stream and GCS-side copy).
+    """Build and validate the Firestore document record and Storage path.
 
-    Validates the metadata (folder, category) and sanitizes the filename
-    used in the Storage path — the raw client name is kept ONLY in
-    original_filename/display_name (display purposes). The uid segment is
-    validated here too, where the path is built, whoever computed it: the
-    two public callers check it first as well, to refuse before any I/O.
-
-    *metadata* is read through a WHITELIST (``_RECORD_METADATA_KEYS``) and
-    refused rather than mangled; everything else a record carries is set
-    here or by an explicit keyword:
-
-    * ``document_id`` — a RESERVED id (a canonical UUIDv4, refused
-      otherwise), so a retried ingestion lands on the same record instead
-      of minting a second one. ``None`` mints a fresh one.
-    * ``category_source`` — who posed the category: « juriste » (a form,
-      a template's own category) or « mcp » (Claude — shown « présumée »).
-    * ``portail`` — the three ``portail_*`` provenance fields of a document
-      versed from Réception.
-    * ``analyse_seed`` — the PROTECTION a copy inherits from its source
-      (:func:`protection_seed`, lot 2A T8): stored as the record's
-      ``analyse`` cache, never a qualification (no sub-nature — the
-      category stays the caller's). Refused unless it is exactly that shape.
-    * ``lawyer_set_category`` — D18: the lawyer CHOSE this category (an
-      upload form moved off its default, a copy of his choice). Stored as
-      the marker :func:`category_set_by_lawyer` reads; never True beside a
-      source other than « juriste ».
-    * ``generated_from_invoice`` — ``{"invoice_id", "fingerprint"}``: the
-      invoice a generated note d'honoraires renders and the SHA-256 of what
-      it printed (``services.note_honoraires``, lot 3a), stored as
-      ``source_invoice_id`` / ``generation_fingerprint`` and read back by
-      :func:`find_generated_for_invoice`. Absent on every other record.
-    * ``from_admin_receipt`` — ``{"transaction_id", "md5"}``: the
-      administration dépense whose pièce justificative this document COPIES
-      and the MD5 of the receipt copied (``services.pieces_justificatives``,
-      2026-09-30), stored as ``source_admin_transaction_id`` /
-      ``source_receipt_md5`` and read back by :func:`find_receipt_copies`.
-      Absent on every other record.
+    Validates whitelisted *metadata*, storage *user_id*, optional reserved
+    UUIDv4 *document_id*, and provenance keywords (``portail``,
+    ``analyse_seed``, ``generated_from_invoice``, ``from_admin_receipt``).
     """
     uid, uid_errors = _storage_uid(user_id)
     if uid_errors:
@@ -1268,91 +1033,14 @@ def ingest_blob_as_document(
     lawyer_set_category: bool = False,
     from_admin_receipt: Optional[dict] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Ingest an EXISTING GCS object as a document via a server-side copy.
+    """Ingest an existing GCS object via server-side rewrite and create its record.
 
-    The bytes never transit the application — App Engine Standard caps any
-    request AND response at 32 MB (both directions burned us): validation reads only the blob's metadata and a
-    512-byte ranged probe, and the copy is a GCS rewrite. Serves the
-    Réception versement (source in the quarantine bucket) and the
-    direct-to-GCS upload form (source under staging/ in the canonical
-    bucket). The CALLER must have reload()ed *source_blob* (its .size is
-    what the size policy is enforced on) and owns the source's cleanup.
-
-    ``document_id`` (keyword) RESERVES the record's id — a canonical
-    UUIDv4, refused otherwise. The upload form passes the id segment of its
-    staging path, so two finalizations of one upload (a double click, a
-    retried request whose answer was lost) land on ONE document. What makes
-    that safe is structural, never a pre-read someone can race:
-
-    * the copy is written with ``if_generation_match=0`` — it can only
-      CREATE the destination object. A 412 means another call already wrote
-      it: this call then answers that call's committed record, adopts the
-      object (same size, same checksum as the source) or refuses — it
-      never overwrites it and never deletes it. An occupant whose metadata
-      cannot be reloaded is never « another file » (``_INGEST_OCCUPIED``, a
-      refusal of the content, on which the connector DISCARDS the upload):
-      this call wrote nothing, and the answer is the retryable
-      ``_INGEST_FAILED``;
-    * the record is written with ``create()`` — ``AlreadyExists`` means
-      another call committed it: the existing record is returned when it is
-      the same document (same dossier, same size), refused otherwise. On a
-      FRESH id (no ``document_id``) only this call holds the id, so
-      ``AlreadyExists`` is its OWN ``create()``, retried by the client after
-      a first attempt that LANDED with its answer lost: the record is filed
-      and is the answer, with no read (the premise of
-      ``concurrency.settle_failed_create``);
-    * a failure that can leave a record behind — the ``create()`` raised;
-      on a reserved id, the copy or its patch failed (a concurrent
-      finalization may have adopted this very generation and committed) —
-      reads the record ONCE (:func:`_after_failure`), and that read decides
-      both the object's fate and the answer: a record → it is the answer,
-      this call's copy deleted only when the record names another path; no
-      record → this call's own generation deleted and nothing was filed
-      (``_INGEST_FAILED``, true then); the read failing too → the outcome is
-      UNKNOWN: every object KEPT and the answer
-      ``concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR`` — never « réessayez »,
-      which every caller used to answer with a second document (the
-      « incertain » lot, 2026-11-06). A delete only ever takes the
-      generation this call wrote. The old rollback deleted the canonical
-      path blindly — with a reserved id that path can belong to a call that
-      already committed, whose document would have lost its bytes in
-      silence.
-
-    Declared exceptions (« A failed read never passes for absence »,
-    « Honest outcomes »):
-
-    * an UNKNOWN outcome keeps this call's copy under the canonical prefix
-      even when the commit did not in fact land — no lifecycle rule reaches
-      that prefix, and an automatic delete could take a filed document's
-      bytes. The ERROR « document ingest: filing uncertain »
-      (``document_id``, ``dossier_id``, no traceback) names it for an erase
-      by hand once the store answers (OBSERVABILITY.md);
-    * the reserved pre-read below (a replay whose first attempt finished)
-      still REFUSES with the retryable ``_INGEST_FAILED`` when it cannot
-      read the record: it precedes every write of this call, so it adds no
-      uncertainty of its own. Its callers have just read the id strictly
-      (the connector's ``_already_filed``, the receipt copy's
-      ``find_receipt_copies``), or have no predecessor (the upload page's
-      first finalization), whose single re-post keeps « incertain »
-      whatever it is answered.
-
-    ``analyse_seed`` (keyword, lot 2A T8) — a copy's inherited protection
-    (:func:`copy_document`): the record carries it as its ``analyse`` cache,
-    and its write-once journal entry (``analyses/{analyse_id}``) is written
-    in the SAME commit as the record — a copy of a protected document never
-    exists, even for an instant, without the level it inherits.
-
-    ``from_admin_receipt`` (keyword, 2026-09-30) — ``{"transaction_id",
-    "md5"}``: a COPY of an administration dépense's pièce justificative
-    (``services/pieces_justificatives``), stored as
-    ``source_admin_transaction_id`` / ``source_receipt_md5`` exactly as
-    :func:`upload_document` stores a note d'honoraires' invoice link. The
-    source is the FIRM-level receipt; it is only read.
-
-    Every path that RETURNS a record notes the commit
-    (``provenance.note_commit``): the record exists, so a failure after it
-    in the caller is « ENREGISTRÉE — NE PAS RÉESSAYER », never a refusal a
-    retry would answer with a second document.
+    Validates blob size metadata and 512-byte ranged sniff probe so bytes never
+    transit the App Engine 32 MB request/response limit. Uses ``if_generation_match=0``
+    and ``create()`` (with optional reserved UUIDv4 ``document_id``) so retries
+    adopt/settle the exact committed record rather than creating duplicates or
+    deleting another attempt's object; uncertain outcomes keep all objects and
+    return :data:`concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR`.
     """
     _, uid_errors = _storage_uid(user_id)
     if uid_errors:
@@ -1472,11 +1160,8 @@ def ingest_blob_as_document(
             # it, so this call's own generation goes and nothing was filed.
             _delete_own_object(storage_path, created_generation)
             return None, [_INGEST_FAILED]
-        # A concurrent finalization may have ADOPTED this very generation
-        # (its rewrite answered 412, the bytes were the same) and committed
-        # its record before this call's patch failed — or consumed the
-        # staging object and committed while this call's rewrite ran: ONE
-        # read decides both the object's fate and the answer.
+        # Another finalization may have adopted this generation (412) or consumed
+        # staging concurrently: settle object fate via one document read.
         return _after_failure(ref, dossier_id, size, storage_path,
                               created_generation)
 
@@ -1484,9 +1169,7 @@ def ingest_blob_as_document(
         if analyse_seed is None:
             ref.create(merged)
         else:
-            # The record and its seed's journal entry: ONE commit (a batch's
-            # create() carries the same « must not exist » precondition, and
-            # answers AlreadyExists the same way).
+            # Record and seed analysis commit together under create() precondition.
             batch = db.batch()
             batch.create(ref, merged)
             batch.set(
@@ -1497,11 +1180,8 @@ def ingest_blob_as_document(
             batch.commit()
     except AlreadyExists:
         if not reserved:
-            # A fresh uuid4 only this call holds: the record is this call's
-            # OWN create(), which the client retried after a first attempt
-            # that LANDED with its answer lost — `merged` is what is stored,
-            # the answer, with no read (an unreadable record here used to
-            # answer « réessayez » over a filed document).
+            # Fresh uuid4 only this call holds: AlreadyExists means a prior
+            # attempt of this call landed, so return merged without re-reading.
             return _noted((merged, []))
         # Another finalization of this upload committed this id (or this
         # call's own retried create did). Its record is the answer when it
@@ -1555,18 +1235,9 @@ def _noted(result: tuple[Optional[dict], list[str]]) -> tuple[Optional[dict], li
 
 _INGEST_FAILED = "Erreur lors du versement. Veuillez réessayer."
 _INGEST_READ_FAILED = "Lecture du fichier source impossible. Réessayez."
-# The refusals of `ingest_blob_as_document` that say « the store failed,
-# nothing was filed, the SAME call may succeed » — as opposed to a refusal
-# of the content itself (its type, its size, its metadata, an id already
-# taken). The connector's upload ticket keeps its bytes for a retry on the
-# former and consumes them on the latter (lot 2A, T9): consuming 200 MB on a
-# store blip would cost the caller the whole upload. Since the « incertain »
-# lot (2026-11-06) `_INGEST_FAILED` is answered only when nothing was filed —
-# the record READ absent, or no create() sent for a fresh id. A filing whose
-# record could not be read back answers `concurrency.
-# WRITE_OUTCOME_UNCERTAIN_ERROR` instead, deliberately NOT a member here: it
-# is neither a retry (the document MAY be filed — a retry would file it
-# twice) nor a refusal of the content (its bytes must not be discarded).
+# Retryable storage/read errors preserve the upload ticket bytes for retry;
+# content refusals and CONCURRENCY UNCERTAIN errors are excluded so uploads
+# cannot duplicate or consume 200 MB on transient store blips.
 RETRYABLE_INGEST_ERRORS = (_INGEST_FAILED, _INGEST_READ_FAILED)
 _INGEST_OCCUPIED = (
     "Un autre fichier occupe déjà l'emplacement de ce document : rien n'a "
@@ -1709,40 +1380,23 @@ def upload_document(
     category_source: str = "juriste",
     generated_from_invoice: Optional[dict] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Upload a file to Firebase Storage and create a Firestore record.
+    """Upload a file to Firebase Storage and create a Firestore document record.
 
-    Returns (doc, errors). *metadata* is whitelisted and refused rather
-    than mangled (see ``_prepare_document_record``); ``category_source``
-    says who chose the category — « juriste » for the application's own
-    generators (the template's category), « mcp » when Claude chose it;
-    ``generated_from_invoice`` links a generated note d'honoraires to its
-    invoice (see ``_prepare_document_record``).
-
-    A record ``create()`` that RAISED is settled by ONE read of the fresh
-    id: a record there is this call's own commit, landed with its answer
-    lost — the answer; none → the file is deleted and « réessayez » is true;
-    the read failing too → UNKNOWN: the file is KEPT and the answer is
-    ``concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR`` (logged « document ingest:
-    filing uncertain »), which ``services.gabarits.save_generated`` raises
-    as ``save_uncertain`` — never « réessayez », which the connector's
-    same-key retry answered with a second generated document. A retried
-    create answered ``AlreadyExists`` is this call's own landed commit.
+    Settles ``create()`` errors by reading back the fresh UUID so uncertain
+    writes never delete a landed file or invite duplicate retries.
     """
     _, uid_errors = _storage_uid(user_id)
     if uid_errors:
         return None, uid_errors
-    # Validate file
     file_errors = _validate_file(filename, file_size)
     if file_errors:
         return None, file_errors
 
-    # Extension (already validated against ALLOWED_EXTENSIONS above)
     ext = ""
     if "." in filename:
         ext = "." + filename.rsplit(".", 1)[1].lower()
 
-    # Detect MIME type from the file content (magic bytes) — never trust
-    # the client-supplied filename for the stored/served content type.
+    # Sniff MIME from magic bytes; never trust client filename for stored Content-Type.
     content_type = _sniff_content_type(file_stream, ext)
     if not content_type or content_type not in ALLOWED_MIME_TYPES:
         return None, [
@@ -1763,39 +1417,27 @@ def upload_document(
     storage_path = merged["storage_path"]
     document_id = merged["id"]
 
-    # Upload to Firebase Storage
-    # (Log only the document ID + exception type — the storage path and
-    # filename embed client names and must not reach the logs.)
+    # Log only document ID and exception type; paths/filenames contain client names.
     try:
         bucket = storage.bucket()
         blob = bucket.blob(storage_path)
         if content_type in _ATTACHMENT_ONLY_TYPES:
-            # Belt and braces: any signed URL WITHOUT a response-disposition
-            # override still serves these as a download, never inline.
+            # Force download even when signed without a Content-Disposition override.
             blob.content_disposition = "attachment"
         blob.upload_from_file(file_stream, content_type=content_type)
     except Exception as exc:
         logger.warning("upload_document failed for document %s: %s", document_id, type(exc).__name__)
         return None, ["Erreur lors du téléversement. Veuillez réessayer."]
 
-    # Save metadata to Firestore — create(): a fresh id can only be CREATED.
     ref = db.collection(COLLECTION).document(document_id)
     try:
         ref.create(merged)
     except AlreadyExists:
-        # The id is fresh, so a record holding it can only be THIS call's:
-        # the client retries a commit on ServiceUnavailable, and a retried
-        # create() answers AlreadyExists once the first attempt LANDED
-        # (revue de T1: with the old set() the retry simply rewrote the same
-        # record). `merged` is what is stored — the answer, its file kept.
+        # Fresh UUID: AlreadyExists means an earlier attempt landed before a client retry.
         return _noted((merged, []))
     except Exception as exc:
         logger.warning("upload_document failed for document %s: %s", document_id, type(exc).__name__)
-        # An error on a write does not prove it did not land: ONE read of
-        # the fresh id settles it, and decides the file's fate. Deleting the
-        # file under a committed record would leave a document without its
-        # bytes; answering « réessayez » over an unreadable one would file a
-        # second document on the retry.
+        # Re-read fresh ID so a landed commit retains its Storage object.
         outcome, stored = _settle_ingested(ref)
         if outcome == concurrency.WRITE_LANDED:
             return _noted(_same_ingested(stored, dossier_id, file_size))
@@ -1809,15 +1451,7 @@ def upload_document(
 
 
 def get_document_strict(document_id: str) -> Optional[dict]:
-    """Fetch a single document by ID; a read failure PROPAGATES.
-
-    ``None`` means the store answered « no such document » (or the id could
-    not name one, :func:`is_addressable_id`) — never « the read failed ». For
-    a caller about to WRITE on the strength of the answer (the connector's
-    edits), for which « introuvable » on a transient error would send the
-    caller hunting for an id that was right all along. Read-migrated like
-    :func:`get_document`.
-    """
+    """Fetch a document by ID; returns ``None`` if absent or non-addressable, propagates read errors."""
     if not is_addressable_id(document_id):
         return None
     doc = db.collection(COLLECTION).document(document_id).get()
@@ -1827,12 +1461,7 @@ def get_document_strict(document_id: str) -> Optional[dict]:
 
 
 def get_document(document_id: str) -> Optional[dict]:
-    """Fetch a single document metadata by ID.
-
-    An id that cannot name one document (:func:`is_addressable_id`) is an
-    absence, never read (review of T7): a slashed id reached a record
-    DEEPER in the tree, and the connector's ``get_document_text`` answered
-    ``found: true`` for an entry of a document's analysis journal."""
+    """Fetch document metadata by ID (rejects non-addressable IDs so subcollections cannot match)."""
     if not is_addressable_id(document_id):
         return None
     try:
@@ -1845,14 +1474,7 @@ def get_document(document_id: str) -> Optional[dict]:
 
 
 def find_generated_for_invoice(invoice_id: str) -> list[dict]:
-    """The documents generated from *invoice_id* — its notes d'honoraires
-    (``source_invoice_id``, lot 3a) —, newest first. A read failure
-    PROPAGATES: the caller decides whether to FILE a new note on the
-    answer, and « none » on a transient error is a duplicate.
-
-    A single-field equality, served by the automatic index. Only notes
-    generated since lot 3a carry the field; an older one is not found.
-    """
+    """Return documents generated from *invoice_id*, newest first; propagates read errors."""
     if not is_addressable_id(invoice_id):
         return []
     rows = [
@@ -1869,15 +1491,7 @@ def find_generated_for_invoice(invoice_id: str) -> list[dict]:
 
 
 def find_receipt_copies(transaction_id: str) -> list[dict]:
-    """The documents that COPY the pièce justificative of the administration
-    entry *transaction_id* (``source_admin_transaction_id``, 2026-09-30) —,
-    newest first. A read failure PROPAGATES: the caller decides whether to
-    FILE a copy on the answer, and « none » on a transient error is a
-    duplicate. A display caller catches it itself.
-
-    A single-field equality, served by the automatic index — the
-    :func:`find_generated_for_invoice` shape.
-    """
+    """Return documents copying admin-ledger receipt *transaction_id*, newest first; fails closed."""
     if not is_addressable_id(transaction_id):
         return []
     rows = [
@@ -1987,16 +1601,13 @@ def list_documents(
                     filtered.append(d)
             results = filtered
         elif folder_id is not _UNSET:
-            # Filter by folder (only when not searching)
             results = [d for d in results if d.get("folder_id") == folder_id]
 
-        # Sort
         if sort_by == "name":
             results.sort(key=lambda d: (d.get("display_name") or "").lower())
         elif sort_by == "size":
             results.sort(key=lambda d: d.get("file_size", 0), reverse=True)
         else:
-            # Default: by date, newest first
             results.sort(
                 key=lambda d: d.get("created_at") or datetime.min.replace(tzinfo=timezone.utc),
                 reverse=True,
@@ -2007,33 +1618,8 @@ def list_documents(
         return []
 
 
-# ── The cross-dossier list, one page at a time (2026-11-12) ────────────────
-#
-# The Documents landing (no dossier chosen — the Bibliothèque tab) used
-# :func:`list_documents`: every document of the firm streamed and sorted in
-# Python to show fifteen (p50 4.2 s on 2026-11-11, 2,267 documents). These
-# readers read the page shown, newest first, from Firestore's own order.
-# :func:`list_documents` stays as it is for the connector, the zip builder
-# and the dossier tab — and for this list's search box and its name / size
-# sorts, which keep the whole read (Python-side filter and sort; rare: none
-# was used in the 26 days measured).
-
-
 def _landing_query(category: Optional[str] = None) -> "firestore.Query":
-    """Every document, newest first: ``(created_at DESC, __name__ DESC)``,
-    optionally one STORED category (a legacy key surfaces under its live
-    one only once migrated — :func:`list_documents`' rule).
-
-    ONE builder shared by :func:`list_documents_page` and
-    :func:`count_documents_page`, so the page read and its total ride the
-    same index. Unfiltered, the order is served by Firestore's automatic
-    single-field index on ``created_at`` (the document name is its
-    tiebreak, in the same direction); a category needs the composite
-    ``(category ASC, created_at DESC)`` of ``firestore.indexes.json``,
-    deployed BEFORE this code (Change Impact item 7). The tiebreak is the
-    document NAME, never the stored ``id`` field: every document has a
-    name, and an order excludes a document that lacks the ordered field.
-    """
+    """Return ordered cross-dossier query ``(created_at DESC, __name__ DESC)`` for pagination and count."""
     query = db.collection(COLLECTION)
     if category and category in VALID_CATEGORIES:
         query = query.where(filter=FieldFilter("category", "==", category))
@@ -2043,14 +1629,7 @@ def _landing_query(category: Optional[str] = None) -> "firestore.Query":
 
 
 def count_documents_page(category: Optional[str] = None) -> Optional[int]:
-    """Documents in the ordered set, or None when the count could not be
-    read — NEVER 0 (« Page 7 / 0 » is a confident lie).
-
-    Runs on the SAME query object as the page read, order_by included, so
-    the same index serves both. Fails OPEN beside a page read that fails
-    CLOSED (the ``trust.count_journal_page`` asymmetry): a lost total costs
-    the « Fin » and « ±10 » controls, never a row.
-    """
+    """Return ordered document count, or ``None`` on error (never ``0``; fails open for pager controls)."""
     try:
         values = aggregation_values(
             _landing_query(category).count(alias="n").get())
@@ -2063,17 +1642,7 @@ def count_documents_page(category: Optional[str] = None) -> Optional[int]:
 
 
 def count_documents_unordered(category: Optional[str] = None) -> Optional[int]:
-    """The same set WITHOUT the order — the landing's completeness check.
-
-    An order excludes a document that lacks ``created_at``. Every writer of
-    this model stamps it at creation (``provenance.stamp_create``) and no
-    update removes it, so only a write made outside the model can leave a
-    record without one — and the list must then SAY that documents are
-    missing from it rather than lose them in silence (CLAUDE.md « Nor does
-    a capped read pass for complete »). The page compares this count with
-    :func:`count_documents_page`. None on failure: the check then shows
-    nothing, as the page read beside it fails on the same outage.
-    """
+    """Return unordered count (or ``None`` on error) to detect docs missing ``created_at``."""
     try:
         query = db.collection(COLLECTION)
         if category and category in VALID_CATEGORIES:
@@ -2094,39 +1663,15 @@ def list_documents_page(
     cursor: Optional[str] = None,
     offset: int = 0,
 ) -> tuple[list[dict], Optional[str]]:
-    """One page of every document, newest first — STRICT.
-
-    Returns ``(rows, next_cursor)``; ``next_cursor`` is None on the last
-    page, and a malformed cursor reads page 1. Reads ``limit + 1`` documents
-    (the extra one says whether a next page exists) instead of the whole
-    collection.
-
-    Fails CLOSED: a read error — an outage, or the category's composite
-    index missing or still building (FAILED_PRECONDITION) — PROPAGATES, and
-    the route says in French that the list could not be read. The fail-open
-    :func:`list_documents` answered ``[]`` there, which the page rendered as
-    « Aucun document pour le moment » (CLAUDE.md « A failed read never
-    passes for absence »).
-
-    Each row's ``id`` is the document's own name, whatever a stored ``id``
-    says, and the read-time category migration applies.
-    """
-    # Before any read: naming the position twice is a programming error, and
-    # it must surface rather than read some page.
+    """Return one page of documents newest first (fails closed on read error)."""
     if offset and cursor:
         raise ValueError("cursor et offset s'excluent — chacun nomme une position")
     query = _landing_query(category)
     if offset:
-        # An ABSOLUTE page read, for a « Fin » / « ±N » leap: same order,
-        # same index. offset() bills every skipped document, which is why
-        # the route clamps the page against the total first.
         query = query.offset(offset)
     else:
         values = decode_cursor(cursor)
-        # [created_at, document name] — the order's two keys, in order. A
-        # token that does not decode to that shape, or whose name no
-        # document can carry (the client turns the str into a reference, so
-        # a slash would name a deeper path), reads page 1, never an error.
+        # Cursor carries [created_at, __name__]; validate __name__ as an addressable doc ID.
         if (values and len(values) == 2 and isinstance(values[1], str)
                 and is_addressable_id(values[1])):
             query = query.start_after(
@@ -2199,62 +1744,11 @@ def update_metadata(
     source: Optional[str] = None,
     folder_id: object = _UNSET,
 ) -> tuple[Optional[dict], list[str], bool]:
-    """Update document metadata — a partial, transactional write.
+    """Update document metadata (and optionally ``folder_id``) in a partial transaction.
 
-    Returns ``(doc, errors, changed)``: the third member says whether
-    anything was written (the ``set_time_entry_phase`` deviation from the
-    CRUD pair) — a save that changes nothing writes nothing at all, no
-    ``updated_at`` churn and no new etag.
-
-    Rewritten in lot 2A (T1, 2026-09-27). It used to read the document,
-    merge ``{**existing, **data}`` and ``set()`` the WHOLE document. Four
-    defects followed:
-
-    * a concurrent write landing between the read and the ``set()`` — an
-      analysis the connector recorded, a folder move — was reverted by it;
-      now the read, the checks and the write share ONE transaction, and
-      only the CHANGED keys are written (``update()``), so a write to any
-      other field survives by construction;
-    * every save stamped ``category_source = « juriste »`` because the
-      edit form always posts ``category``: an innocuous tag edit silently
-      turned a PRESUMED category into the lawyer's determination. The
-      provenance now moves only when the category VALUE changes;
-    * a malformed ``document_date`` ERASED the stored date; it is refused;
-    * over-long values and ``<…>`` runs were truncated or deleted by
-      ``sanitize``; they are refused with a French message.
-
-    ``expected_etag`` (keyword-only): the write commits only if the stored
-    etag is still that one (``models.concurrency`` — checked on the
-    transactional read, before any validation); a stale one returns
-    ``[STALE_ETAG_ERROR]`` and writes nothing. ``None`` asserts nothing
-    about the version — but the write stays transactional and partial.
-
-    ``source`` (keyword-only) — who poses a changed category: « juriste »
-    or « mcp » (D15: Claude's category is PRESUMED, shown « présumée » with
-    a « Confirmer » button). ``None`` derives it from the writer, and the
-    connector is always « mcp » (:func:`_resolve_category_source`). A
-    category change posed by « mcp » is REFUSED (D18) on a category the
-    lawyer chose or confirmed (:func:`category_set_by_lawyer`,
-    ``MCP_CATEGORY_ON_LAWYERS``) — judged FIRST, since an analysis would
-    keep such a category too (D25) — and on any other analysed document,
-    whose category derives from its analysis (``MCP_CATEGORY_ON_ANALYSED``).
-    A category change stamps the marker: True under « juriste » (the web
-    edit form), False under « mcp ».
-
-    Values are validated only where they CHANGE: a legacy value the form
-    posts back untouched is not a new write, and must not block the save of
-    another field. The returned document carries the NEW etag: a caller
-    chaining ``update_analyse`` on the same save passes that one.
-
-    ``folder_id`` (keyword-only, lot 2A T7) — ALSO move the document, in the
-    SAME transaction: ``None`` or ``""`` is the dossier root, a string a
-    folder of the document's OWN dossier (read through the transaction —
-    :func:`_check_target_folder`). Omitted, the folder is left alone. It is
-    a keyword and never a key of *data* on purpose: the web edit form's
-    *data* cannot move a document (a ``folder_id`` in it is ignored like any
-    key outside the whitelist), and a caller that renames AND refiles in one
-    call gets one etag check and one commit — never a metadata write that
-    lands while the move that was to follow it is refused.
+    Returns ``(doc, errors, changed)``; no-ops when nothing changed. Refuses
+    malformed values or anything ``sanitize`` alters, enforces ``expected_etag``,
+    and blocks ``mcp`` category changes over lawyer-chosen or analysed categories.
     """
     if not is_addressable_id(document_id):
         return None, ["Document introuvable."], False
@@ -2272,8 +1766,6 @@ def update_metadata(
 
     @firestore.transactional
     def _apply(transaction) -> tuple[dict, bool]:
-        # The read comes FIRST (the real client refuses a transactional read
-        # after a staged write), and every check below reads THIS snapshot.
         snap = ref.get(transaction=transaction)
         if not snap.exists:
             raise _Refused(["Document introuvable."])
@@ -2285,20 +1777,12 @@ def update_metadata(
         if value_errors:
             raise _Refused(value_errors)
         if moving and (existing.get("folder_id") or None) != target:
-            # A read, still before any staged write.
             _check_target_folder(
                 transaction, existing.get("dossier_id") or "", target)
             changes["folder_id"] = target
         if "category" in changes:
             if source == "mcp" and category_set_by_lawyer(existing):
-                # D18 — judged on THIS transactional read: a lawyer's
-                # choice landing between the connector's read and its
-                # commit aborts the commit, and the re-run refuses.
-                # Judged BEFORE the analysis rule (D25): on an analysed
-                # document whose category is his, a new analysis would
-                # keep it too — the only remedy is to tell him, and
-                # MCP_CATEGORY_ON_ANALYSED would send the caller to an
-                # analysis that cannot change it.
+                # Judge lawyer ownership before analysis derivation so MCP tells the lawyer directly.
                 raise _Refused([MCP_CATEGORY_ON_LAWYERS])
             if source == "mcp" and has_analysis(existing):
                 raise _Refused([MCP_CATEGORY_ON_ANALYSED])
@@ -2388,17 +1872,7 @@ def set_document_hearing(
 def confirmer_categorie(
     document_id: str, par: str, *, expected_etag: Optional[str] = None
 ) -> tuple[Optional[dict], list[str]]:
-    """The lawyer confirms a category Claude posed (D15) — the ONLY path
-    turning « mcp » (présumée) into « juriste ». Web-only, like
-    :func:`confirmer_analyse`; a source sweep pins its single caller.
-
-    Confirming says « I read THIS version »: ``expected_etag`` is the etag
-    of the page the button was on (``None`` for a page rendered before the
-    button carried it — no check). A partial update of the provenance and
-    its stamp, read and written in one transaction; nothing else moves.
-    A category presumed by an ANALYSIS is confirmed with the analysis
-    (:func:`confirmer_analyse`), never here.
-    """
+    """Confirm a presumed ``mcp`` category as ``juriste`` (web-only CAS partial update)."""
     ref = db.collection(COLLECTION).document(document_id)
 
     @firestore.transactional
@@ -2420,8 +1894,6 @@ def confirmer_categorie(
         now = datetime.now(timezone.utc)
         fields = {
             "category_source": "juriste",
-            # D18: from now on the category is the lawyer's — the
-            # connector can no longer replace it.
             "category_set_by_lawyer": True,
             "category_confirmed_by": sanitize(str(par or ""), max_length=200),
             "category_confirmed_at": now,
@@ -2441,9 +1913,6 @@ def confirmer_categorie(
     return doc, []
 
 
-# The refusals of `delete_document`. The web route sends DELETE_NOT_FOUND to
-# the browser (the document is gone either way) and every other one back to
-# the document's page, in its banner.
 DELETE_NOT_FOUND = "Document introuvable."
 DELETE_FILE_FAILED = "Erreur lors de la suppression du fichier. Veuillez réessayer."
 DELETE_FAILED = "Erreur lors de la suppression. Veuillez réessayer."
@@ -2452,41 +1921,12 @@ DELETE_FAILED = "Erreur lors de la suppression. Veuillez réessayer."
 def delete_document(
     document_id: str, *, deleted_out: Optional[dict] = None,
 ) -> tuple[bool, str]:
-    """Delete a document: its file in Storage, then its record. Returns
-    ``(success, error_message)``.
+    """Delete a document (Storage blob first, then Firestore record atomically).
 
-    The read is STRICT (the ``models/task.delete_task`` precedent): a failed
-    read logs « document delete: read failed » and refuses with
-    ``concurrency.READ_UNAVAILABLE_ERROR``, nothing deleted — the fail-open
-    read answered a blip with « Document introuvable. » about a document
-    that was still there. Absent → :data:`DELETE_NOT_FOUND`.
-
-    The file goes first, by a plain ``blob.delete()``: the bucket keeps the
-    non-current copy for 180 days, deliberately for documents. A file
-    already gone (``NotFound``) proceeds, so a record whose file vanished
-    never becomes undeletable; any other failure refuses
-    (:data:`DELETE_FILE_FAILED`), the record untouched.
-
-    The record is then deleted EXACTLY ONCE, in a transaction that reads it
-    (the ``models/piece_identite.delete_proof`` precedent): absent by then —
-    another call deleted it — → :data:`DELETE_NOT_FOUND`, never a second
-    success, so two concurrent deletions leave one audit row. A transaction
-    that RAISED is settled by re-reading the record, since a commit's answer
-    can be lost after it landed: gone after this call staged the delete → a
-    success (the « document delete failed » ERROR then rides beside it);
-    gone while nothing was staged → :data:`DELETE_NOT_FOUND`; still there →
-    :data:`DELETE_FAILED`; unreadable → :data:`DELETE_FAILED` and the
-    WARNING « delete_document: outcome unreadable for %s: %s ». A record
-    left behind its deleted file is completed by the next « Supprimer »
-    (the file then answers ``NotFound``).
-
-    ``deleted_out`` (keyword-only, the ``delete_task`` precedent): on
-    success, receives the record this call deleted, as its transaction read
-    it. A caller takes its audit row from HERE, never from its own earlier
-    read — a fail-open one in the web route, whose blip journaled a deletion
-    with no dossier and no title. Logs carry ids and exception classes only:
-    a Storage error's text names the object, whose last segment is the
-    client's file name.
+    Fails closed on read error, deletes the record exactly once inside a
+    transaction, settles uncertain commit errors by re-reading, and writes the
+    deleted snapshot into *deleted_out* for audit logging. Logs carry IDs and
+    exception class names only (Storage errors embed client file paths).
     """
     try:
         existing = get_document_strict(document_id)
@@ -2532,13 +1972,11 @@ def delete_document(
     except _Refused as refusal:
         return False, refusal.errors[0]
     except Exception as exc:
-        # The class, never the traceback (the delete_proof precedent).
+        # Log class name only; Storage/exception text may embed file paths.
         log_unexpected("document delete failed", exc_info=False,
                        document_id=sanitize_log_value(document_id),
                        error_type=type(exc).__name__)
-        # A commit that raised may have landed, its answer lost: the
-        # record's absence says so — but only an attempt that STAGED the
-        # delete can have removed it.
+        # Re-read to settle uncertain delete after commit error.
         try:
             still = ref.get().exists
         except Exception as read_exc:
@@ -2701,18 +2139,11 @@ def get_signed_url(
         return None
 
 
-# ── Archive ZIP d'un dossier de classement (décision 2026-08-13) ─────────
-# L'archive est composée DANS GCS (flux, jamais entière en RAM — App Engine
-# plafonne toute réponse à 32 Mo) puis remise par URL signé V4. ZIP_STORED :
-# le corpus (PDF/images/ZIP/DOCX) ne se recompresse pas, et DEFLATE sur un
-# cœur F2 transformerait une route I/O en route CPU — le risque SIGKILL du
-# timeout gunicorn de 60 s.
-
-# Les DEUX plafonds sont nécessaires (appliqués sur les métadonnées AVANT
-# tout octet) : au plancher conservateur de ~20 Mo/s, 400 Mo ≈ 21 s ; et à
-# ~100 ms d'initiation GET par fichier, 150 fichiers ≈ 15 s — le pire cas
-# conjoint reste ≈ 38 s sous les 60 s. Le plafond d'octets seul ne protège
-# pas : 4 000 petits fichiers = ~400 s d'initiations.
+# Composed ZIP archive of a dossier folder: streamed in GCS (never buffered in RAM,
+# avoiding App Engine 32 MiB response limits) and delivered via V4 signed URL using
+# ZIP_STORED (avoids DEFLATE CPU timeouts on Gunicorn 60 s workers).
+# Both caps apply upfront via metadata: ~400 MiB transfer + ~150 GCS reads remain
+# safely under the 60 s worker deadline.
 MAX_ZIP_TOTAL_BYTES = 400 * 1024 * 1024
 MAX_ZIP_FILES = 150
 _ZIP_CHUNK = 8 * 1024 * 1024   # multiple obligatoire de 256 Kio (BlobWriter)
@@ -2927,9 +2358,6 @@ def build_folder_zip_url(
         ]
 
 
-# ── Move ─────────────────────────────────────────────────────────────────
-
-
 def move_document(
     dossier_id: str,
     document_id: str,
@@ -2937,20 +2365,7 @@ def move_document(
     *,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], bool]:
-    """Move a document to a different folder. Returns ``(doc, errors, changed)``.
-
-    Lot 2A (T1, 2026-09-27): a partial ``update()`` of ``folder_id`` and its
-    stamp, read and written in ONE transaction — the document AND the
-    target folder are read through it. It used to ``set()`` the whole
-    document from a copy read beforehand, so an analysis recorded or a
-    metadata edit saved in between was silently reverted by the move. A move
-    to the folder the document is already in writes NOTHING (it used to
-    mint a fresh etag, turning every open edit tab stale for no change).
-
-    ``expected_etag`` (keyword-only): see ``models.concurrency``; ``None``
-    asserts nothing about the version (a move cannot lose another field's
-    edit any more — it writes one key).
-    """
+    """Move a document to *target_folder_id* via partial CAS transaction; no-ops if unchanged."""
     target = target_folder_id or None
     if not is_addressable_id(document_id):
         return None, ["Document introuvable."], False
@@ -3003,32 +2418,10 @@ def move_documents_bulk(
     document_ids: list[str],
     target_folder_id: Optional[str],
 ) -> tuple[list[dict], list[str]]:
-    """Move documents of ONE dossier into one folder — every row read, and
-    every move written, in ONE transaction.
+    """Move up to :data:`MOVE_BULK_MAX` documents of *dossier_id* into one folder atomically.
 
-    Returns ``(rows, errors)``. *errors* non-empty refuses the WHOLE call and
-    nothing is written: an unknown target folder, more than
-    :data:`MOVE_BULK_MAX` ids, an id named twice, a store that cannot be
-    read, a commit that failed. Otherwise *rows* holds one row per requested
-    id, IN REQUEST ORDER: ``{"id", "outcome", "reason",
-    "previous_folder_id", "doc"}`` — ``outcome`` ∈ ``moved`` / ``unchanged``
-    (already filed there: nothing written for it) / ``refused`` (no such
-    document, or a document of another dossier — ``reason`` says which,
-    in French, without the id), ``doc`` the document as stored AFTER the
-    call (``None`` on a refused row).
-
-    Rewritten in lot 2A (T7, 2026-09-27) before the connector reached it.
-    The old body read each document OUTSIDE any transaction through the
-    fail-OPEN :func:`get_document` — a read error reported as « introuvable »
-    while the other rows moved —, rewrote rows already in the target (a new
-    etag for nothing), checked the target folder once, beforehand, so a
-    folder deleted before the commit left documents under a dead
-    ``folder_id`` (in no folder, at no root), and answered with loose
-    strings. Now: the target folder and every document are read through the
-    transaction (a concurrent write to any of them aborts the commit, and
-    the real client re-runs the body on fresh data — a move never reverts
-    another write, it writes ``folder_id`` and its stamp only), a read error
-    refuses everything, and the moved rows commit together or not at all.
+    Reads the target folder and every document inside one transaction (fails
+    closed); leaves already-filed rows untouched without churning etags.
     """
     ids = [str(i) for i in (document_ids or [])]
     if len(ids) > MOVE_BULK_MAX:
@@ -3096,9 +2489,6 @@ def move_documents_bulk(
     return rows, []
 
 
-# ── Summary ──────────────────────────────────────────────────────────────
-
-
 def get_document_summary(dossier_id: str) -> dict:
     """Return summary stats for a dossier's documents."""
     docs = list_documents(dossier_id=dossier_id)
@@ -3111,54 +2501,17 @@ def get_document_summary(dossier_id: str) -> dict:
     }
 
 
-# ── Analyse documentaire (SPEC Phase K, §8) ──────────────────────────────
-#
-# La couche PURE existe déjà et fait foi : `utils/analyse_taxonomies` (le
-# vocabulaire fermé) et `utils/analyse_protection` (les dérivations, dont la
-# règle §6.3 d'échec vers le haut). Ce module ne DÉCIDE rien — il compose ces
-# deux-là, écrit le cache et appose au journal.
-#
-# ⚠ ÉCART ASSUMÉ avec la §5.3, décision du praticien du 2026-08-27 : l'analyse
-# écrit DIRECTEMENT dans `category`, là où la spec l'interdisait absolument et
-# réservait un geste « adopter la nature ». Trois choses rendent l'écart
-# tenable, et les retirer le rouvre :
-#
-#   1. La catégorie n'est JAMAIS choisie par le modèle. Il fournit une
-#      `sous_nature` — un code d'une table fermée — et `nature_of()` en dérive
-#      la catégorie. Une catégorie inventée est structurellement impossible.
-#   2. `category_source` porte la provenance, et c'est elle qui fait paraître
-#      la mention « présumé » à l'écran et dans la sortie MCP — les exigences
-#      2 et 3 de la §7, servies sans le second clic.
-#   3. Le journal garde `categorie_precedente` ET sa source. Écraser détruit
-#      la comparaison à deux valeurs dont vivait `divergence_categorie`; la
-#      garder au journal est ce qui laisse la divergence connaissable.
-#   4. (D25, 2026-09-29) L'écrasement s'ARRÊTE devant la catégorie du
-#      juriste — choisie, confirmée, ou confirmée avec une analyse
-#      (`category_set_by_lawyer`). Elle est gardée, et la catégorie dérivée
-#      va dans `categorie_derivee` à côté du drapeau `divergence_categorie` :
-#      les deux valeurs à comparer existent de nouveau, et c'est la fiche du
-#      document qui dit l'écart. Les DEUX confirmations sont distinctes :
-#      celle de la CATÉGORIE (le marqueur, `category_confirmed_by`) survit
-#      au passage ; celle de l'ANALYSE (`confirme`) ne couvre jamais un
-#      passage neuf — il repart présumé, et la confirmation précédente est
-#      consignée (`confirmation_precedente`).
-#
-# Le journal `documents/{id}/analyses/{analyseId}` est WRITE-ONCE. Aucun verbe
-# ne le modifie ni ne l'efface — c'est la doctrine « aucune suppression », et
-# c'est aussi ce qui rend la règle de non-déclassement APPLICABLE : sans
-# historique, on ne peut pas constater qu'un niveau a baissé.
+# Document analysis cache and write-once `analyses` journal (Rule 1 non-downgrade floor).
 
 ANALYSES_SUBCOLLECTION = "analyses"
 
-# « mcp » (D15, lot 2A) : une catégorie posée par Claude HORS analyse —
-# présumée, comme celle d'une analyse, jusqu'à `confirmer_categorie`.
+# "mcp" = presumed category set outside analysis; "analyse" = derived from sous_nature.
 VALID_CATEGORY_SOURCES = ("juriste", "analyse", "mcp")
 VALID_ANALYSE_STATUTS = (
     "en_attente", "en_cours", "prete", "echec", "non_applicable",
 )
 
-# Les champs d'extraction que le modèle fournit, et EUX SEULS. Une liste
-# blanche, jamais `**args` : `record_analyse` écrit un document complet.
+# Model extraction whitelist for record_analyse.
 MOTIF_NON_DECLASSEMENT = (
     "Niveau tenu : une analyse antérieure retenait une protection plus "
     "élevée, et une réanalyse ne déclasse jamais."
@@ -3175,15 +2528,11 @@ _EXTRACTION_FIELDS = (
 
 
 def _confirmation_of(analyse: Optional[dict]) -> Optional[dict]:
-    """``{"par", "le"}`` — who confirmed *analyse* and when — or ``None``
-    when it is not confirmed. PURE.
+    """Return ``{"par", "le"}`` confirmation metadata if confirmed, else ``None``.
 
-    D25, review (2026-09-29): a confirmation covers the run it was given
-    on, never the next. A new entry (a model run, or the lawyer's edit)
-    therefore records the confirmation its PREDECESSOR carried as
-    ``confirmation_precedente`` — in the cache and in the journal — instead
-    of carrying it over: the history stays knowable, and no run ever reads
-    as confirmed by a lawyer who never saw it."""
+    Recorded by subsequent runs in ``confirmation_precedente`` instead of
+    carrying over confirmation onto unreviewed output.
+    """
     analyse = analyse or {}
     if analyse.get("confirme") is not True:
         return None
@@ -3244,53 +2593,23 @@ def _analyse_derivee(
         ),
     )
 
-    # ── La règle de NON-DÉCLASSEMENT (§6.3 règle 2) ────────────────────
-    #
-    # Elle était PROMISE et pas implémentée. `appliquer_regime` ne monte
-    # qu'à l'intérieur d'UN appel : elle ne reçoit rien de l'analyse
-    # antérieure, si bien qu'une réanalyse retenant moins de privilèges
-    # faisait tomber le niveau — mesuré le 2026-08-27, 3 → 1, en silence,
-    # sur un document couvert par le secret professionnel. Pendant ce
-    # temps la description de l'outil MCP, la compétence et CLAUDE.md
-    # affirmaient toutes trois que le code gardait le plus élevé.
-    #
-    # Le sens de l'erreur décide : sous-estimer la protection peut mener à
-    # une divulgation par inadvertance (art. 60.4 du Code des professions),
-    # la surestimer fait perdre du temps. Un chemin AUTOMATIQUE ne descend
-    # donc jamais — il retient l'UNION des privilèges et le plus haut des
-    # deux niveaux, et lève `divergence_protection` pour que l'écart soit
-    # vu plutôt que subi.
-    #
-    # ⚠ La voie de descente existe, et c'est le JURISTE : `update_analyse`
-    # écrit ce qu'il pose, y compris plus bas. Sans elle la règle serait
-    # collante et une sur-protection fautive deviendrait définitive.
+    # Non-downgrade floor (fail-safe against secret professionnel disclosure, art. 60.4 Code des professions):
+    # automated analyses retain the highest level + union of privileges; only update_analyse may lower it.
     precedent = document.get("analyse") or {}
     niveau_avant = precedent.get("niveau_protection")
-    niveau_analyse = niveau          # ce que CE passage a conclu, avant plancher
+    niveau_analyse = niveau
     divergence = False
     if isinstance(niveau_avant, int) and (niveau is None or niveau < niveau_avant):
         divergence = True
         anciens = {
             c for c in (precedent.get("privileges") or []) if c in prot.PRIVILEGES
         }
-        # L'union, pas seulement le niveau : garder un niveau 3 sans le
-        # privilège qui le fonde produirait une carte incohérente, où la
-        # protection ne s'expliquerait par rien.
+        # Union preserves privilege basis matching the retained level.
         retenus = tuple(sorted(set(retenus) | anciens))
         niveau = max(niveau_avant, niveau or 0)
         motifs = tuple(motifs) + (MOTIF_NON_DECLASSEMENT,)
 
-    # ── D25 (2026-09-29) : la catégorie du JURISTE l'emporte ────────────
-    #
-    # D18 refuse déjà qu'une catégorie PRÉSUMÉE remplace celle qu'il a
-    # choisie ou confirmée ; l'analyse, qui écrasait, en était la seule
-    # exception. Elle ne l'est plus : sur une catégorie qu'il tient pour la
-    # sienne (`category_set_by_lawyer`, une analyse confirmée comprise), le
-    # passage GARDE la catégorie stockée et dit ce que sa sous-nature en
-    # aurait dérivé, sur le patron de `divergence_protection` — la valeur
-    # tenue, la valeur que l'analyse concluait, le drapeau de l'écart.
-    # Le modèle ne choisit toujours rien : ce qu'il ne peut plus faire,
-    # c'est défaire le choix de l'avocat.
+    # Preserve lawyer-selected/confirmed category while recording derived category for divergence display.
     categorie_conservee = category_set_by_lawyer(document)
     categorie_stockee = str(document.get("category") or "")
 
@@ -3301,17 +2620,9 @@ def _analyse_derivee(
         "famille": tax.famille_of(sous_nature),
         "privileges": list(retenus),
         "niveau_protection": niveau,
-        # Ce que l'analyse a conclu AVANT le plancher — sans quoi la
-        # divergence serait invérifiable : on verrait un niveau tenu sans
-        # savoir de quoi il a été tenu.
         "niveau_protection_analyse": niveau_analyse,
         "niveau_protection_precedent": niveau_avant,
         "divergence_protection": divergence,
-        # D25 — la catégorie que la sous-nature dérive, TOUJOURS écrite
-        # (égale à la catégorie stockée quand l'analyse la remplace) ;
-        # `categorie_conservee` : cette analyse a laissé en place celle du
-        # juriste ; `divergence_categorie` : et celle-ci diffère de la
-        # dérivée — l'écart que la fiche et le connecteur signalent.
         "categorie_derivee": nature,
         "categorie_conservee": categorie_conservee,
         "divergence_categorie": bool(
@@ -3325,10 +2636,7 @@ def _analyse_derivee(
         "alerte_renonciation_possible": prot.alerte_renonciation_possible(
             nature, retenus
         ),
-        # §7 — jamais vrai par un chemin automatique. Seul
-        # `confirmer_analyse` le lève. Un passage NEUF n'est jamais
-        # confirmé, même quand le précédent l'était (revue de D25) : cette
-        # confirmation couvrait le passage précédent, pas celui-ci.
+        # Automated runs reset `confirme` to False; previous confirmation sits in `confirmation_precedente`.
         "confirme": False,
         "confirme_par": None,
         "confirme_le": None,
@@ -3341,19 +2649,7 @@ def _analyse_derivee(
 
 
 def _category_protection_from(document: dict) -> dict:
-    """The fields that make *document*'s category EXPLICITLY the lawyer's,
-    when it is his ONLY through the confirmation of its current analysis —
-    ``{}`` otherwise (no confirmed analysis, or a category that stays his
-    without it: a marker, a « Confirmer la catégorie », a legacy value).
-    PURE.
-
-    Review of D25 (2026-09-29): a new analysis run resets that confirmation
-    (it covered the previous run), and :func:`category_set_by_lawyer` must
-    keep answering True afterwards. The protection written is the shape
-    :func:`confirmer_analyse` writes — the marker and the « juriste »
-    source — plus ``category_confirmed_by`` / ``category_confirmed_at``
-    taken from the analysis confirmation, unless the category already
-    records a confirmation of its own (never overwritten)."""
+    """Materialize explicit lawyer category protection before a new run resets analysis confirmation."""
     prior = _confirmation_of(document.get("analyse"))
     if prior is None:
         return {}
@@ -3380,60 +2676,12 @@ def record_analyse(
     dossier: Optional[dict] = None,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Enregistre une analyse : le cache, la catégorie dérivée, le journal.
+    """Enregistre une analyse : cache, catégorie dérivée (si non choisie par le juriste) et journal.
 
-    Rend le document mis à jour. Ne CONFIRME jamais rien — voir §7 : un
-    passage neuf repart TOUJOURS présumé (`confirme: false`, cache et
-    journal), même quand l'avocat avait confirmé le précédent — sa
-    confirmation couvrait le passage précédent, pas celui-ci. Elle est
-    consignée (`confirmation_precedente: {par, le}`), jamais reportée.
-    Aucun `bump_ctag` : `documents` n'est pas exposée en DAV.
-
-    D25 (2026-09-29) — la catégorie du juriste l'emporte. Quand la
-    catégorie stockée est la sienne (:func:`category_set_by_lawyer` — qu'il
-    l'ait choisie, confirmée, ou qu'il ait confirmé une analyse), le
-    passage NE TOUCHE PAS à `category` ; ce que la sous-nature aurait dérivé
-    part dans `categorie_derivee`, et `divergence_categorie` dit l'écart.
-    Ailleurs, la règle d'avant : la catégorie dérivée remplace, présumée.
-
-    Les DEUX confirmations sont distinctes (revue de D25, 2026-09-29) :
-    celle de la CATÉGORIE et celle de l'ANALYSE. Remettre la seconde à faux
-    ne doit pas défaire la première : quand la catégorie n'était la sienne
-    QUE par l'analyse confirmée que ce passage remplace (une ancienne
-    « autre » sans marqueur, ou une forme contradictoire), le passage rend
-    d'abord la protection EXPLICITE (:func:`_category_protection_from`) — le
-    marqueur, la source « juriste » (la forme qu'écrit
-    :func:`confirmer_analyse`), et `category_confirmed_by` / `_at` repris de
-    cette confirmation quand la catégorie n'en porte pas déjà. Ailleurs la
-    catégorie, sa provenance et le marqueur ne bougent pas.
-
-    Lot 2A (T1, 2026-09-27) : la lecture, la dérivation et l'écriture sont
-    UNE transaction. Avant, le modèle lisait le document hors transaction
-    puis faisait un `set()` du document ENTIER. Deux défauts en sortaient :
-
-    * une écriture glissée entre les deux — une édition des métadonnées, un
-      déplacement — était annulée par le `set()` ;
-    * deux analyses PARALLÈLES du même document dérivaient chacune de la
-      MÊME lecture périmée : niveau stocké nul, A écrit 3, B écrit 1 en
-      dernier, et le niveau tombait de 3 à 1 SANS divergence — le plancher
-      de non-déclassement contourné par les appels parallèles du
-      connecteur lui-même. Désormais le commit du perdant avorte, et sa
-      reprise dérive de nouveau AU-DESSUS du niveau que le gagnant a posé.
-
-    Le journal (`set()` de l'entrée) et le cache (`update()` des seules
-    clés que l'analyse possède) partent ensemble ou pas du tout.
-
-    Un identifiant à barre oblique est une ABSENCE (lot 2A, T7 —
-    :func:`is_addressable_id`) : le connecteur le transmet tel quel, et
-    ``document("{id}/analyses/{a}")`` désignait une entrée du journal, sur
-    laquelle ce modèle écrivait un cache et ouvrait un journal à elle.
-
-    ``expected_etag`` (mot-clé, finitions contracts-6) : la version du
-    document que l'appelant a LUE. La transaction ne protégeait que contre
-    une autre analyse : une édition ou une confirmation de l'analyse par le
-    juriste, glissée entre la lecture du texte par Claude et son
-    enregistrement, était remplacée en silence. Une version dépassée rend
-    ``[STALE_ETAG_ERROR]``, rien d'écrit ; ``None``, la règle d'avant.
+    Exécutée en transaction unique (avec CAS optionnel sur ``expected_etag``) afin de
+    préserver le plancher de non-déclassement et les choix explicites du juriste lors
+    d'appels concurrents. Repart toujours à ``confirme: false`` (confirmation antérieure
+    archivée dans ``confirmation_precedente``). Exige un identifiant adressable.
     """
     if not is_addressable_id(document_id):
         return None, ["Document introuvable."]
@@ -3459,9 +2707,7 @@ def record_analyse(
         ancienne = str(existing.get("category") or "")
         ancienne_source = str(existing.get("category_source") or "juriste")
         nouvelle = champ["nature_detectee"]
-        # D25 — décidé par `_analyse_derivee` sur CETTE lecture : un choix
-        # du juriste qui atterrit entre la lecture du connecteur et son
-        # commit fait avorter le commit, et la reprise le garde.
+        # Decided by _analyse_derivee on this transactional snapshot.
         conservee = bool(champ.get("categorie_conservee"))
 
         now = datetime.now(timezone.utc)
@@ -3472,42 +2718,21 @@ def record_analyse(
             "genere_le": now,
             "analyse_id": analyse_id,
             "message_erreur": None,
-            # Ce que l'écrasement remplace. Sans cela la divergence de
-            # classement — « l'un des deux signalements qui valent le plus »
-            # — deviendrait inobservable, puisqu'il n'y a plus deux valeurs
-            # à comparer. Sur une catégorie conservée (D25), rien n'est
-            # remplacé : `categorie_precedente` dit ce qui était là, et
-            # reste là.
+            # Preserve prior category/date in journal so divergence stays auditable.
             "date_document_precedente": existing.get("document_date"),
             "categorie_precedente": ancienne,
             "categorie_precedente_source": ancienne_source,
             "categorie_remplacee": bool(
                 not conservee and ancienne and ancienne != nouvelle
             ),
-            # Ne se lève plus sur une analyse neuve (D25) : un choix HUMAIN
-            # — celui que `category_set_by_lawyer` reconnaît — est conservé,
-            # jamais remplacé ; ce qu'une analyse remplace encore n'était le
-            # choix de personne (un « autre » posé par défaut, la catégorie
-            # d'une génération, une catégorie présumée). La clé reste pour
-            # la forme du cache et les entrées anciennes du journal.
+            # Legacy schema key; lawyer-chosen categories are no longer overwritten.
             "remplace_un_choix_du_juriste": False,
         })
 
-        # Revue de D25 : le cache reçoit l'état propre de ce passage, jamais
-        # confirmé — comme le journal. La confirmation précédente est
-        # consignée par `_analyse_derivee` (`confirmation_precedente`).
-        # AVANT qu'elle ne quitte le cache, la catégorie qu'elle seule
-        # rendait sienne reçoit une protection EXPLICITE : sans quoi, le
-        # drapeau de l'analyse remis à faux, la catégorie de l'avocat
-        # redeviendrait remplaçable (D18) — par la prochaine analyse comme
-        # par une catégorie présumée.
+        # Persist explicit lawyer category protection before resetting confirme on the new run.
         protection = _category_protection_from(existing) if conservee else {}
 
-        # L'analyse alimente encore UN champ natif : la date lue devient la
-        # date du document. Elle l'ÉCRASE (décision du praticien,
-        # 2026-08-27), et l'ancienne valeur part au journal — rien ne
-        # disparaît sans trace. Le résumé, lui, ne se recopie plus nulle
-        # part : il EST le texte du modèle, et il vit dans `analyse.resume`.
+        # Update document_date from extracted date (prior date kept in journal).
         natifs: dict = {}
         if champ.get("date_document_str"):
             lue = _coerce_document_date(champ["date_document_str"])
@@ -3535,10 +2760,7 @@ def record_analyse(
     return merged, []
 
 
-# Tout ce que l'analyse produit et que le juriste peut reprendre. La liste
-# est EXHAUSTIVE par décision (2026-08-27) : « whatever the analysis outputs
-# becomes an editable field ». Les trois premiers sont DÉRIVANTS — les
-# changer recalcule ce qui en dépend ; les autres sont l'extrait tel quel.
+# Editable analysis fields; the first three trigger derived recalculation.
 _ANALYSE_DERIVANTS = ("sous_nature", "privileges", "niveau_protection")
 _ANALYSE_LISTES = (
     "parties_mentionnees", "indices_protection", "motifs_protection",
@@ -3564,52 +2786,11 @@ def update_analyse(
     document_id: str, champs: dict, *, par: str,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Le juriste corrige l'analyse — et c'est la SEULE voie de déclassement.
+    """Correction de l'analyse par le juriste — seule voie autorisant un déclassement.
 
-    Deux raisons de ne pas passer par `record_analyse` :
-
-    * Celui-là DÉRIVE tout d'une sortie de modèle et applique le plancher de
-      non-déclassement. Ici, la valeur posée est celle de l'avocat : elle
-      peut descendre, parce que c'est sa détermination et non une
-      supposition. Sans cette porte, la règle de non-déclassement serait
-      collante et une sur-protection fautive deviendrait définitive.
-    * Éditer, c'est CONFIRMER. Le juriste qui corrige un champ a vu la
-      carte ; lui redemander un second clic sur « Confirmer » serait lui
-      faire dire deux fois la même chose. `confirmer_analyse` reste la voie
-      de celui qui accepte SANS corriger.
-
-    Contrat de présence, comme partout dans ce modèle : une clé absente
-    laisse la valeur stockée intacte, une clé présente et vide l'efface.
-    Les vocabulaires restent FERMÉS — le juriste choisit dans la table, il
-    n'invente pas plus de code que le modèle.
-
-    L'entrée au journal porte ``declenche_par: "juriste"``, si bien que
-    l'historique distingue ce que le modèle a proposé de ce que l'avocat a
-    arrêté. Rien ne s'efface, ici comme ailleurs.
-
-    La catégorie (D25, 2026-09-29) : elle se REDÉRIVE quand le juriste
-    change la sous-nature — c'est ce que le formulaire lui dit. Corriger un
-    AUTRE champ la laisse telle qu'elle est stockée : avant, toute
-    correction la remplaçait par la catégorie dérivée, ce qui défaisait en
-    silence la catégorie qu'une analyse venait de lui garder (ou qu'il
-    avait choisie au même enregistrement). ``categorie_derivee`` /
-    ``divergence_categorie`` disent alors l'écart qui reste.
-
-    ``expected_etag`` (keyword-only): the journal entry AND the cache
-    commit together, and only if the stored etag is still that one
-    (``models.concurrency``); a stale one writes neither and returns
-    ``[STALE_ETAG_ERROR]``. It is the guard that keeps a stale tab from
-    rewriting, under the lawyer's name, an analysis recorded since it
-    opened — and from LOWERING a protection level through the one path
-    that can.
-
-    Lot 2A (T1, 2026-09-27): read, validated and written in ONE transaction
-    whatever the caller passes — the journal ``set()`` and a partial
-    ``update()`` of the keys the analysis owns (``analyse``, ``category``,
-    ``category_source`` and the stamp). The old full-document ``set()``
-    from a copy read beforehand reverted any metadata edit or move landing
-    in between; with ``None`` it now asserts nothing about the version, but
-    it can no longer undo another field's write.
+    Contrat de présence (clé absente inchangée, clé vide effacée) dans une
+    transaction atomique partielle gardée par ``expected_etag`` ; éditer vaut
+    confirmation et ne redérive la catégorie que si la sous-nature change.
     """
     ref = db.collection(COLLECTION).document(document_id)
 
@@ -3628,18 +2809,13 @@ def update_analyse(
         champ.update({"genere_le": now, "confirme_le": now})
         fields = {
             "analyse": champ,
-            # D25: the category is re-derived only when he re-qualified
-            # (changed the sub-nature) — `_analyse_editee` decides. An edit
-            # of another field (an author, a level) leaves the category he
-            # holds where it is: it no longer silently undoes the category
-            # an analysis kept for him.
+            # Re-derive category only when sous_nature changed; keep existing category otherwise.
             "category": (
                 existing.get("category", "") if champ["categorie_conservee"]
                 else champ["nature_detectee"]
             ),
             "category_source": "juriste",
-            # D18: the lawyer's edit IS his determination (« éditer vaut
-            # confirmer ») — a copy of this document keeps it his.
+            # Editing counts as lawyer determination so copies preserve it.
             "category_set_by_lawyer": True,
             **provenance.update_fields(now),
         }
@@ -3762,10 +2938,7 @@ def _analyse_editee(
     champ["famille"] = tax.famille_of(sous_nature)
 
     ancienne = str(existing.get("category") or "")
-    # D25 — la catégorie ne se redérive que si le juriste REQUALIFIE (une
-    # sous-nature neuve ou changée). Corriger un autre champ garde la
-    # catégorie stockée : celle qu'une analyse lui a gardée, ou qu'il a
-    # posée au même enregistrement. Une catégorie vide se dérive toujours.
+    # Re-derive category only when the lawyer reclassifies (new/changed sous_nature).
     precedente_sn = str((existing.get("analyse") or {}).get("sous_nature") or "")
     conservee = bool(ancienne) and precedente_sn == sous_nature
     champ.update({
@@ -3798,8 +2971,6 @@ def _analyse_editee(
         # Éditer, c'est confirmer.
         "confirme": True,
         "confirme_par": sanitize(str(par or ""), max_length=200),
-        # Ce qui confirmait l'entrée précédente, consigné — jamais reporté
-        # (revue de D25), comme sur le chemin du modèle.
         "confirmation_precedente": _confirmation_of(existing.get("analyse")),
     })
     return champ, []
@@ -3808,23 +2979,7 @@ def _analyse_editee(
 def confirmer_analyse(
     document_id: str, par: str, *, expected_etag: Optional[str] = None
 ) -> tuple[Optional[dict], list[str]]:
-    """Le SEUL chemin passant `confirme` à vrai (§7). Aucun automatisme.
-
-    ``expected_etag`` (mot-clé) — l'etag de la page d'où le juriste a
-    cliqué « Confirmer ». Confirmer, c'est dire « j'ai vu » : sans lui, un
-    onglet ouvert AVANT que le connecteur ne réanalyse le document
-    confirmait, sous le nom du juriste, une qualification qu'il n'avait
-    jamais lue — un niveau de protection compris. Donné, l'écriture ne
-    s'engage que contre cette version (``models.concurrency``, dans une
-    transaction) ; périmé, rien n'est écrit et la liste d'erreurs porte
-    ``STALE_ETAG_ERROR``. ``None`` (une page rendue avant que le bouton ne
-    porte l'etag) n'affirme rien sur la version.
-
-    Lot 2A (T1, 2026-09-27) : lecture et écriture dans UNE transaction, et
-    l'écriture est un `update()` partiel de l'analyse, de la provenance et
-    du tampon — l'ancien `set()` du document entier, fait d'une copie lue
-    avant, annulait toute écriture glissée entre les deux.
-    """
+    """Seul chemin passant ``confirme`` à vrai (CAS partiel dans une transaction)."""
     ref = db.collection(COLLECTION).document(document_id)
 
     @firestore.transactional
@@ -3844,12 +2999,7 @@ def confirmer_analyse(
                       "confirme_le": now})
         fields = {
             "analyse": champ,
-            # La confirmation fait de la catégorie une détermination de
-            # l'avocat : la mention « présumé » doit tomber avec elle.
             "category_source": "juriste",
-            # D18 (revue des correctifs du lot 2A) : et le marqueur le dit,
-            # sans quoi la COPIE de ce document (qui n'emporte pas l'analyse)
-            # lisait sa catégorie comme un défaut que Claude peut remplacer.
             "category_set_by_lawyer": True,
             **provenance.update_fields(now),
         }
@@ -3883,28 +3033,8 @@ def list_analyses(document_id: str, limit: int = 20) -> list[dict]:
         return []
 
 
-# ── Copie d'un document (lot 2A, T8) ─────────────────────────────────────
-#
-# Une copie est un NOUVEAU document, dans le dossier de sa source — jamais
-# ailleurs : copier la pièce privilégiée d'un client dans le dossier d'un
-# autre, sans contrôle d'identifiants, est exactement la fuite que les
-# gabarits (enregistrés ou tirés d'un document, contrôle des identifiants
-# résiduels compris) existent pour éviter. La fonction ne prend donc AUCUN
-# dossier cible : la règle est structurelle, pas une comparaison qu'un
-# appelant pourrait sauter.
-#
-# Les octets ne transitent jamais par l'application : c'est une réécriture
-# GCS (``ingest_blob_as_document``), vers un chemin neuf, en création seule
-# (``if_generation_match=0``) — la source n'est ni réécrite, ni supprimée.
-#
-# La PROTECTION suit la copie. Le plancher de non-déclassement lit
-# ``document["analyse"]["niveau_protection"]`` : une copie d'une lettre au
-# secret professionnel qui n'emporterait pas ce niveau s'afficherait sans
-# régime, et une analyse de la copie pourrait se poser PLUS BAS — la faute
-# professionnelle que tout le module d'analyse protège (sous-protéger).
-# D'où :func:`protection_seed` : le niveau et les privilèges de la source,
-# PRÉSUMÉS (``confirme`` faux, ``declenche_par`` « copie »), sans
-# sous-nature — une copie n'est pas qualifiée, elle hérite d'un plancher.
+# Copie structurale d'un document dans le même dossier (réécriture GCS sans transit applicatif).
+# Hérite du niveau et des privilèges en plancher présumé (`protection_seed`), sans sous-nature.
 
 COPY_SOURCE_NOT_FOUND = "Document source introuvable : rien n'a été copié."
 COPY_SOURCE_UNREADABLE = (
@@ -4069,6 +3199,5 @@ def copy_document(
         user_id,
         category_source=copy_category_source(source),
         analyse_seed=protection_seed(source, now=datetime.now(timezone.utc)),
-        # D18: a copy of the lawyer's category is still his choice.
         lawyer_set_category=category_set_by_lawyer(source),
     )

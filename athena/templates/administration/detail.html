@@ -14,19 +14,12 @@
     {% if entry.status == 'compensée' %}<span class="text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-700">Compensée</span>
     {% elif entry.status == 'en_circulation' %}<span class="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-700">En circulation</span>
     {% else %}<span class="text-xs px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">Annulée</span>{% endif %}
-    {# La provenance que l'écriture PORTE (created_via / cleared_via, lot 5)
-       — ce que l'écran de consentement promet : « chaque écriture est
-       marquée comme provenant de Claude ». Une correction par le connecteur
-       se lit dans les révisions ci-dessous (« par Claude »). Les classes de
-       la mention « créée par Claude » d'une facture (aucune recompilation). #}
+    {# Provenance créée/compensée conservée (created_via / cleared_via). #}
     {% if entry.created_via == 'mcp' %}<span class="text-xs px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">inscrite par Claude</span>{% endif %}
     {% if entry.cleared_via == 'mcp' %}<span class="text-xs px-2 py-0.5 rounded-full bg-gray-200 text-gray-600">compensée par Claude</span>{% endif %}
   </div>
 
-  {# Le bandeau « facture » (écriture inscrite, paiement non porté) a
-     disparu au lot 5a : le paiement s'écrit dans la MÊME transaction que
-     l'encaissement, ou l'encaissement est refusé avec lui — cet état
-     n'existe plus. #}
+  {# Suppression : message lu sur la version courante de l'écriture. #}
   {% if avertissement == 'verrouillee' %}
   <div role="alert" class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     Cette écriture a été modifiée entre-temps et elle est désormais
@@ -40,9 +33,7 @@
     connecteur — : elle n'a PAS été compensée. Vérifiez ci-dessous son
     montant et sa date contre le relevé, puis compensez-la de nouveau.
   </div>
-  {# Une suppression refusée (routes/admin_ledger.entry_delete) : la phrase
-     se lit sur l'écriture TELLE QUE CETTE PAGE VIENT DE LA LIRE — elle est
-     donc vraie même si la suppression a été tentée sur une autre version. #}
+  {# Refus de suppression lu sur l'état courant de l'écriture. #}
   {% elif avertissement == 'suppression' %}
   <div role="alert" class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     {% if lock_reason %}
@@ -78,8 +69,7 @@
     Seule une dépense liée à un dossier et munie d'une pièce justificative
     peut en verser une copie au dossier. Rien n'a été versé.
   </div>
-  {# L'issue INCONNUE de la copie (services/pieces_justificatives,
-     INCERTAINE) : elle est peut-être versée — jamais « Réessayez » seul. #}
+  {# Issue inconnue de la copie : peut-être déjà versée. #}
   {% elif avertissement == 'versement_incertain' %}
   <div role="alert" class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     La pièce justificative est jointe à l'écriture ; le versement de sa copie
@@ -87,8 +77,7 @@
     Vérifiez ci-dessous : si aucune copie n'y figure, « Verser une copie au
     dossier » la versera, jamais en double.
   </div>
-  {# Les deux refus DURABLES de la copie (services/pieces_justificatives,
-     REASON_*) — « réessayez » n'y répondrait pas. #}
+  {# Refus durables de copie au dossier (REASON_*). #}
   {% elif avertissement == 'versement_dossier_introuvable' %}
   <div role="alert" class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     Le dossier de cette écriture est introuvable : aucune copie ne peut y être versée. Liez l'écriture à un dossier existant.
@@ -116,9 +105,7 @@
       {% if entry.cleared_date %}<div><p class="text-xs text-gray-500">Compensée le</p><p class="text-gray-900">{{ entry.cleared_date.strftime('%Y-%m-%d') }}</p></div>{% endif %}
     </div>
 
-    {# La ventilation d'une dépense, d'un remboursement de dépense et de
-       leurs corrections, quel qu'en soit le sens (admin_ledger.shows_split,
-       calculé par la route). #}
+    {# Ventilation (admin_ledger.shows_split). #}
     {% if show_split %}
     <div class="grid grid-cols-3 gap-3 pt-3 border-t border-gray-100">
       <div><p class="text-xs text-gray-500">Net</p><p class="text-gray-900">{{ entry.net_amount | cents_fr }}</p></div>
@@ -140,9 +127,7 @@
     {% endif %}
 
     {% if entry.revisions %}
-    {# Chaque révision dit QUI (via) et, quand elle en porte un, POURQUOI :
-       le motif d'une rectification ou d'un reclassement par script (fil
-       {at, via, motif, changes}) — mot pour mot, jamais résumé. #}
+    {# Journal des révisions {at, via, motif, changes}, affiché mot pour mot. #}
     <details class="pt-3 border-t border-gray-100">
       <summary class="text-xs text-gray-500 cursor-pointer">Révisions ({{ entry.revisions | length }})</summary>
       <ul class="mt-2 space-y-1 text-xs text-gray-600">
@@ -169,14 +154,7 @@
   </div>
   {% endif %}
 
-  {# ── Pièce justificative — téléversement DIRECT-à-GCS (un PUT du corps
-     entier : ≤ 10 Mo, pas de boucle 308). Le jeton CSRF : le champ caché
-     porte x-ref="csrf", lu par this.$refs.csrf (motif des pièces
-     d'identité). Jamais this.$el.querySelector : une méthode lancée par le
-     @change de l'input imbriqué y voit l'INPUT, non la racine (Alpine 3),
-     et l'en-tête partait vide — chaque téléversement refusé du 2026-08-13 au
-     2026-11-10, sans qu'aucun test ne le voie (les applications de test
-     tournent sans CSRF). #}
+  {# Pièce justificative (PUT direct vers GCS ≤ 10 Mo) ; lire le CSRF via this.$refs.csrf (jamais this.$el). #}
   <div class="mt-4 bg-white rounded-xl border border-gray-200 p-4 text-sm"
        x-data="{
          occupe: false, erreur: '',
@@ -199,11 +177,7 @@
              });
              var resultat = await fin.json().catch(function () { return {}; });
              if (!fin.ok) { this.erreur = resultat.erreur || 'refusé'; this.occupe = false; return; }
-             {# Le serveur bâtit l'adresse — la fiche, avec un bandeau fermé
-                (?avertissement=) si la copie au dossier n'a pas été versée,
-                sans bandeau sinon : un bandeau laissé dans l'adresse par un
-                échec précédent ne survit pas à un téléversement réussi. Le
-                script ne compose jamais de texte. #}
+             {# URL de redirection composée côté serveur (porte ?avertissement= seulement si nécessaire). #}
              if (resultat.suivant) { window.location.assign(resultat.suivant); return; }
              window.location.reload();
            } catch (e) {
@@ -231,8 +205,7 @@
           {{ ms('download', 20) }}
         </a>
         {% endif %}
-        {# opacity-50 seul : cursor-wait n'est PAS dans l'artefact CSS compilé
-           (pipeline précompilé — une classe absente ne s'applique pas). #}
+        {# opacity-50 seul : cursor-wait est absent de l'artefact CSS compilé. #}
         <label class="inline-flex items-center justify-center min-h-[44px] min-w-[44px] p-2.5 text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 cursor-pointer"
                :class="occupe ? 'opacity-50' : ''"
                :title="occupe ? 'Envoi…' : '{{ 'Remplacer la pièce justificative' if entry.receipt_storage_path else 'Joindre une pièce justificative' }}'"
@@ -243,17 +216,14 @@
         </label>
       </div>
     </div>
-    {# La COPIE au dossier (« Mandat › Déboursés ») d'une dépense liée à un
-       dossier — services/pieces_justificatives. `copies` vaut None quand la
-       lecture a échoué : rien n'est affirmé, rien n'est offert. #}
+    {# Copie au dossier (services/pieces_justificatives) ; None si la lecture a échoué. #}
     {% if copies is not none %}
     {% if copies.courante or copie_admissible %}
     <div class="mt-3 pt-3 border-t border-gray-100">
       {% if copies.courante %}
       <p class="text-xs text-gray-600"><a href="{{ url_for('documents.document_detail', document_id=copies.courante.id) }}" class="text-indigo-600 hover:underline">Copie au dossier {{ copies.courante.dossier_file_number or entry.dossier_file_number }}{% if copies.dans_debourses %}, sous Mandat › Déboursés{% endif %}</a></p>
       {% elif copie_dossier_introuvable %}
-      {# Le magasin DIT le dossier absent : le bouton ne pourrait qu'être
-         refusé. Une lecture en échec, elle, garde le bouton. #}
+      {# Dossier absent confirmé en base (lecture en échec garde le bouton). #}
       <p class="text-xs text-gray-500">Le dossier de cette écriture est introuvable : aucune copie ne peut y être versée.</p>
       {% else %}
       <form method="post" action="{{ url_for('admin_ledger.recu_verser', tx_id=entry.id) }}" class="flex items-center justify-between gap-3">
@@ -268,9 +238,7 @@
     {% for autre in copies.autres %}
     <p class="mt-2 text-xs text-gray-500">Une copie a été versée au dossier {{ autre.dossier_file_number }}.</p>
     {% endfor %}
-    {# La copie d'un reçu REMPLACÉ reste parmi les documents du dossier :
-       la fiche la signale pour que le juriste la retrouve et la retire
-       lui-même — rien ici ne la supprime. #}
+    {# Copie d'un reçu remplacé : conservée au dossier pour retrait manuel. #}
     {% for remplacee in copies.remplacees %}
     <p class="mt-2 text-xs text-gray-500">Une copie d'une pièce justificative remplacée demeure au dossier {{ remplacee.dossier_file_number or entry.dossier_file_number }} : <a href="{{ url_for('documents.document_detail', document_id=remplacee.document_id) }}" class="text-indigo-600 hover:underline">voir la copie</a>.</p>
     {% endfor %}
@@ -282,9 +250,7 @@
     {% if entry.status == 'en_circulation' %}
     <form method="post" action="{{ url_for('admin_ledger.entry_clear', tx_id=entry.id) }}" class="flex items-end gap-2">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      {# La version affichée : compenser affirme que CE montant, à CETTE
-         date, figure au relevé — et l'écriture reste modifiable, par le
-         connecteur aussi, jusqu'à sa compensation. #}
+      {# Concurrence optimiste sur la version affichée lors de la compensation. #}
       {{ etag_field(entry) }}
       <input type="hidden" name="return_to" value="{{ url_for('admin_ledger.entry_detail', tx_id=entry.id) }}">
       <div>

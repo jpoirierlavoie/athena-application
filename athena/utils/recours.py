@@ -48,8 +48,8 @@ DAYS, MONTHS, YEARS = "jours", "mois", "ans"
 # One period serves many articles — the 1-year period alone covers art. 1635
 # (paulienne), 929 (possesseur troublé), 2929 (diffamation) and 115 LNT — so
 # baking a single article into the label mislabels every other use. The article
-# now travels with the taxonomy action (``utils.taxonomie`` `references`),
-# which is where it is actually specific.
+# travels with the taxonomy action (``utils.taxonomie`` `references`), where
+# it is specific.
 PRESCRIPTION_PERIODS: dict[str, tuple[str, "Period | None"]] = {
     "5_jours": ("5 jours", (5, DAYS)),
     "10_jours": ("10 jours", (10, DAYS)),
@@ -207,10 +207,9 @@ def compute_date_pour_agir(
 # Unit used ONLY by AVIS_PERIODS — never a PRESCRIPTION_PERIODS key.
 JOURS_OUVRABLES = "jours_ouvrables"
 
-# Notice periods (Annexe B). The calendar keys REUSE the PRESCRIPTION_PERIODS
-# entries; only 3_jours_ouvrables is new, and it never enters the
-# prescription dropdown (VALID_PRESCRIPTION_TYPES / PRESCRIPTION_LABELS are
-# untouched — pinned by test).
+# Notice periods. Calendar keys reuse PRESCRIPTION_PERIODS entries;
+# only 3_jours_ouvrables is notice-specific and stays excluded from the
+# prescription dropdown (VALID_PRESCRIPTION_TYPES / PRESCRIPTION_LABELS).
 AVIS_PERIODS: dict[str, tuple[str, Period]] = {
     "3_jours_ouvrables": ("3 jours ouvrables", (3, JOURS_OUVRABLES)),
     "15_jours": PRESCRIPTION_PERIODS["15_jours"],
@@ -307,21 +306,15 @@ def compute_echeances(
     avis_confirmes: tuple[int, ...] = (),
     inclure_suggestion_raisonnable: bool = False,
 ) -> tuple[Echeance, ...]:
-    """Type-aware deadline orchestration (spec § 6) — suggestions only.
+    """Type-aware deadline orchestration (indicative suggestions only).
 
-    The principale is ``compute_date_pour_agir`` VERBATIM whenever the
-    lawyer's confirmed period computes (PE/D/DR and the unclassified default
-    — strict backwards compatibility, pinned by test); the tokens only set
-    the ``niveau`` (rouge D / orange DR) and the note. PA yields a single
-    *defensive* échéance (interrupt the adverse possession before maturity).
-    R yields no firm date unless the 30-day indicative suggestion is
-    requested. N/I/S/V/F yield a dateless échéance carrying the token's
-    message. Avis échéances are driven by ``action.avis`` — never by the A
-    token alone — and a ``conditionnel`` avis is only dated once its index
-    appears in ``avis_confirmes``; without ``date_depart_avis`` (each avis
-    has its OWN starting point — délivrance du bien, cause d'action…) or
-    without a computable ``delai_key``, it degrades to a dateless checklist
-    item. The avis échéance never replaces the principale.
+    ``principale`` delegates to :func:`compute_date_pour_agir` whenever a
+    confirmed period computes (PE/D/DR and unclassified defaults), with tokens
+    setting ``niveau`` (rouge D / orange DR) and the note. PA yields a single
+    defensive échéance; R yields a dateless note unless the 30-day suggestion is
+    requested; N/I/S/V/F yield dateless notices. Avis échéances come strictly
+    from ``action.avis`` (conditional ones require confirmation +
+    ``date_depart_avis``) and never replace ``principale``.
     """
     action = taxonomie.get_action(action_code)
     tokens = action.delai_types if action else ()
@@ -390,9 +383,8 @@ def compute_echeances(
                 note + _a_valider_note(action),
             ))
         else:
-            # PE/D/DR without a computable period, or an unclassified /
-            # unknown / -99 code: the current behavior survives verbatim
-            # (compute_date_pour_agir returns None without a period).
+            # PE/D/DR without a computable period, or unclassified/-99 codes:
+            # compute_date_pour_agir returns None without a period.
             out.append(Echeance(
                 "principale",
                 compute_date_pour_agir(date_depart, prescription_type),

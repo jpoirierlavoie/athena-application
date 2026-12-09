@@ -40,9 +40,7 @@
     </div>
   </div>
 
-  {# ── Bandeau d'une suppression refusée qu'aucune lecture ne pouvait
-     montrer sur sa fiche (?erreur=, texte libre assaini, échappé) — la
-     forme du bandeau du calendrier. #}
+  {# ── Bandeau d'erreur (?erreur= après redirection) ────────────── #}
   {% if erreur %}
   <div role="alert" class="mb-4 bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg px-4 py-3 wrap-anywhere">{{ erreur }}</div>
   {% endif %}

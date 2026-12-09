@@ -101,9 +101,7 @@
         {% for h in short_term_hearings %}
           <a href="/audiences/{{ h.id }}" class="flex items-start gap-3 py-2.5 hover:bg-gray-50 -mx-2 px-2 rounded-lg transition-colors">
             <div class="flex-shrink-0 w-12 text-center">
-              {# The civil day: an all-day hearing is stored at midnight UTC,
-                 which to_mtl reads as the evening BEFORE
-                 (models.hearing.occurrence_day). #}
+              {# All-day hearings sit at UTC midnight (models.hearing.occurrence_day); never pass through to_mtl. #}
               {% set hday = (h.start_datetime if h.all_day else (h.start_datetime|to_mtl)) if h.start_datetime else none %}
               <p class="text-xs text-gray-400 uppercase">
                 {{ hday.strftime('%a') if hday else '—' }}
@@ -160,9 +158,7 @@
               <div class="min-w-0">
                 <p class="text-sm text-gray-900 truncate">{{ d.file_number }} — {{ d.title }}</p>
                 {% if d._last_action_differs %}
-                  {# The PROCEDURAL last day to FILE the demande (art. 2892
-                     C.c.Q., art. 82 C.p.c.) — not a « jour ouvrable » of
-                     prescription, whose own last day is the countdown. #}
+                  {# Procedural last day to file (art. 2892 C.c.Q., art. 82 C.p.c.), distinct from prescription end. #}
                   <p class="text-xs text-amber-600">Dernier jour pour déposer la demande&nbsp;: {{ d._last_action_date.strftime('%d %b %Y') }}</p>
                 {% endif %}
               </div>

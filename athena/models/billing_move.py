@@ -1,40 +1,9 @@
 """Moving an un-invoiced time entry or disbursement to another dossier.
 
-ONE rule (lot 3a, step 2) for every path that re-files a billing row:
-
-* ``time_entry.move_time_entry`` / ``expense.move_expense`` — the partial
-  write the connector's move reaches (lot 3b);
-* ``time_entry.update_time_entry`` / ``expense.update_expense`` — the web
-  edit forms, whose dossier picker has always reassigned a row. When the
-  submitted dossier differs from the stored one they apply THIS module,
-  inside their own transaction, so a form save and a connector move cannot
-  follow two rules.
-
-What the rule says:
-
-* an INVOICED row never moves — the invoice is voided first, which is what
-  releases its sources (the models refuse before this module is reached);
-* the target dossier is re-read INSIDE the writer's transaction, and the
-  two label snapshots (``dossier_file_number``, ``dossier_title``) are taken
-  from THAT read. Never from the caller: its copy may predate a rename, the
-  dossier may have vanished since the caller resolved it, and until this
-  module the edit form wrote whatever labels it had resolved outside any
-  transaction — a dossier deleted in between left the row filed under a
-  dead id;
-* the phase stays. Phases are orthogonal to the dossier (Phase O): a
-  sub-code the target's protocol does not use is kept, never blanked —
-  blanking would move the row's budget consumption to « Non renseignée »
-  in silence;
-* nothing else moves either: ``move_*`` writes a PARTIAL ``update()`` of
-  exactly :data:`LABEL_KEYS` plus the write's own provenance stamp — hours,
-  rate, amount, description and phase are out of its reach by the SHAPE of
-  the write (the ``set_*_phase`` four-key precedent).
-
-Pure bar the one read it performs through the transaction it is handed. It
-imports no model and no ``db``: the target reference is built from the
-client of the writer's OWN reference (``ref._client`` — the
-``models.concurrency`` idiom), so a test that patches one model's ``db``
-never sends this read to another client.
+Shared by ``move_*`` and ``update_*``: invoiced rows are refused beforehand;
+the target dossier is re-read inside the writer's transaction via ``ref._client``
+for fresh label snapshots; billing ``phase`` is kept orthogonally; and partial
+moves update only ``LABEL_KEYS`` plus provenance.
 """
 
 from __future__ import annotations

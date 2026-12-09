@@ -1,4 +1,4 @@
-"""Bounded document text extraction (Phase N) — pure: pypdf + stdlib only.
+"""Bounded document text extraction — pure: pypdf + stdlib only.
 
 No Firestore, no Flask — mirrors ``docx_fill.py`` in style so the extraction
 logic carries its own test suite (``tests/test_pdf_text.py``) and stays

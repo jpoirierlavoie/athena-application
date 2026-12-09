@@ -21,9 +21,7 @@
   </div>
 
   {# ── Search + role filter row ────────────────────────────────── #}
-  {# `min-w-0` on the search input is critical: by default a flex item's
-     `min-width: auto` is driven by the input's intrinsic size, which keeps
-     it from shrinking and pushes the select past the viewport on phones. #}
+  {# min-w-0 lets the search input shrink beside the select on narrow viewports. #}
   <div id="filters" class="flex gap-3 mb-6">
     <input type="search"
            name="q"

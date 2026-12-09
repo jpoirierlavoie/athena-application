@@ -1,11 +1,4 @@
-{# Gabarit de base du PORTAIL CLIENT (spec L1) — coquille française minimale.
-   Actifs vendus (mêmes fichiers hachés que le service principal — le hash du
-   CSS fait partie du fan-out de recompilation Tailwind, voir CLAUDE.md).
-   Aucun htmx, aucun Alpine : tout le JS du portail est vanilla sous nonce,
-   ce qui permet une CSP sans 'unsafe-eval'.
-   JAMAIS de data-theme sur <html> ici : le portail reste clair (règle 10).
-   La feuille partagée ne s'assombrit que sous cet attribut, que seul le
-   service principal rend. #}
+{# Gabarit de base du portail client (JS vanilla sous nonce sans 'unsafe-eval' ; toujours clair sans data-theme). #}
 <!DOCTYPE html>
 <html lang="{{ lang }}">
 <head>
@@ -15,10 +8,7 @@
   <meta name="robots" content="noindex, nofollow">
   <title>{% block title %}{{ t('portal_title') }}{% endblock %}</title>
   <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='icons/favicon.ico') }}">
-  {# Préchargement de la police d'interface (Noto Sans). Le portail n'a pas
-     d'émetteur Early Hints (voir client/security.py), donc le preload vit ici.
-     `crossorigin` est OBLIGATOIRE (les polices sont des requêtes CORS) — sans
-     lui le navigateur télécharge le fichier DEUX fois. #}
+  {# Préchargement Noto Sans (sans Early Hints sur le portail ; crossorigin requis pour CORS). #}
   <link rel="preload" href="{{ url_for('static', filename='vendor/noto-sans-v42-latin-wght.woff2') }}" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="{{ url_for('static', filename='vendor/app.62dae42f.css') }}">
 </head>
@@ -49,9 +39,7 @@
   <footer class="py-6 text-center text-xs text-gray-400">
     {{ t('footer_encrypted') }}
     {% if firm_phone %}
-    {# Canal de secours : les messages du portail sont volontairement
-       génériques (anti-énumération), donc un client bloqué ne peut PAS
-       apprendre pourquoi. Un numéro joignable est la sortie de secours. #}
+    {# Canal de secours face aux erreurs génériques anti-énumération. #}
     <br>{{ t('footer_help_phone', phone=firm_phone) }}
     {% endif %}
   </footer>

@@ -25,8 +25,7 @@ def _neutralize_formula(text: str) -> str:
 
 
 def neutralize_formula(text: str) -> str:
-    """Public :func:`_neutralize_formula`, for a CSV written outside a
-    response (``scripts/rapport_contreparties.py``)."""
+    """Public :func:`_neutralize_formula` for CSVs written outside a response."""
     return _neutralize_formula(text)
 
 
@@ -57,10 +56,8 @@ def export_csv(
 
     writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL)
 
-    # Header row
     writer.writerow([label for _, label in columns])
 
-    # Data rows
     for row in rows:
         csv_row = []
         for key, _ in columns:

@@ -1,31 +1,7 @@
-"""Import checks — the pure half of ``get_import_audit`` (lot Q).
+"""Pure historical-import audit checks for ``get_import_audit`` (no model/Firestore imports).
 
-Answers « ce dossier a-t-il été repris correctement ? » after a historical
-import: the work, the disbursements and the invoices that were just
-transcribed, checked against each other in one call.
-
-**No model imports**, exactly like ``mcp/coverage.py``: ``models/__init__.py``
-builds the Firestore client at import time and ``mcp/tools.py`` imports the
-registry below at startup. Every predicate takes plain dicts the handler
-already fetched, so the whole suite is unit-testable with no Firestore and no
-mocking.
-
-Same two closed French vocabularies as the coverage report:
-
-* ``manquement`` — a real inconsistency in the data as written.
-* ``signalement`` — worth a look, not a breach.
-
-**A finding is an observation, never an instruction.** The connector cannot
-delete a duplicate entry; every ``detail`` says what to do. (Since lot 3b it
-can promote and void an invoice — ``update_invoice`` — so IMP-07 names that
-path beside the application's.)
-
-**A failed read must never become a manquement.** When the handler could not
-read a dossier's sources completely, the checks that compare an invoice's line
-items against them are SUPPRESSED and named in ``checks_skipped`` — a
-shortened report must not pass for a clean one. Inventing « source
-introuvable » out of a truncated window would accuse an import that is
-actually fine.
+Predicates take plain dicts so checks stay unit-testable without mocks. Source-comparison
+checks suppress on truncated reads (``checks_skipped``) rather than inventing false breaches.
 """
 
 from typing import Optional
@@ -35,15 +11,12 @@ SIGNALEMENT = "signalement"
 
 CLOSED_STATUSES = ("fermé", "archivé")
 
-# Codes whose predicate compares an invoice's line items against the dossier's
-# fetched sources. Meaningless — and actively misleading — when that fetch was
-# truncated.
+# Source-comparison checks suppressed when source fetch is truncated.
 NEEDS_COMPLETE_SOURCES = ("IMP-03", "IMP-06")
 
 
 def _rows(ctx: dict) -> list[dict]:
-    """Time entries and disbursements together, for the checks that treat
-    « billable work » as one population."""
+    """Combined time entries and disbursements for unbilled/orphan checks."""
     return list(ctx.get("time_entries") or []) + list(ctx.get("expenses") or [])
 
 
@@ -60,20 +33,7 @@ def _invoice_ids(ctx: dict) -> set:
 
 
 def is_imported(invoice: dict) -> bool:
-    """True when *invoice* was REPRISE from the previous system
-    (``import_invoice``), never one this application issued — PURE.
-
-    The marker ``imported`` (a bool, stamped by ``models.invoice
-    .create_invoice`` itself from whether a number was carried over — fixups
-    of lot 3) decides when present: every invoice created since. Without it
-    (every invoice stored before; nothing is migrated), an invoice is an
-    import when it carries a ``legacy_ref`` — lot Q's decision D-10 gave one
-    to every imported record — or when the connector created it
-    (``created_via`` « mcp »): until lot 3b, ``import_invoice`` was the
-    connector's ONLY invoice creator, and ``create_invoice`` stamps the
-    marker. A pre-marker web invoice therefore never reads as imported,
-    and neither does an invoice ``create_invoice`` issued.
-    """
+    """True for invoices imported from the prior system (``imported`` bool when set, else ``legacy_ref`` or legacy ``created_via == 'mcp'``)."""
     invoice = invoice or {}
     marker = invoice.get("imported")
     if isinstance(marker, bool):
@@ -87,12 +47,7 @@ def is_imported(invoice: dict) -> bool:
 
 
 def _travail_non_facture_sur_dossier_ferme(ctx: dict) -> Optional[str]:
-    """The signature of a half-finished import.
-
-    It also silently inflates ``get_unbilled_totals``, which has no
-    dossier-status filter: work stranded on a closed file keeps counting as
-    billable across the whole practice.
-    """
+    """Unbilled work on closed files silently inflates ``get_unbilled_totals``."""
     if (ctx.get("dossier") or {}).get("status") not in CLOSED_STATUSES:
         return None
     stranded = [r for r in _rows(ctx) if not r.get("invoiced")]
@@ -118,9 +73,7 @@ def _total_ne_correspond_pas_aux_postes(ctx: dict) -> Optional[str]:
         invoice = entry.get("invoice") or {}
         items = entry.get("line_items") or []
         if not items:
-            # Empty items on a non-zero invoice means the READ failed, not
-            # that the invoice is empty. Saying « le total ne correspond
-            # pas » there would blame the data for a transport problem.
+            # Empty line items on a non-zero invoice indicates a failed read, not missing lines.
             continue
         somme = sum(int(i.get("amount") or 0) for i in items)
         if somme != int(invoice.get("subtotal") or 0):
@@ -152,9 +105,7 @@ def _facture_cite_une_source_introuvable(ctx: dict) -> Optional[str]:
         invoice = entry.get("invoice") or {}
         for item in entry.get("line_items") or []:
             source_id = item.get("source_id") or ""
-            # An adjustment line carries no source by design — it is the one
-            # line item in the system that traces to nothing, which is why
-            # the tool that creates it demands a description.
+            # Adjustment lines intentionally have no source_id.
             if not source_id:
                 continue
             if source_id not in known:
@@ -238,10 +189,7 @@ def _entree_facturee_sans_facture(ctx: dict) -> Optional[str]:
 
 
 def _facture_importee_encore_au_brouillon(ctx: dict) -> Optional[str]:
-    # IMPORTED brouillons only (fixups of lot 3): a brouillon create_invoice
-    # just issued — or one the lawyer is still preparing on the web — is
-    # not « encore au brouillon » after a reprise, and the detail's advice
-    # (enter the payment « à sa date historique ») would be false for it.
+    # Imported brouillons only (live draft invoices are not unfinalized imports).
     drafts = [
         (e.get("invoice") or {}).get("invoice_number", "?")
         for e in (ctx.get("invoices") or [])
@@ -289,12 +237,7 @@ LABEL_BY_CODE: dict = {code: label for code, _s, label, _f in CHECKS}
 
 
 def run_checks(ctx: dict, *, skip: frozenset = frozenset()) -> list[dict]:
-    """Run every applicable check over ONE dossier's import. Pure.
-
-    ``skip`` names the codes the handler suppressed because their context
-    could not be read completely — never silently: the caller lists them in
-    ``checks_skipped``.
-    """
+    """Run applicable checks over one dossier's import; callers list suppressed ``skip`` codes in ``checks_skipped``."""
     findings: list[dict] = []
     for code, severity, label, predicate in CHECKS:
         if code in skip:

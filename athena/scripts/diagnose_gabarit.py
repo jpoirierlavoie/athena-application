@@ -1,19 +1,6 @@
-"""Diagnose a .docx gabarit locally — list its placeholders, how each one is
-classified (auto / saisie / Word), and any field still fragmented by Word,
-with the likely structural cause.
+"""Diagnose a .docx gabarit locally (placeholders, kinds, and structural split-run causes).
 
-    python -m scripts.diagnose_gabarit chemin/vers/gabarit.docx
-
-Imports only ``utils.docx_fill`` + ``utils.template_fields`` (pure stdlib),
-so it runs without the Firestore/Flask runtime. Read-only and prints to
-stdout only — safe to run on a real template (nothing is logged or uploaded).
-
-Since the July 2026 run-normalization fix, formatting / language / revision
-splits heal automatically (including the frequent split at the dot in a
-namespaced name like ``{{dossier.defendeur}}``). A field that is STILL
-reported here has a *structural* split — a line break, a Word field, a
-bookmark, or an image sits inside the ``{{ }}`` — which retyping the field
-in one stroke (without that element) fixes.
+Read-only, stdlib/pure helpers only (`python -m scripts.diagnose_gabarit <gabarit.docx>`).
 """
 
 import io
@@ -24,11 +11,9 @@ import zipfile
 from utils.docx_fill import _XML_TAG_RE, _normalize_runs, validate_template
 from utils.template_fields import classify_placeholders
 
-# The XML parts a placeholder can live in.
 _TARGET_RE = re.compile(r"^word/(document|header\d*|footer\d*)\.xml$")
 
-# Non-text markup that, sitting inside a {{...}}, blocks the run merge and
-# leaves the field genuinely fragmented (mapped to a plain-French cause).
+# Structural XML tags inside {{...}} that prevent run-normalization merge.
 _STRUCTURAL = {
     "<w:br": "un saut de ligne (Maj+Entrée) à l'intérieur du champ",
     "<w:drawing": "une image ou une zone de texte à l'intérieur du champ",
@@ -88,11 +73,11 @@ def main(path: str) -> int:
     print(f"{len(placeholders)} champ(s) détecté(s) :\n")
     for name in placeholders:
         if name in classification.auto:
-            kind = "AUTO"     # rempli automatiquement
+            kind = "AUTO"
         elif name in classification.manual:
-            kind = "SAISIE"   # demandé dans la fenêtre
+            kind = "SAISIE"
         else:
-            kind = "WORD"     # laissé tel quel, à compléter dans Word
+            kind = "WORD"
         flag = "   <-- FRAGMENTÉ" if name in suspects else ""
         print(f"  [{kind:6}] {{{{{name}}}}}{flag}")
 

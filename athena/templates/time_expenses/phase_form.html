@@ -1,10 +1,4 @@
-{# Phase-only reclassification form — time entry OR disbursement, BILLED OR
-   NOT. Deliberately separate from time_form.html / expense_form.html: those
-   two keep refusing a billed row, and the narrowness here is the point. The
-   only writable control on this page is the phase selector, so nothing that
-   prints on a client's invoice is even reachable.
-   Context: item, kind ("time_entry" | "expense"), errors, return_to,
-   phase_recents + the shared _template_context(). #}
+{# Phase-only reclassification form (time entry or expense, billed or unbilled); only phase selector is writable. #}
 {% extends "base.html" %}
 {% block title %}Reclasser la phase — Pallas Athena{% endblock %}
 
@@ -97,14 +91,7 @@
     {{ etag_field(item) }}
     <input type="hidden" name="return_to" value="{{ return_to or '' }}">
 
-    {# The cascading picker, shared with every other phased form.
-       is_edit = false: reclassifying means ASSIGNING a code, so the select
-       is required and offers no « Non renseignée ». « Hors phase » (HOR) is
-       the vocabulary's own answer for unclassifiable work.
-       A refused save re-renders with the SUBMITTED pair here only
-       (selected_phase / selected_sous_phase, from
-       routes/time_expenses._phase_refusal): the recap above always reads a
-       STORED row, so « Phase actuelle » never names a pair nothing wrote. #}
+    {# is_edit=False (required code; HOR if unclassifiable); refused POST restores selected_* only here while recap stays stored. #}
     {% set phase_value = (selected_phase if selected_phase is defined else item.phase) or '' %}
     {% set sous_phase_value = (selected_sous_phase if selected_sous_phase is defined else item.sous_phase) or '' %}
     {% set is_edit = False %}

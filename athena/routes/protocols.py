@@ -70,7 +70,6 @@ def _template_context() -> dict:
         "step_status_colors": STEP_STATUS_COLORS,
         "valid_protocol_types": VALID_PROTOCOL_TYPES,
         "valid_statuses": VALID_STATUSES,
-        # Phase O — the custom-step phase select + the step-row phase chip.
         "phase_labels": phases.PHASE_LABELS,
         "sous_phase_labels": phases.SOUS_PHASE_LABELS,
         "inscription_variations": INSCRIPTION_VARIATIONS,
@@ -165,10 +164,7 @@ def protocol_create() -> str:
         ctx.update(dossier=None, protocol=None, errors=["Dossier introuvable."])
         return render_template("protocols/form.html", **ctx)
 
-    # The service builds the protocol's snapshot fields from the dossier
-    # (court = its tribunal, the file number and title labels). Linked
-    # tasks only when asked: the service defaults to none, and the wizard
-    # passes its checkbox — unchecked by default — explicitly.
+    # Service sets snapshot fields; create_linked_tasks stays explicit.
     protocol, errors, report = protocol_service.create_protocol(
         dossier, protocol_type, start_date,
         title=f.get("title", ""), notes=f.get("notes", ""),
@@ -208,14 +204,7 @@ def protocol_create() -> str:
 @protocols_bp.route("/<protocol_id>")
 @login_required
 def protocol_detail(protocol_id: str) -> str:
-    """Render the protocol detail view with timeline."""
-    # The step button's and the step forms' outcomes — and since the
-    # refusals lot a refused protocol or step deletion — come back as a
-    # redirect carrying ?erreur= / ?message=: free text, sanitized, then
-    # autoescaped (the task and document pages' posture). The message cap
-    # leaves room for this module's own notices: protocol_update's
-    # _update_notice exceeds 300 characters when five of its branches fire
-    # at once, and a cut would drop the instruction that ends it.
+    """Render protocol detail view; cap message length for multi-branch alignment notices."""
     return _render_detail(
         protocol_id,
         erreur=sanitize(request.args.get("erreur", ""), max_length=300),
@@ -223,16 +212,10 @@ def protocol_detail(protocol_id: str) -> str:
     )
 
 
-# The page's banner on a protocol that is not « actif » (D17, 2026-09-27):
-# its steps can be neither added nor edited — the MODEL refuses both on
-# every path — so the page hides those controls and says why, rather than
-# offering buttons that can only be refused.
 INACTIVE_STEPS_BANNER = (
     "Ce protocole n'est pas actif : réactivez-le (Modifier le protocole → "
     "Statut « Actif ») avant de modifier ses étapes."
 )
-# ... except the one change the model still accepts there: reopening a
-# completed step of a protocol the CASCADE closed, which reactivates it.
 AUTO_CLOSED_REOPEN_HINT = (
     "Rouvrir une étape complétée le réactive aussi : il a été fermé par sa "
     "dernière étape."
@@ -247,14 +230,7 @@ def _render_detail(
     conflict: dict | None = None,
     step_form: dict | None = None,
 ):
-    """The detail page — also the 200 re-render of a refused step edit.
-
-    *step_form* keeps a refused inline step form OPEN with what was
-    submitted (``step_id``, ``deadline_date`` as posted, ``notes``,
-    ``confirm_date``) and the etag it now stands for: the submitted one on
-    a validation error, the current one after a conflict (the banner then
-    says why, and a second save is a deliberate overwrite).
-    """
+    """Render protocol detail page (or 200 conflict re-render with ``step_form``)."""
     protocol = get_protocol(protocol_id)
     if not protocol:
         return redirect(url_for("dossiers.dossier_list"))
@@ -276,9 +252,6 @@ def _render_detail(
     ctx["message"] = message
     ctx["conflict"] = conflict
     ctx["step_form"] = step_form
-    # The model's D17 rule, mirrored for the controls: add/edit on « actif »
-    # or editable « brouillon » drafts; completion requires « actif », or
-    # reopening a completed step of a cascade-closed protocol.
     status = protocol.get("status", "")
     ctx["steps_editable"] = status in ("actif", "brouillon")
     ctx["steps_completable"] = status == "actif"
@@ -400,14 +373,7 @@ def _protocol_submitted_etag() -> str | None:
 @protocols_bp.route("/<protocol_id>", methods=["POST"])
 @login_required
 def protocol_update(protocol_id: str) -> str:
-    """Handle protocol metadata edit.
-
-    The form carries the etag it was rendered from: a protocol changed
-    meanwhile — a step completed on the phone that closed it, a second
-    tab — re-renders at 200 with the amber banner and the submitted
-    values, never overwritten. A start-date change recomputes the steps in
-    the model's own write and carries their linked tasks along (service).
-    """
+    """Handle protocol metadata edit with optimistic concurrency check."""
     expected = _protocol_submitted_etag()
     f = request.form
     data = {
@@ -416,13 +382,9 @@ def protocol_update(protocol_id: str) -> str:
     }
     if "inscription_variation" in f:
         data["inscription_variation"] = f.get("inscription_variation", "").strip()
-    # Only when posted: the old default « actif » reactivated a completed or
-    # suspended protocol on any save that did not carry the field.
+    # Only include status when posted so forms without it never reactivate closed protocols.
     if f.get("status"):
         data["status"] = f.get("status", "")
-    # The model recomputes the step deadlines in the SAME write when the
-    # date changes (preserving completed steps and confirmed CS dates); an
-    # unchanged date is a no-op there.
     new_start_date = _parse_date(f.get("start_date", ""))
     if new_start_date:
         data["start_date"] = new_start_date
@@ -535,19 +497,7 @@ def protocol_pretrial_update(protocol_id: str) -> str:
 @protocols_bp.route("/<protocol_id>/delete", methods=["POST"])
 @login_required
 def protocol_delete(protocol_id: str) -> str:
-    """Delete a protocol and redirect to its dossier.
-
-    The protocol is read STRICTLY first (the refusals lot, 2026-11-06): a
-    read that fails refuses — nothing attempted, logged with the ids only
-    under the model's own message (the route refuses before the model is
-    reached) — and says so on the protocol's page, where the fail-open
-    read sent the lawyer to the dossier list as if the protocol were gone,
-    and journaled a deletion with no dossier and no title. A protocol
-    already gone (the store says so) goes to the list, quietly: the intent
-    is fulfilled. Any refusal of the delete lands back on the protocol,
-    its French reason in the banner: it used to land on the dossier like a
-    deletion, and to answer htmx a 422 fragment htmx never swaps.
-    """
+    """Strict-read before deleting protocol; redirect refusals back to protocol page."""
     try:
         protocol = get_protocol_strict(protocol_id)
     except Exception as exc:
@@ -564,8 +514,6 @@ def protocol_delete(protocol_id: str) -> str:
     success, error = delete_protocol(protocol_id)
 
     if success:
-        # Append-only deletion trail (PA-G06) — a deleted protocol takes
-        # its whole step timeline with it, which is worth remembering.
         record_deletion(
             "protocol", protocol_id,
             dossier_id=dossier_id or "",
@@ -597,17 +545,12 @@ def step_add(protocol_id: str) -> str:
         "description": f.get("description", "").strip(),
         "cpc_reference": f.get("cpc_reference", "").strip(),
         "deadline_date": _parse_date(f.get("deadline_date", "")),
-        # Phase O — optional on a custom step; the model imputes the -00
-        # sub-code when a phase is chosen (D-4/D-15).
         "phase": f.get("phase", ""),
     }
 
-    # No linked task from the web form (it offers none) — said explicitly.
     _step, errors, _report = protocol_service.add_step(
         protocol_id, step_data, create_linked_task=False)
 
-    # A refusal travels as a 2xx redirect with ?erreur=: the old 422
-    # fragment was never swapped by htmx, and this is a full-page form.
     return redirect_after_post(url_for(
         "protocols.protocol_detail", protocol_id=protocol_id,
         **({"erreur": errors[0]} if errors else {})))
@@ -622,14 +565,7 @@ def _stored_step(protocol_id: str, step_id: str) -> dict | None:
 @protocols_bp.route("/<protocol_id>/steps/<step_id>", methods=["POST"])
 @login_required
 def step_update(protocol_id: str, step_id: str) -> str:
-    """Update a step (deadline, notes, explicit date confirmation).
-
-    The inline form carries the step's etag. A refusal — a stale etag (the
-    phone, a second tab or the connector changed the step), a locked or
-    cleared deadline — re-renders the page at 200 with that step's form
-    open on the submitted values: the old 422 fragment was never swapped.
-    A changed deadline carries the linked task along (service).
-    """
+    """Update a step with optimistic concurrency (re-renders 200 inline form on refusal)."""
     expected = edit_conflict.submitted_etag()
     f = request.form
     data = {}
@@ -642,10 +578,7 @@ def step_update(protocol_id: str, step_id: str) -> str:
         data["title"] = f.get("title", "").strip()
     if f.get("description") is not None:
         data["description"] = f.get("description", "").strip()
-    # A posted `status` is never forwarded: a step changes status through
-    # the « Compléter / Rouvrir » button (set_step_status) only — a status
-    # written here skipped the task cascade and the completion check, and
-    # the model now refuses it.
+    # Status changes are restricted to ``step_complete`` (``set_step_status``) so task cascade runs.
     if f.get("confirm_date"):
         data["confirm_date"] = True
 
@@ -683,14 +616,7 @@ def step_update(protocol_id: str, step_id: str) -> str:
 
 
 def _step_target(protocol_id: str, step_id: str) -> str:
-    """The state the step button was rendered to reach.
-
-    Every button posts ``target`` (``complété`` or ``à_venir``) since
-    2026-09-26. A page rendered before that posts nothing: its intent is
-    read off the STORED status, the way the old toggle did — the very
-    staleness the target removes, accepted only for pages already open at
-    deploy time.
-    """
+    """Return submitted target state or fall back to opposite of stored status."""
     target = request.form.get("target")
     if target is not None:
         return target.strip()
@@ -714,10 +640,6 @@ _TASK_SYNC_NOTICE = {
         "La tâche liée n'a pas pu être mise à jour — vérifiez-la depuis sa "
         "fiche."
     ),
-    # « ou illisible »: get_task FAILS OPEN, so a Firestore read error
-    # reaches the cascade as « no such task » — the two cannot be told
-    # apart there, and asserting the wrong one is worse than naming both
-    # (the lot-Q « introuvable ou illisible » rule).
     "missing": (
         "La tâche liée est introuvable ou n'a pas pu être lue : elle n'a pas "
         "été modifiée."
@@ -748,15 +670,7 @@ def _step_notice(target: str, outcome: dict) -> str:
 @protocols_bp.route("/<protocol_id>/steps/<step_id>/complete", methods=["POST"])
 @login_required
 def step_complete(protocol_id: str, step_id: str) -> str:
-    """Complete or reopen a step, as the clicked button asked.
-
-    Never a toggle (``set_step_status``): a stale page asking for the state
-    the step is already in writes nothing and cascades nothing. The linked
-    task's DAV collection is bumped by the cascade itself. Every outcome
-    travels back as a redirect with ``?erreur=`` / ``?message=`` — the
-    button is a full-page form, and a 4xx fragment would never render
-    (the old route also redirected a refusal SILENTLY on this form).
-    """
+    """Set step completion state explicitly (idempotent target rather than toggle)."""
     target = _step_target(protocol_id, step_id)
     _step, errors, outcome = protocol_service.set_step_status(
         protocol_id, step_id, target)
@@ -775,16 +689,7 @@ def step_complete(protocol_id: str, step_id: str) -> str:
 @protocols_bp.route("/<protocol_id>/steps/<step_id>/delete", methods=["POST"])
 @login_required
 def step_delete(protocol_id: str, step_id: str) -> str:
-    """Delete a custom (non-mandatory) step.
-
-    Every outcome lands on the protocol's page — a refusal with its French
-    reason in the banner (the refusals lot, 2026-11-06): it used to reload
-    the page without a word, and to answer htmx a 422 fragment htmx never
-    swaps. The protocol is read STRICTLY first: a read that fails refuses,
-    nothing attempted, logged with the ids only under the model's own
-    message, where the fail-open read journaled a deletion with no dossier
-    and no title. A step already gone is the protocol's page, quietly; a
-    protocol already gone, the dossier list."""
+    """Strict-read before deleting custom step; redirect refusals back to protocol page."""
     try:
         protocol = get_protocol_strict(protocol_id)
     except Exception as exc:

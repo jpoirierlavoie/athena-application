@@ -1,38 +1,17 @@
-"""A receipt photo shrunk for Claude — the ONE module that calls Pillow
-(2026-11-10).
+"""Shrink photographed receipts for MCP image responses (sole Pillow caller).
 
-The lawyer decided (2026-11-10) that Claude may SEE a photographed
-pièce justificative through the connector: ``get_admin_receipt`` hands the
-picture itself back, as an MCP image block. claude.ai reportedly refuses a
-tool result over about 1 MB (third-party reports, not Anthropic's documents),
-and Claude reads an image at about 1 568 px on its long side anyway, so a
-phone photo (1 to 5 MB) is reduced here before it leaves.
+Reads ≤ ``MAX_RECEIPT_SIZE`` in memory and returns a downscaled JPEG
+(≤ :data:`OUTPUT_MAX_BYTES`) without exposing storage links or original bytes.
+Pillow boundary:
+  1. Caller ensures sniffed/stored type is ``image/jpeg`` or ``image/png``.
+  2. ``utils/image_header`` validates baseline/progressive Huffman JPEG or PNG
+     headers against :data:`MAX_SIDE` and pixel caps before decoding.
+  3. ``Image.open(..., formats=("JPEG", "PNG"))`` blocks all other codecs.
+  4. JPEGs decode via ``draft()``, apply EXIF orientation, resize to
+     :data:`LONG_SIDE`, and re-encode (quality 80, then 60).
 
-Two house rules make an exception for this module, declared here as the
-house requires:
-
-* « Stored files never transit Flask » (CLAUDE.md, Security Rules): a
-  receipt photo is read into memory (≤ ``MAX_RECEIPT_SIZE``, 10 MB) and a
-  REDUCED copy of it, ≤ :data:`OUTPUT_MAX_BYTES`, goes out in the tool's
-  answer — never a link, never the original bytes;
-* « No Athena module imports PIL » (requirements.in, the Pillow note): this
-  one does, and the note says so. What reaches Pillow is bounded:
-
-  1. only a type ``models/document._sniff_header`` recognised and the entry
-     stored as ``image/jpeg`` or ``image/png`` (the caller checks);
-  2. the header is read FIRST, by ``utils/image_header`` — a baseline or
-     progressive JPEG with 1 or 3 components, or a PNG — and its size is
-     checked against :data:`MAX_SIDE` and the pixel caps, before any
-     decoder runs;
-  3. ``Image.open(..., formats=("JPEG", "PNG"))``: no other plugin is ever
-     tried;
-  4. a JPEG decodes through ``draft()`` (DCT scaling: a 12 MP photo decodes
-     at a quarter of its pixels or less), the EXIF orientation is applied,
-     the picture is reduced to :data:`LONG_SIDE` px and re-encoded as JPEG
-     (quality 80, then 60), and refused above :data:`OUTPUT_MAX_BYTES`.
-
-Pure: no Flask, no models. A refusal is :class:`ImageRefused` with a
-machine-stable ``reason`` the handler words in French.
+Pure (no Flask, no models). Refusals raise :class:`ImageRefused` with a
+machine-stable ``reason`` mapped to French by callers.
 """
 
 from __future__ import annotations

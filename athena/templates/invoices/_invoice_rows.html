@@ -21,8 +21,7 @@
           'en_retard': 'bg-red-100 text-red-700',
           'annulée': 'bg-gray-200 text-gray-500 line-through'
         } %}
-        {# Le libellé annoté côté route (lot 3b, invoice.settlement_label) :
-           une « payée » soldée par radiation le dit. #}
+        {# Libellé annoté côté route (invoice.settlement_label). #}
         <span class="text-[10px] px-1.5 py-0.5 rounded-full font-medium {{ status_colors.get(inv.status, 'bg-gray-100 text-gray-600') }}">
           {{ inv._status_label or status_labels.get(inv.status, inv.status) }}
         </span>
@@ -34,17 +33,11 @@
       </div>
     </div>
 
-    {# Le SOLDE en principal, le total en second (decision 2026-08-18).
-       `inv.total` est ce qui a ete facture ; `inv._balance` est ce qui reste
-       du — annote cote route, jamais soustrait ici (une facture heritee peut
-       n'avoir aucun des deux champs). Une facture annulee ne doit RIEN : on
-       n'affiche alors que son total. #}
+    {# Solde (_balance) en principal et total (annulée : total seul). #}
     <div class="flex flex-col items-end leading-tight flex-shrink-0">
       {% if inv.status == 'annulée' %}
       <span class="text-sm font-semibold text-gray-400">{{ inv.total | cents_fr }}</span>
-      {# Un montant enregistré que le solde ne sait pas lire (2026-11-12) :
-         `_illisible` nomme le champ (annoté côté route, par le modèle) ; ni
-         solde ni retard n'ont été calculés. #}
+      {# _illisible nomme le champ illisible annoté par le modèle. #}
       {% elif inv._illisible %}
       <span class="text-sm font-semibold text-red-700" title="Le {{ inv._illisible }} enregistré est illisible : la facture doit d'abord être réparée.">illisible</span>
       <span class="text-xs text-gray-500">sur {{ inv.total | cents_fr }}</span>
@@ -53,11 +46,7 @@
       {% if inv._balance != inv.total %}
       <span class="text-xs text-gray-500">sur {{ inv.total | cents_fr }}</span>
       {% endif %}
-      {# Le retard sous le solde qu'il concerne (2026-11-11) : `_days_overdue`
-         est annoté côté route (invoice.days_overdue, 0 hors retard) — ce
-         gabarit ne compare aucune date (règle 5). Une facture envoyée en
-         retard le montre aussi, avant même que le balayage quotidien de 9 h
-         la marque. #}
+      {# Retard (_days_overdue) annoté côté route (jamais comparé ici). #}
       {% if inv._days_overdue %}
       <span class="text-xs font-medium text-red-700">Échue · {{ inv._days_overdue }} j</span>
       {% endif %}

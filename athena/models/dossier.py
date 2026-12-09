@@ -31,16 +31,12 @@ COLLECTION = "dossiers"
 
 # Valid enum values
 #
-# Domaine + action — the two-level taxonomy (July 2026), replacing the old
-# free-form « Type de dossier » (matter_type) and « Objet » (free text).
-# Vocabulary and labels live in utils/taxonomie.py, NOT here: a 162-row legal
-# table has no business in the Firestore layer, and template_fields.py needs
-# it without the Firestore client. "" is valid for both — a dossier need not
-# be classified.
+# Domaine + action taxonomy lives in utils/taxonomie.py (shared without Firestore);
+# "" is valid for unclassified dossiers.
 VALID_DOMAINES = taxonomie.VALID_DOMAINES
 VALID_ACTIONS = taxonomie.VALID_ACTIONS
 
-# Type de mandat — nature of the engagement (new July 2026).
+# Type de mandat — nature of the engagement.
 VALID_MANDATE_TYPES = (
     "judiciaire",
     "service_conseils",
@@ -73,11 +69,9 @@ VALID_DISTRICTS = (
     "Val-d'Or",
     "autre",
 )
-# Per-party litigation roles (July 2026 rework). Each entry of `clients`/
-# `opposing_parties` carries `roles: [...] ⊆ PARTY_ROLES` — a party may hold
-# several (e.g. défendeur + demandeur reconventionnel). The dossier-level
-# `role` field is DERIVED from the first client that has one (see
-# _derive_role); it survives only because the gabarit placeholders
+# Per-party litigation roles (`clients` / `opposing_parties` entries carry
+# `roles: [...]`). Dossier-level `role` is derived from the first client that
+# has one (_derive_role) for gabarit placeholders.
 # ({{dossier.role}}, role_feminin, and the demandeur/défendeur positions in
 # utils/template_fields.py) read it.
 PARTY_ROLES = (
@@ -96,12 +90,9 @@ VALID_FEE_TYPES = (
     "hourly", "flat", "contingency", "mixed", "pro_bono", "aide_juridique",
 )
 VALID_STATUSES = ("actif", "en_attente", "fermé", "archivé")
-# Forum (July 2026, four-way — replaced the binary judiciaire/"autre" toggle):
-# "judiciaire" = Québec judicial court (file number parsed); "administratif" /
-# "federal" = a body picked from reference._FORUMS (file number stored
-# verbatim); "prejudiciaire" = no proceedings filed yet — only the district
-# is entered, and the file number is forced to PREJUDICIAIRE_FILE_NUMBER so
-# gabarits can cite it until a real number crushes it via the parser.
+# Forum classification: "judiciaire" parses court_file_number; "administratif"/
+# "federal" store a reference._FORUMS slug + verbatim number; "prejudiciaire"
+# forces court_file_number to PREJUDICIAIRE_FILE_NUMBER.
 VALID_FORUM_TYPES = ("judiciaire", "administratif", "federal", "prejudiciaire")
 _FORUM_TYPE_CATEGORY = {
     "administratif": reference.ADMINISTRATIF,
@@ -110,10 +101,8 @@ _FORUM_TYPE_CATEGORY = {
 PREJUDICIAIRE_FILE_NUMBER = "Préjudiciaire"
 
 # Display labels (French)
-#
-# Domaine labels are NOT redefined here — they derive from the taxonomy table,
-# so there is exactly one place to edit. (Contrast MANDATE_TYPE_LABELS /
-# FEE_TYPE_LABELS below, which utils/template_fields.py must mirror by hand.)
+# Domaine labels derive from utils/taxonomie (one source); MANDATE_TYPE_LABELS /
+# FEE_TYPE_LABELS are mirrored by utils/template_fields.py.
 DOMAINE_LABELS = taxonomie.DOMAINE_LABELS
 MANDATE_TYPE_LABELS = {
     "judiciaire": "Judiciaire (ad litem)",
@@ -127,33 +116,16 @@ FORUM_TYPE_LABELS = {
     "federal": "Cour ou tribunal fédéral",
     "prejudiciaire": "Préjudiciaire",
 }
-# Retired type-de-mandat keys → current vocabulary, applied on read
-# (_migrate_mandate_type). The vocabulary was reworked July 2026 to
-# « Judiciaire (ad litem) / Service-conseils / Général / Spécial » (user
-# decision); "consultation" → "service_conseils" (same meaning),
-# "transactionnel" → "special", and everything else ("autre", and the older
-# "mediation_arbitrage" that used to fold into "autre") → "general". Without
-# this, editing a dossier that still carries a retired key would trip
-# _validate's mandate_type check.
+# Retired mandate_type keys folded on read before validation (_migrate_mandate_type).
 _MANDATE_TYPE_MIGRATION = {
     "consultation": "service_conseils",
     "transactionnel": "special",
     "autre": "general",
     "mediation_arbitrage": "general",
 }
-# Legacy « Type de dossier » (matter_type) → « Domaine », applied on read
-# (_migrate_domaine). Only the UNAMBIGUOUS keys are mapped:
-#
-#   action_dommages → ""  because it is genuinely ambiguous: damages can be
-#                         contractual (CON-02) or extracontractual (RCV-*).
-#                         Guessing would silently mislabel the file's whole
-#                         liability regime (art. 1458 al. 2 C.c.Q. non-cumul).
-#   autre           → ""  it said nothing to begin with.
-#
-# "" renders « — » until the user classifies the dossier on the next edit.
-# The old subject-matter keys (litige_civil/litige_commercial/familial) were
-# already folded into "autre" by the July 2026 reclassification, so they
-# arrive here as "autre" and land on "" too.
+# Unambiguous legacy matter_type -> domaine mappings applied on read;
+# ambiguous ("action_dommages": contractual CON-02 vs extracontractual RCV-*,
+# art. 1458 al. 2 C.c.Q.) and "autre" map to "" so user classifies explicitly.
 _MATTER_TYPE_TO_DOMAINE = {
     "recouvrement": "REC",
     "injonction": "INJ",
@@ -220,12 +192,9 @@ def _default_doc() -> dict:
         "client_ids": [],
         "opposing_parties": [],
         "opposing_party_ids": [],
-        # Flat mirror of every avocat_id carried by a party entry (July
-        # 2026) — serves the array_contains FK check on partie deletion.
+        # Flat mirror of per-party avocat_ids for array_contains FK deletion checks.
         "avocat_ids": [],
-        # Case classification. Domaine/action default to UNSET rather than to
-        # a guess: the old matter_type defaulted to "action_dommages", which
-        # silently classified every new dossier as an unrelated recourse.
+        # Domaine/action default unset rather than guessing a liability regime.
         "domaine": "",
         "mandate_type": "judiciaire",
         "court_file_number": "",
@@ -243,8 +212,7 @@ def _default_doc() -> dict:
         # (district only, file number forced to « Préjudiciaire »).
         "forum_type": "judiciaire",
         "forum": "",
-        # DERIVED (July 2026): first role of the first client that has one —
-        # never user-entered. Kept for the gabarits. See _derive_role.
+        # Derived from first client role for gabarit placeholders (_derive_role).
         "role": "",
         # Financial
         "hourly_rate": 30000,
@@ -256,10 +224,8 @@ def _default_doc() -> dict:
         "status": "actif",
         "opened_date": None,
         "closed_date": None,
-        # Trust accounting (fidéicommis, Phase K). Book + cleared balances,
-        # maintained transactionally by models/trust.py — never edited through
-        # the dossier form. Default 0 / {} so callers never see None (mirrored
-        # on read by _migrate_trust).
+        # Trust balances (fidéicommis): maintained transactionally by models/trust.py;
+        # defaulted on read via _migrate_trust, never edited on the dossier form.
         "trust_balance": 0,
         "trust_balance_by_client": {},
         "trust_cleared_by_client": {},
@@ -270,48 +236,21 @@ def _default_doc() -> dict:
         "prescription_type": "",
         "droit_action_date": None,
         "prescription_date": None,
-        # Confirmed prior-notice date (avis préalable) — manual, optional,
-        # NEVER auto-derived (each avis has its own starting point: délivrance
-        # du bien, cause d'action… — not droit_action_date). Additive July
-        # 2026; absent on legacy docs means "no confirmed avis".
+        # Manual prior-notice date (never auto-derived).
         "date_avis": None,
-        # Date de l'acte qui a interrompu la prescription — la demande déposée
-        # (art. 2892 C.c.Q.). MANUELLE et jamais dérivée, comme date_avis :
-        # seul le juriste sait ce qui a été fait et quand. Sa présence TAIT
-        # l'alerte de prescription partout (list_prescription_alerts,
-        # _attach_prescription_warnings) ; la vider la réveille. Additive
-        # juillet 2026 ; absente sur un dossier hérité = aucune action prise,
-        # ce qui est le bon défaut.
+        # Manual interruption date (demande déposée, art. 2892 C.c.Q.) — silences
+        # prescription alerts while set.
         "prise_action_date": None,
-        # Événements de prescription (juillet 2026, PA-G02 — décision
-        # utilisateur 2026-07-30 : modèle d'événements complet). Saisis
-        # MANUELLEMENT (formulaire + outil MCP record_prescription_event),
-        # jamais dérivés. Le prescription_date BRUT ci-dessus n'est JAMAIS
-        # recalculé à partir d'eux (provenance — le test épinglé
-        # test_deadline_never_touches_prise_action_date survit) ; la
-        # projection dérivée vit dans derive_prescription(). Chaque entrée :
-        # {id, type ∈ VALID_PRESCRIPTION_EVENT_TYPES, date (date seule à
-        # minuit UTC), end_date (suspension seulement), reference,
-        # document_id}. Additif — absent sur un dossier hérité = aucun
-        # événement.
+        # Manual prescription events ({id, type, date at UTC midnight, end_date,
+        # reference, document_id}); never overwrites raw prescription_date (projected
+        # via derive_prescription()).
         "prescription_events": [],
         "prescription_notes": "",
-        # Significations (juillet 2026, PA-G01 — le manque le plus coûteux
-        # de l'audit : « quand chaque défendeur a-t-il été signifié » était
-        # sans réponse, la seule trace vivant dans des NOMS de fichiers).
-        # Tableau sur le document (précédent mandataires — pas de
-        # collection, pas d'index) ; saisi MANUELLEMENT (formulaire +
-        # record_signification). Chaque entrée : {id, partie_id (une partie
-        # AU dossier — les délais des art. 145/147 courent PAR partie),
-        # date (date seule à minuit UTC), mode ∈ VALID_SIGNIFICATION_MODES,
-        # huissier_id, pv_document_id, superseded_by (l'entrée que celle-ci
-        # remplace — le cas du second PV Solo), confirmee}. La dérivation
-        # des échéances de réponse est une phase ULTÉRIEURE — le tableau
-        # est la couture.
+        # Manual service records (arts. 145/147 C.p.c. delays run per party);
+        # Significations: array of service-of-process records (date, mode, huissier_id,
+        # pv_document_id, superseded_by, confirmee); response deadline derivation uses these rows.
         "significations": [],
-        # Dossier-level conflict check (Phase 5 Lot E): reuses utils/kyc
-        # conflict statuses + provenance (MCP writes stay « présumé » until
-        # confirmed in the web UI via confirm_dossier_conflict_check).
+        # Dossier-level conflict check: automated writes stay « présumé » until confirmed in web UI.
         "conflict_check": kyc.NON_VERIFIE,
         "conflict_check_date": None,
         "conflict_check_notes": "",
@@ -319,13 +258,7 @@ def _default_doc() -> dict:
         "conflict_check_confirmed_at": None,
         "conflict_check_confirmed_by": "",
         # Metadata
-        # Identifiant de l'enregistrement dans le système d'origine,
-        # posé par la reprise historique (août 2026) ; « » partout
-        # ailleurs. C'est l'ancre anti-doublon DURABLE : la clé
-        # d'idempotence MCP expire en 24 h et une reprise s'étale sur
-        # des jours, donc seul un identifiant porté par la donnée
-        # elle-même permet à une reprise interrompue de retrouver ce
-        # qu'elle a déjà écrit. Jamais sérialisé en vCard ni en iCal.
+        # Originating system identifier for idempotent imports (never serialized in DAV).
         "legacy_ref": "",
         "created_at": None,
         "updated_at": None,
@@ -427,16 +360,7 @@ def normalize_forum(data: dict) -> None:
 
 
 def _derive_role(data: dict) -> None:
-    """Derive the dossier-level ``role`` from the per-party roles, in place.
-
-    ``role`` stopped being user-entered in July 2026: the source of truth is
-    ``clients[].roles``, and this keeps the derived field equal to the first
-    role of the first client that has one (the clients' side, which is what
-    the old field described). It survives only for the gabarits —
-    ``{{dossier.role}}``, its feminine form, and the demandeur/défendeur
-    intitulé positions all read it. Editing ``role`` by hand is pointless:
-    the next save recomputes it.
-    """
+    """Derive dossier-level ``role`` from ``clients[].roles`` for gabarits."""
     data["role"] = next(
         (c["roles"][0] for c in data.get("clients", []) if c.get("roles")),
         "",
@@ -444,14 +368,7 @@ def _derive_role(data: dict) -> None:
 
 
 def _rebuild_party_mirrors(data: dict) -> None:
-    """Rebuild the flat ID mirrors from the object arrays, in place.
-
-    ``client_ids``/``opposing_party_ids`` serve the ``array_contains``
-    queries; ``avocat_ids`` (July 2026) does the same for the per-party
-    avocat links, so the partie-deletion FK check can refuse to delete a
-    lawyer still referenced by a dossier. Single-field indexes only — no
-    composite needed.
-    """
+    """Rebuild ``client_ids``, ``opposing_party_ids``, and ``avocat_ids`` for single-field queries."""
     clients = data.get("clients", [])
     opposing = data.get("opposing_parties", [])
     data["client_ids"] = [c["id"] for c in clients]
@@ -471,9 +388,7 @@ def _validate(data: dict) -> list[str]:
     if not data.get("clients"):
         errors.append("Au moins un client doit être associé au dossier.")
 
-    # Per-party roles/avocat (July 2026). The form's whitelist parser cannot
-    # produce an invalid role, but a hand-crafted POST can; and a party
-    # cannot be its own lawyer.
+    # Per-party roles/avocat checks (also catches forged POST payloads).
     for entry in list(data.get("clients", [])) + list(
         data.get("opposing_parties", [])
     ):
@@ -775,8 +690,7 @@ def derive_prescription(doc: dict) -> dict:
         etype = ev.get("type")
         when = _coerce_event_date(ev.get("date"))
         if etype == "interruption_depot":
-            # Interruption continues until judgment (art. 2896) — nothing
-            # after it changes the picture until the instance ends.
+            # Judicial interruption suspends prescription through final judgment (art. 2896 C.c.Q.).
             return {"status": "interrompue", "date_effective": None}
         if etype in ("interruption_reconnaissance", "renonciation"):
             effective = (
@@ -796,13 +710,8 @@ def derive_prescription(doc: dict) -> dict:
 
     if effective is None:
         return {"status": "a_verifier", "date_effective": None}
-    # Montréal day + prorogation (2026-08-02) — prescription dates are
-    # already prorogued at computation, so this only fixes the clock: the
-    # old UTC date flipped « echue » up to five hours before the lawyer's
-    # own midnight. CIVIL calendar, the one the date was computed on: read
-    # back on the procedural one, a prescription acquired at the end of
-    # Friday 26 December 2025 would read « courante » through Monday the
-    # 29th (art. 82 C.p.c. prorogation that prescription does not get).
+    # Montréal day on CIVIL calendar (art. 2879 C.c.Q.; prescription never gets
+    # art. 82 C.p.c. procedural 26 Dec / 2 Jan extensions).
     status = (
         "echue"
         if deadlines.is_past_due(effective, regime=deadlines.CIVIL)
@@ -814,19 +723,9 @@ def derive_prescription(doc: dict) -> dict:
 def _apply_prescription_deadline(doc: dict) -> None:
     """Recompute ``prescription_date`` (the "date pour agir") in place.
 
-    The limitation deadline is derived from the recourse fields:
-    ``droit_action_date`` + the ``prescription_type`` period. An imprescriptible
-    recourse clears it. When the type/start date don't drive a computation
-    (unset, or "autre"), any existing/legacy ``prescription_date`` is left
-    untouched — so older dossiers carrying a manually-set date are never wiped.
-
-    Since July 2026 the date is read from ``compute_echeances``' principale
-    (the type-aware orchestration layer), whose PE/D/DR path calls
-    ``compute_date_pour_agir`` verbatim — identical arithmetic, pinned by
-    test. The direct-call fallback covers the actions with no dated
-    principale (a PA action returns only a defensive échéance) so a manually
-    confirmed period still computes exactly as before. ``date_avis`` is never
-    touched here — it is manual, confirmed by the lawyer on the form.
+    Reads from ``compute_echeances``' principale when present (falling back
+    to ``compute_date_pour_agir`` for defensive-only actions). Preserves manual
+    legacy dates when unset/"autre" and never touches manual ``date_avis``.
     """
     p_type = doc.get("prescription_type", "")
     if p_type == "imprescriptible":
@@ -884,23 +783,8 @@ def _suggest_next_file_number() -> str:
         return f"{year}-001"
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
-
-
 def _today_midnight_utc() -> datetime:
-    """Today on the MONTRÉAL calendar, stored at midnight UTC — the house
-    date-only convention, for the auto-stamped ``opened_date`` /
-    ``closed_date`` (lot 4a).
-
-    Both fields are DATE-ONLY values: rendered through ``strftime`` on the
-    Aperçu card and the form, emitted by ``mcp.tools.date_str``, and fed to
-    ``retention_date``. They used to be stamped with
-    ``datetime.now(timezone.utc)`` — a timestamp — so a dossier closed after
-    20:00 (19:00 in winter) read TOMORROW's date, and its retention date a
-    day late, with no error anywhere (the 2026-08-02 evening-band class,
-    fixed for trust in lot 0b by the same helper). A value the caller
-    supplies is kept as supplied.
-    """
+    """Return today on the Montréal calendar at UTC midnight for date-only fields (Rule 5)."""
     t = deadlines.today_mtl()
     return datetime(t.year, t.month, t.day, tzinfo=timezone.utc)
 
@@ -1046,16 +930,7 @@ def _migrate_parties(doc: dict) -> dict:
 
 
 def _migrate_forum_type(doc: dict) -> dict:
-    """Split the retired "autre" forum_type into administratif/federal in place.
-
-    The binary judiciaire/"autre" toggle became a four-way vocabulary in July
-    2026; the stored forum slug's category says which branch an "autre" doc
-    belongs to. Same contract as :func:`_migrate_mandate_type`: called from
-    :func:`_migrate_parties`, so every read path sees a current value and the
-    write-back happens on the next ``set()``. A dangling slug (removed from
-    the reference table) falls back to "judiciaire" with the forum cleared —
-    the tribunal name it wrote at save time survives as plain text.
-    """
+    """Normalize retired ``autre`` ``forum_type`` from forum slug on read (persisted on next save)."""
     if doc.get("forum_type") != "autre":
         return doc
     forum = reference.get_forum(doc.get("forum", ""))
@@ -1084,16 +959,7 @@ def _migrate_mandate_type(doc: dict) -> dict:
 
 
 def _migrate_trust(doc: dict) -> dict:
-    """Default the trust-accounting fields on legacy dossiers in place (Phase K).
-
-    Same contract as the other read-time migrations (called from
-    :func:`_migrate_parties`): a dossier that predates Phase K carries none of
-    the three fields, and every caller — detail, lists, MCP, and
-    ``models/trust.py`` itself — must see ``0`` / ``{}`` rather than ``None``.
-    ``setdefault`` never clobbers a real stored value; the write-back happens on
-    the next ``set()``. No backfill — a dossier with no trust entries has a zero
-    balance by construction.
-    """
+    """Default missing trust-accounting balance fields to ``0`` / ``{}`` on read."""
     doc.setdefault("trust_balance", 0)
     doc.setdefault("trust_balance_by_client", {})
     doc.setdefault("trust_cleared_by_client", {})
@@ -1129,13 +995,8 @@ def _migrate_domaine(doc: dict) -> dict:
     return doc
 
 
-# Fields removed and popped on read so the next set() purges them from the
-# stored document (the purge-on-save pattern partie._migrate_mandataires uses).
-#
-#   notes / internal_notes — removed July 2026, superseded by the standalone
-#     `notes` collection.
-#   matter_type / objet — superseded July 2026 by the domaine/action taxonomy.
-#     _migrate_domaine reads them first (see the ordering note above).
+# Removed legacy fields popped after _migrate_domaine reads them so next save
+# purges them (``get_dossier`` must run _migrate_parties before _strip_removed_fields).
 _REMOVED_FIELDS = ("notes", "internal_notes", "matter_type", "objet")
 
 
@@ -1160,13 +1021,7 @@ def get_dossier(dossier_id: str) -> Optional[dict]:
 
 
 def get_dossier_strict(dossier_id: str) -> Optional[dict]:
-    """The dossier, ``None`` when it does not exist — and RAISES on a read
-    error, unlike :func:`get_dossier`, which swallows it into ``None``.
-
-    For a caller whose ``None`` means something (fixups of lot 2A: a
-    template rename checked against its source dossier must tell « that
-    dossier was deleted » from « the store could not answer »). Same shape
-    as ``get_dossier``: migrations applied, removed fields purged."""
+    """Fetch a dossier strictly (propagates read errors); ``None`` when absent."""
     if not is_addressable_id(dossier_id):
         return None
     doc = db.collection(COLLECTION).document(dossier_id).get()
@@ -1176,28 +1031,7 @@ def get_dossier_strict(dossier_id: str) -> Optional[dict]:
 
 
 def get_dossier_by_file_number(file_number: str) -> Optional[dict]:
-    """The dossier bearing *file_number*, or None when none does.
-
-    RAISES on query failure, deliberately unlike ``get_dossier``, which
-    swallows to None. A caller whose next move is « it does not exist, so
-    create it » must fail CLOSED: a swallowed error reads as « absent » and
-    mints a duplicate — and the MCP connector, which can never delete
-    anything, has no way back from one.
-
-    Exists because the connector's file_number lookup used to filter
-    ``list_dossiers_page(limit=200)`` in Python — the 200 most recently
-    OPENED dossiers. The dossiers of a historical import are by construction
-    the OLDEST opened_dates in the base, so past 200 dossiers the question
-    « does 2014-007 already exist? » answered « no » for a dossier that does.
-
-    The match is EXACT after stripping (a Firestore equality is), where the
-    old Python filter folded case. File numbers here are « YYYY-NNN », so
-    the fold never mattered; the exactness is stated in the tool description
-    so a caller does not read a miss as proof of absence.
-
-    Returns the SAME shape as ``get_dossier`` — migrations applied, removed
-    fields purged — so a caller never has two shapes to handle.
-    """
+    """Exact match on stripped *file_number* (propagates query errors, fails closed)."""
     wanted = (file_number or "").strip()
     if not wanted:
         return None
@@ -1275,42 +1109,11 @@ def list_dossiers(
 
 
 def list_dossiers_by_status_strict(status: str) -> list[dict]:
-    """Every dossier of *status*, newest opened first — the QUERY strict,
-    each DOCUMENT tolerant (fixes of lot 4, for the DavX5 discovery).
+    """Every dossier of *status*, newest opened first — query strict, document tolerant.
 
-    Written for the root Depth:1 PROPFIND (``dav/__init__.py``), which
-    advertises one collection per active dossier. It used to read through
-    :func:`list_dossiers`, which fails OPEN twice over:
-
-    * a failed QUERY answered ``[]`` — and discovery then advertised ZERO
-      dossier collections in a well-formed 207, a false statement about the
-      firm (DavX5 then re-probes every collection it holds, one PROPFIND
-      each, and deletes those that answer 403/404/410 — see
-      :func:`get_dossier_for_dav`, whose strictness is what actually keeps
-      them through an outage). Here the query failure PROPAGATES: the
-      caller answers 503 + ``Retry-After``;
-    * one DOCUMENT the party migration cannot read (a legacy client entry
-      with no ``id`` — ``_migrate_parties`` raises a ``KeyError``) raised
-      inside the same ``try`` and emptied the WHOLE status. Here it is
-      SKIPPED, logged through the typed helper (ERROR, the document id
-      only — never a title or a name), and every other dossier is listed.
-      Such a dossier's own collection answers 404 (:func:`get_dossier_for_dav`
-      applies the same per-document rule, :func:`_dav_document`), so
-      advertising it would only point the phone at a dead URL.
-
-    A document whose stored ``id`` disagrees with its document id is skipped
-    the same way (the collection URL is the document id); an absent ``id``
-    is taken from the document id. A stored ``opened_date`` that is not a
-    timezone-aware datetime sorts as the oldest instead of raising in the
-    sort (a ``TypeError`` there
-    would have turned one bad date into a 503 of the whole discovery). An
-    unknown *status* raises ``ValueError`` before any read:
-    :func:`list_dossiers` IGNORES a filter outside :data:`VALID_STATUSES`
-    and returns every dossier, which would advertise the whole firm.
-
-    Same order as :func:`list_dossiers`'s default (newest opened first,
-    same-day ties by creation), so the listing it replaced is reproduced
-    byte for byte.
+    Used by CalDAV root PROPFIND discovery: query errors propagate (503 Retry-After),
+    invalid *status* raises ``ValueError``, and individual unreadable/mismatched-ID
+    documents are skipped and logged by ID only (matching :func:`get_dossier_for_dav`).
     """
     if status not in VALID_STATUSES:
         raise ValueError("list_dossiers_by_status_strict needs a valid status")
@@ -1352,33 +1155,11 @@ def _dav_document(snap) -> dict:
 
 
 def get_dossier_for_dav(dossier_id: str) -> Optional[dict]:
-    """The dossier a DAV collection URL names — STRICT on the read, TOLERANT
-    on the document (review of the fixes of lot 4).
+    """The dossier a DAV collection URL names — query strict, document tolerant.
 
-    For ``dav.dossier_collections._resolve_scope`` (PROPFIND, REPORT and
-    PUT of ``/dav/dossier-<id>/``), which read through the fail-open
-    :func:`get_dossier`: a Firestore blip answered **404** — the one answer
-    DavX5 acts on destructively. Its collection refresh (davx5-ose
-    ``HomeSetRefresher``, then ``CollectionsWithoutHomeSetRefresher``) marks
-    every collection the home-set listing did not return « without
-    home-set » — ALL of them when the root PROPFIND itself failed, a 503
-    included, since that catch rethrows nothing but 403/404/410 — then
-    PROPFINDs each one at Depth:0 and DELETES it locally on a 403/404/410,
-    while any other HTTP error aborts the refresh (retried later) and keeps
-    it. So during an outage the root's 503 protects nothing by itself: the
-    collection's own answer decides, and it must be a 503 too. Here the
-    READ propagates (the caller answers 503 + ``Retry-After``).
-
-    ``None``: the document does not exist — or exists but DAV cannot serve
-    it (:func:`_dav_document` raised: a stored ``id`` not its own, a legacy
-    party entry the migration cannot read), logged by id. The collection
-    then answers 404 exactly as the root leaves it out of discovery: a
-    legacy entry behaves as it did before (the fail-open read swallowed the
-    same error), and a stored ``id`` not its own — once served under an
-    href naming that stored id, itself a dead URL — now 404s too. A 503
-    there would abort, refresh after refresh, the re-probe of every
-    collection queued behind it. Same shape as :func:`get_dossier`
-    (migrations applied, removed fields purged).
+    Read errors propagate (so DavX5 receives 503 + Retry-After rather than 404,
+    which triggers local collection deletion); unreadable documents return
+    ``None`` (logged by ID) matching root discovery.
     """
     snap = db.collection(COLLECTION).document(dossier_id).get()
     if not snap.exists:
@@ -1392,17 +1173,10 @@ def get_dossier_for_dav(dossier_id: str) -> Optional[dict]:
 
 
 def _newest_opened_first_key(dossier: dict) -> tuple[datetime, float]:
-    """Sort key for « newest opened first » in the PYTHON-sorted lists
-    (:func:`list_dossiers`, :func:`list_dossiers_for_partie`).
+    """Sort key (``opened_date``, ``created_at`` tie-break) for Python-sorted lists.
 
-    ``opened_date`` is DATE-ONLY since lot 4a (midnight UTC), so two
-    dossiers opened the same day tie on it — and a stable sort then kept
-    the stream order, the document-id order of random UUIDs: the partie's
-    fiche and the dossier search listed a day's dossiers shuffled, where
-    the old timestamp stamps had kept them chronological. ``created_at``
-    (a true timestamp on every document, Rule 7) breaks the tie. The
-    cursor-paginated list orders in Firestore on ``(opened_date, id)`` and
-    cannot take this key without a new index (documented).
+    ``opened_date`` is date-only midnight UTC, so ``created_at`` orders same-day
+    dossiers chronologically.
     """
     opened = (dossier.get("opened_date")
               or datetime.min.replace(tzinfo=timezone.utc))
@@ -1430,20 +1204,10 @@ def _page_query(status_filter: Optional[str] = None) -> "firestore.Query":
 
 
 def count_dossiers_page(status_filter: Optional[str] = None) -> Optional[int]:
-    """Rows in the filtered set, or None when the count could not be read.
+    """Rows in the filtered set, or ``None`` (never ``0``) when unreadable.
 
-    Runs on the SAME query object as the page read — order_by INCLUDED — so
-    the SAME composite index serves both. An aggregation forwards its nested
-    query verbatim, and a COUNT adds no aggregated field to trail the index.
-    Dropping the order_by makes the backend apply its own implicit ordering,
-    a THIRD ordering that FAILS (measured 2026-09-07 against production).
-
-    That shared ordering also keeps the count HONEST: an order_by excludes
-    documents missing the key, from the count and the page read alike, so
-    the two can never disagree (cross-checked against a bare collection
-    COUNT: gap of 0).
-
-    Returns None, NEVER 0, on failure — « Page 7 / 0 » is a confident lie.
+    Shares :func:`_page_query` (with ``order_by``) so count and page share one
+    composite index and agree on documents missing ``opened_date``.
     """
     try:
         values = _aggregation_values(_page_query(status_filter).count(alias="n").get())
@@ -1484,10 +1248,7 @@ def list_dossiers_page(
     try:
         query = _page_query(status_filter)
         if offset:
-            # An ABSOLUTE page read, for a « Fin » / « ±N » leap. Same
-            # ordering, so the same index — Firestore emits ONE query
-            # (order_by -> offset -> limit). It bills the skipped documents,
-            # which is why `page` is clamped before it ever reaches here.
+            # Absolute jump query (requires clamped `page` since Firestore bills skipped docs).
             query = query.offset(offset)
 
         # decode_cursor yields the values in encode order: [opened_date, id].
@@ -1520,19 +1281,10 @@ PICKER_FIELDS = ("file_number", "title", "opened_date", "created_at")
 
 
 def list_dossiers_for_picker() -> list[dict]:
-    """Every dossier as the documents browser's <select> shows it (2026-11-12):
-    ``id``, ``file_number`` and ``title``, newest opened first, same-day
-    ties by creation — :func:`list_dossiers`' default order.
+    """Projected ``id``, ``file_number``, and ``title`` for dossier pickers (newest first).
 
-    A PROJECTION, for a DISPLAY-only list: it reads four small fields where
-    :func:`list_dossiers` streamed every dossier whole (party arrays,
-    registers, prescription events) to print two of them. A projection is
-    safe here because the picker prints exactly what it selects — unlike a
-    figure computed from a projection, where a forgotten field would read
-    as zero (``models/full_reads``).
-
-    STRICT: a read error PROPAGATES. The route then shows the list as
-    unavailable instead of a select that silently offers no dossier.
+    Uses a projection safely because the picker renders only what it projects,
+    and propagates read errors strictly.
     """
     rows = []
     for snap in db.collection(COLLECTION).select(list(PICKER_FIELDS)).stream():
@@ -1565,30 +1317,14 @@ def update_dossier(
     expected_etag: Optional[str] = None,
     kyc_source: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Update an existing dossier. Returns (updated_doc, errors).
+    """Update an existing dossier. Returns ``(updated_doc, errors)``.
 
-    ``expected_etag`` (keyword-only): when given, the write commits only if
-    the stored etag is still that one, checked in a transaction
-    (``models.concurrency``); a stale one returns ``[STALE_ETAG_ERROR]``
-    and writes nothing. ``None`` is the unchanged path — including its
-    last-moment re-read of the trust fields, which the guarded path does
-    not need (see the comment at that re-read).
-
-    Party links (lot 4a). Whatever the caller — the web form, which posts
-    the whole ``clients`` / ``opposing_parties`` arrays, or the connector —
-    the rules below are computed from the ARRAYS, never from the
-    ``client_ids`` mirror (a caller never sends the mirror; it is rebuilt
-    only after validation, so comparing it would compare the old mirror
-    with itself and never fire):
-
-    * a contact may not become a client AND an opposing party
-      (:func:`_party_shape_errors` — grow-only, so a legacy duplicate never
-      locks the dossier out of editing);
-    * a party a signification names cannot leave the dossier;
-    * a client who has EVER had a trust entry on the dossier cannot leave
-      its clients (:func:`_client_trust_errors`, fail closed);
-    * every link that leaves the dossier is journaled in ``audit_events``
-      (``dossier_party``) after the commit (:func:`_journal_party_detaches`).
+    ``expected_etag`` commits transactionally via ``models.concurrency``.
+    Party link rules validate against the ``clients``/``opposing_parties`` arrays
+    (not ``client_ids``, rebuilt post-validation): cross-side overlap is
+    grow-only, served parties cannot leave, clients with trust history cannot
+    leave (fail closed), and detached links journal in ``audit_events``
+    (``dossier_party``) post-commit.
     """
     doc, errors, _journaled = _update_dossier(
         dossier_id, data, expected_etag, kyc_source=kyc_source,
@@ -1603,11 +1339,7 @@ def _update_dossier(
     *,
     kyc_source: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], int]:
-    """:func:`update_dossier`'s body, plus the number of party detaches
-    journaled — which the link helpers below report. *guard* is the public
-    ``expected_etag``, same contract; every other caller goes through the
-    public wrapper (the one ``tests/test_concurrency_models.py`` proves).
-    """
+    """Body of :func:`update_dossier`, also returning the count of party detaches journaled."""
     expected_etag = guard
     existing = get_dossier(dossier_id)
     if not existing:
@@ -1689,23 +1421,9 @@ def _update_dossier(
     # Derive the prescription deadline ("date pour agir") from the recourse fields.
     _apply_prescription_deadline(merged)
 
-    # Trust balances live on this document but are owned EXCLUSIVELY by
-    # models/trust.py, which updates them transactionally (Phase K). This
-    # full-document set() would otherwise persist whatever `existing` held when
-    # this function started — clobbering a trust write that committed in the
-    # meantime. A stale-HIGH cleared balance could later permit an overdraft,
-    # so re-read the three fields at the last moment and let the trust layer's
-    # values win. Best-effort: on a read blip, keep `existing`'s already-fresh
-    # values rather than block an unrelated dossier edit — the register in
-    # trust_transactions is the source of truth and
-    # scripts/verify_trust_integrity.py catches any residual drift.
-    #
-    # The GUARDED path (expected_etag given) skips this re-read: it is
-    # subsumed, atomically, by the etag comparison. Every trust write to a
-    # dossier regenerates its etag (models/trust.py stamps each dossier
-    # update with provenance.update_fields), so a trust write that landed
-    # since `existing` was read makes the transaction refuse the whole save
-    # as stale — nothing is clobbered, and nothing is refreshed either.
+    # Trust balances are owned transactionally by models/trust.py. On the
+    # unguarded path (expected_etag is None), re-read them just before set() so
+    # an intervening trust write is not overwritten (guarded saves abort via etag).
     if expected_etag is None:
         try:
             snap = db.collection(COLLECTION).document(dossier_id).get()
@@ -1779,7 +1497,7 @@ def confirm_dossier_conflict_check(
     par: str,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Lawyer confirmation of a dossier-level ``conflict_check`` (D7)."""
+    """Record lawyer confirmation of a dossier-level ``conflict_check`` (web-only)."""
     who = str(par or "").strip()
     if not who:
         raise ValueError("confirm_dossier_conflict_check needs the confirming party")
@@ -1828,12 +1546,8 @@ def confirm_dossier_conflict_check(
     return saved, []
 
 
-# ── Party links (lot 4a) ──────────────────────────────────────────────────
-#
-# A dossier's parties are two arrays of ``{id, name, roles, avocat_id,
-# avocat_name}`` entries. The web form posts them WHOLE; the connector (lot
-# 4b) edits one entry at a time through the helpers below. The rules live
-# here, in the model, so both paths meet the same ones.
+# Party links
+# Single-entry mutations for ``clients`` / ``opposing_parties`` sharing model rules.
 
 PARTY_SIDES: tuple[str, ...] = ("clients", "opposing_parties")
 PARTY_SIDE_LABELS = {
@@ -2431,15 +2145,8 @@ def refresh_party_names(
     return [_refresh_one(dossier, contacts)], []
 
 
-# Child collections that BLOCK a dossier's deletion:
-# (collection name, plural French label)
-#
-# « folders » is deliberately NOT here any more (2026-09-30). Since the
-# default tree every dossier holds eighteen folders from its creation: kept
-# as a blocking child, it would have made every new dossier undeletable. A
-# FOLDER is not content — it is the filing tree — and an empty one leaves
-# with its dossier, in the same transaction (see ``delete_dossier``). What
-# a folder can HOLD (documents) still blocks.
+# Child collections that block a dossier's deletion (``folders`` omitted:
+# empty filing folders delete atomically with the dossier).
 _CHILD_COLLECTIONS = (
     ("documents", "documents"),
     ("timeentries", "entrées de temps"),
@@ -2449,10 +2156,8 @@ _CHILD_COLLECTIONS = (
     ("tasks", "tâches"),
     ("notes", "notes"),
     ("protocols", "protocoles"),
-    # Trust (Phase K): a dossier that has EVER had a fidéicommis entry can never
-    # be deleted — the register is permanent, even at a zero balance. Because
-    # trust_transactions rows are never hard-deleted, the existence check
-    # enforces "ever existed" (spec §6.3). Archive the dossier instead.
+    # Permanent trust register: a dossier that ever held trust funds cannot be
+    # deleted even at zero balance (archive instead).
     ("trust_transactions", "opérations fiduciaires"),
 )
 
@@ -2698,57 +2403,19 @@ def count_open() -> int:
         return 0
 
 
-# The statuses whose dossiers still carry a running limitation period. An
-# « en_attente » dossier is ON HOLD, not closed: its prescription keeps
-# running in law whatever the file's workflow state, so it must alert
-# exactly like an « actif » one. Until lot 0b (2026-09-27) the query read
-# ``status == actif`` only, and putting a dossier on hold silenced its
-# deadline on the dashboard AND in the MCP briefing, in perfect silence.
+# Statuses whose dossiers still carry a running limitation period (``en_attente``
+# dossiers stay on hold legally, so their limitation periods continue running).
 PRESCRIPTION_ALERT_STATUSES: tuple[str, ...] = ("actif", "en_attente")
 
 
 def list_prescription_alerts(cutoff: datetime, limit: int = 50) -> list[dict]:
     """Return open dossiers with a prescription date on or before *cutoff*.
 
-    « Open » means every status of :data:`PRESCRIPTION_ALERT_STATUSES`
-    (``actif`` and ``en_attente``). ONE query PER STATUS, each on the
-    existing ``dossiers`` composite index (status ASC, prescription_date
-    ASC) — ``status == <s>`` AND ``prescription_date <= cutoff``, ordered by
-    prescription_date ascending and bounded by *limit* — merged and sorted
-    here in Python. Never a single ``status in (…)`` + ``order_by``: that is
-    a different query shape, and a shape the index does not serve fails
-    until an index builds, degrading this view to an EMPTY LIST — the worst
-    possible failure mode for a limitation deadline. Dossiers without a
-    prescription date are excluded automatically: Firestore range filters
-    never match null/missing values. Legacy party fields are migrated on
-    read, like every other dossier read path.
-
-    A dossier carrying a ``prise_action_date`` is dropped: the recourse has
-    been filed, so the deadline no longer looms. That filter lives HERE, and
-    in Python, for three reasons:
-
-    * both consumers must agree — the dashboard (``routes/dashboard.py``) and
-      the MCP ``get_agenda`` tool (``mcp/handlers.py``). Silencing only the
-      dashboard would leave Claude warning about a prescription that has
-      already been interrupted — advice that is actively wrong;
-    * a third ``.where()`` would need a new composite index, and until it
-      finished building the query would fail and the view degrade to an EMPTY
-      LIST — the worst possible failure mode for a limitation deadline;
-    * a server-side ``== None`` would not match documents where the key is
-      simply ABSENT, which is every pre-existing dossier (the field is
-      additive, with no migration). Every current alert would vanish, in
-      silence.
-
-    Each status query degrades ON ITS OWN: a failed read is logged (ERROR,
-    ``log_unexpected``) and skipped, so an outage of one never hides the
-    other's alerts; one row the party migration cannot read is alerted as
-    stored rather than dropping its whole query. The
-    « result window full » warning is likewise judged PER QUERY, on its RAW
-    count. Rows are de-duplicated by id: the two reads are not one
-    snapshot, so a dossier whose status flips between them would otherwise
-    alert twice. The result may therefore hold up to ``2 * limit`` rows.
-
-    Returns [] when every query failed (the dashboard degrades gracefully).
+    Queries each status in :data:`PRESCRIPTION_ALERT_STATUSES` separately on
+    ``(status ASC, prescription_date ASC)`` (avoiding ``in`` queries and extra
+    filter dimensions that omit legacy docs missing ``prise_action_date``),
+    drops dossiers with ``prise_action_date`` in Python so dashboard and MCP
+    agree, and degrades per status rather than hiding the other's alerts.
     """
     raw: list[dict] = []
     seen: set[str] = set()
@@ -2776,11 +2443,8 @@ def list_prescription_alerts(cutoff: datetime, limit: int = 50) -> list[dict]:
             try:
                 rows.append(_migrate_parties(doc))
             except Exception:
-                # One legacy row the party migration cannot read used to
-                # drop its WHOLE status query (the comprehension sat inside
-                # the try above). The row is alerted as stored — the
-                # migration only reshapes party fields, and the prescription
-                # fields the alert reads are untouched by it.
+                # Isolate per-row party migration errors so one bad legacy row still
+                # surfaces its prescription alert instead of dropping the query.
                 log_unexpected("list_prescription_alerts: row migration failed",
                                dossier_id=str(doc.get("id") or ""))
                 rows.append(doc)
@@ -2806,23 +2470,15 @@ def list_prescription_alerts(cutoff: datetime, limit: int = 50) -> list[dict]:
     # excludes documents without one).
     raw.sort(key=lambda d: d.get("prescription_date"))
 
-    # Silencing + the effective window run through derive_prescription
-    # (WP13): a depot event — or the legacy prise_action_date it folds
-    # in — silences (art. 2896: interrupted until judgment); a
-    # reconnaissance/suspension pushes the EFFECTIVE date, possibly past
-    # the cutoff. Events only push dates LATER, so the raw-date server
-    # query over-fetches, never under-fetches — no new index. Rows kept
-    # with no effective date are « a_verifier »: alerted, flagged
-    # unverified, never silently dropped.
+    # Silence and project effective dates via derive_prescription (events only
+    # push dates later, so the raw-date query never under-fetches). Rows
+    # without an effective date surface as « a_verifier » rather than dropping.
     out = []
     for d in raw:
         try:
             derived = derive_prescription(d)
         except Exception:
-            # A row the derivation cannot read is ALERTED as « a_verifier »
-            # on its raw date, never dropped — and it no longer empties the
-            # whole list, as it did through the old enclosing try. A bug in
-            # the one derivation seam is unexpected: ERROR, typed helper.
+            # Surface derivation failures as « a_verifier » rather than dropping.
             log_unexpected("list_prescription_alerts: derivation failed")
             derived = {"status": "a_verifier", "date_effective": None}
         if derived["status"] in ("interrompue", "imprescriptible"):
@@ -2844,8 +2500,7 @@ def count_dossiers_for_partie_strict(partie_id: str) -> int:
     """
     q1 = db.collection(COLLECTION).where(filter=FieldFilter("client_ids", "array_contains", partie_id))
     q2 = db.collection(COLLECTION).where(filter=FieldFilter("opposing_party_ids", "array_contains", partie_id))
-    # avocat_ids (July 2026): a partie linked as a party's LAWYER is
-    # referenced too — deleting it would leave a dead clickable link.
+    # Also include avocat_ids so a contact linked as a lawyer cannot be deleted.
     q3 = db.collection(COLLECTION).where(filter=FieldFilter("avocat_ids", "array_contains", partie_id))
     ids = (
         {doc.id for doc in q1.stream()}
@@ -2872,18 +2527,13 @@ def _dossiers_for_partie(partie_id: str) -> list[dict]:
             if d.get("id") not in seen:
                 seen.add(d["id"])
                 results.append(d)
-    # Newest opened first, same-day ties by creation (date-only
-    # opened_date since lot 4a — see _newest_opened_first_key).
+    # Newest opened first, same-day ties by creation (_newest_opened_first_key).
     results.sort(key=_newest_opened_first_key, reverse=True)
     return results
 
 
 def list_dossiers_for_partie(partie_id: str) -> list[dict]:
-    """Return all dossiers linked to a partie, newest first.
-
-    Fails OPEN to ``[]`` — a display reader (the contact's fiche). A caller
-    that DECIDES on the answer uses :func:`list_dossiers_for_partie_strict`.
-    """
+    """Return all dossiers linked to a partie, newest first (fails open to ``[]``)."""
     try:
         return _dossiers_for_partie(partie_id)
     except Exception:
@@ -2891,20 +2541,10 @@ def list_dossiers_for_partie(partie_id: str) -> list[dict]:
 
 
 def list_dossiers_for_partie_strict(partie_id: str) -> list[dict]:
-    """:func:`list_dossiers_for_partie`, but read errors PROPAGATE.
-
-    For a write that relies on the answer (the per-contact name refresh,
-    the connector's KYC eligibility from lot 4b): read through the display
-    lister, an outage would read as « this contact is on no dossier ». An
-    empty id is refused before any read (an ``array_contains ""`` would
-    answer nothing, but « nothing » is not an answer to a blank question).
-    """
+    """Strict counterpart of :func:`list_dossiers_for_partie` (propagates read errors)."""
     if not isinstance(partie_id, str) or not partie_id.strip():
         raise ValueError("list_dossiers_for_partie_strict needs a partie id")
     return _dossiers_for_partie(partie_id)
-
-
-# ── RFC-5545 VJOURNAL serialization ───────────────────────────────────────
 
 
 def dossier_to_vjournal(dossier: dict) -> str:

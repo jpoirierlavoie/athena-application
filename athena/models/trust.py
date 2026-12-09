@@ -1,28 +1,16 @@
-"""Trust accounting (« comptabilité en fidéicommis ») — Phase K.
+"""Trust accounting (« comptabilité en fidéicommis »).
 
-Two registers built on ONE collection (``trust_transactions``): the *journal
-de caisse* (unfiltered, chronological, running balance) and the *carte-client*
-(the same rows filtered to one ``(dossier_id, client_id)`` couple). See
-``SPEC_PHASE_K_FIDEICOMMIS.md``.
+Firestore collections: ``trust_accounts``, ``trust_transactions``,
+``trust_reconciliations``, ``counters`` (``trust-{account_id}`` per account,
+Rule 6 exception). Builds both the chronological *journal de caisse* and the
+per-``(dossier_id, client_id)`` *carte-client*.
 
-Binding divergences from the house patterns (spec §2), all deliberate:
-
-* **No ``update_*`` / ``delete_*``.** An accounting register is append-only and
-  corrected only by reversal. The one controlled mutation is the two-step
-  lifecycle (``en_circulation`` → ``compensée`` | ``annulée``); exactly three
-  fields are write-once mutable (``status``, ``cleared_date``,
-  ``reconciliation_id``).
-* **The overdraft control lives inside the Firestore transaction**, on the same
-  read-set as the write (§5). It is the module's most serious guarantee.
-* **The module fails CLOSED.** Any read failure during balance verification
-  aborts the write; list views surface an error state, never a silently empty
-  register.
-
-The first section is the **pure**, Firestore-free layer (spec §6.1): the balance
-arithmetic, the disbursement control, the reconciliation variance, and the
-Barreau-column projection. It carries the test suite (``tests/test_trust.py``).
-The Firestore data-access functions live in the second section and are the only
-part that touches ``db``.
+Register invariants:
+* Append-only: no update/delete of transactions (corrected only by reversal);
+  only ``status``, ``cleared_date``, and ``reconciliation_id`` mutate via the
+  ``en_circulation`` -> ``compensée`` | ``annulée`` lifecycle.
+* Overdraft control and lock-floor checks run inside the write transaction on
+  its read-set and fail closed on any read error.
 """
 
 import logging
@@ -35,8 +23,7 @@ from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from models import aggregation_values, concurrency, db, full_reads, provenance
-# ``balance_of`` — the one balance a fee payment is capped on. models.invoice
-# imports neither register (it names their collections as literals): no cycle.
+# models.invoice imports neither register (no import cycle).
 from models import invoice as invoice_model
 from models import releve_conciliation
 from models.record_ids import is_addressable_id
@@ -60,7 +47,6 @@ from utils.tracing_setup import span
 
 logger = logging.getLogger(__name__)
 
-# ── Collection + counter names ─────────────────────────────────────────────
 ACCOUNTS_COLLECTION = "trust_accounts"
 TRANSACTIONS_COLLECTION = "trust_transactions"
 RECONCILIATIONS_COLLECTION = "trust_reconciliations"
@@ -68,32 +54,17 @@ COUNTERS_COLLECTION = "counters"
 
 
 def _counter_id(account_id: str) -> str:
-    """Firestore doc id of an account's monotonic sequence counter (§3.5)."""
+    """Firestore doc ID of an account's monotonic sequence counter."""
     return f"trust-{account_id}"
 
 
-# ── Closed vocabularies (spec §3) ──────────────────────────────────────────
 VALID_ACCOUNT_TYPES = ("général", "spécial")
 VALID_ACCOUNT_STATUSES = ("actif", "fermé")
 
 VALID_DIRECTIONS = ("recette", "déboursé")
 VALID_TX_STATUSES = ("en_circulation", "compensée", "annulée")
 
-# THE DECLARED TABLE OF PURPOSES (2026-11-11). Each purpose is declared ONCE,
-# in ``PURPOSE_TYPES``: its label, the family the « Objet » menu and the
-# « Types d'écritures » page group it under, where its counterparty
-# suggestions come from and what a new entry's field starts with
-# (``utils/contreparties``: the lawyer's decisions of 2026-11-11).
-# ``VALID_PURPOSES`` and ``PURPOSE_LABELS`` derive from it. The rule sets
-# below stay the rules; the families restate them (pinned by
-# tests/test_entry_types.py): « Sommes reçues » and « Sommes versées » are
-# the two directions ``PURPOSE_DIRECTIONS`` implies, the fee payment (always
-# a déboursé) among the second; « Compte bancaire » holds the purposes
-# without a dossier (``NO_DOSSIER_PURPOSES``) but the correction;
-# « Écritures particulières » the two reserved purposes; « Selon le cas »
-# the two that imply no direction yet need a dossier (« règlement »,
-# « autre »). The counterparty field's label follows the direction
-# (``PAYEE_LABELS``), never the purpose.
+# Authoritative table of trust purposes; VALID_PURPOSES, PURPOSE_LABELS, and UI groups derive from it.
 
 
 @dataclass(frozen=True)
@@ -122,13 +93,12 @@ PURPOSE_FAMILIES = {
 }
 _CLIENT_MONEY = ((cp.SOURCE_DOSSIER_CLIENTS, cp.SOURCE_CLIENTS),
                  cp.PREFILL_CHOSEN_CLIENT)
-#: In the order ``VALID_PURPOSES`` had before the table.
 PURPOSE_TYPES = {
     "avance_honoraires": PurposeType("Avance d'honoraires", "reçues", *_CLIENT_MONEY),
     "dépôt_client": PurposeType("Dépôt du client", "reçues", *_CLIENT_MONEY),
     "règlement": PurposeType("Règlement", "selon_le_cas",
                              (cp.SOURCE_DOSSIER_PARTIES,)),
-    # The fee payment names its payee from its own list (art. 58, D23).
+    # Art. 58 RLRQ c. B-1, r. 5: fee payments name their payee from the firm list.
     "virement_honoraires": PurposeType("Paiement d'honoraires", "versées"),
     "remise_client": PurposeType("Remise au client", "versées", *_CLIENT_MONEY),
     "déboursé_tiers": PurposeType(
@@ -146,44 +116,19 @@ PURPOSE_TYPES = {
 VALID_PURPOSES = tuple(PURPOSE_TYPES)
 VALID_METHODS = ("chèque", "virement", "traite", "dépôt_direct", "comptant")
 
-# Purposes allowed on an entry that has NO dossier/client beneficiary
-# (bank interest, bank fees, and reversals of those). Everything else must
-# name a (dossier, client) couple. See §5 guard "objet_sans_dossier_invalide".
+# Purposes permitted without a (dossier, client) beneficiary.
 NO_DOSSIER_PURPOSES = ("intérêts", "frais_bancaires", "correction")
 
-# Reserved for entries minted by ``reverse_transaction`` only — rejected at the
-# create route/path so reversal stays the sole way to produce one (§3.2, §5.2).
+# Reserved for reverse_transaction so reversals stay the sole creation path.
 REVERSAL_PURPOSE = "correction"
-# The purpose of BOTH legs of an inter-dossier transfer; a pair is linked by
-# ``related_transaction_id`` and reverses as one (see reverse_transaction).
-# RESERVED to :func:`create_inter_dossier_transfer` since decision D24
-# (2026-09-29): the public create path refuses it
-# (``virement_inter_dossiers_réservé``) — until then the web entry form
-# offered it, and every such entry was a SINGLE leg, one client's balance
-# moved with no counter-leg anywhere. The legs already written stay in the
-# register and stay reversible alone (``_read_reverse``); the integrity
-# script's check 8 lists them as NOTES.
+# Reserved for create_inter_dossier_transfer (two linked legs via related_transaction_id;
+# legacy single-leg entries remain reversible alone).
 TRANSFER_PURPOSE = "virement_inter_dossiers"
-# The fee payment (« Paiement d'honoraires ») — the one purpose whose trust
-# leg is written together with its administration recette and the payment
-# on its invoice, in ONE transaction (``models/fee_payment``, lot 5a).
+# Written atomically with admin recette and invoice payment via models/fee_payment.
 FEE_PAYMENT_PURPOSE = "virement_honoraires"
 
-# The direction a purpose's NAME implies — « Dépôt du client » paid OUT, or
-# « Remise au client » paid IN, would print a line of the art. 38 register
-# whose Objet column says the opposite of the movement. Only the four
-# unambiguous purposes: « règlement », « autre », « intérêts » and « frais
-# bancaires » go either way, the fee payment keeps its own composite path
-# (always a déboursé), and the two reserved purposes are the model's.
-#
-# A RULE of this module since decision D24 (2026-09-29): the public create
-# path refuses an incoherent pair (``objet_sens_incohérent``) for EVERY
-# caller — the web form included, which used to accept any pairing, and the
-# connector, which refused it first (lot 5b review) and still repeats the
-# refusal naming its own arguments. Entries already written are untouched
-# (the register is append-only) and stay reversible;
-# ``scripts/verify_trust_integrity`` check 8 keeps listing them, from this
-# same map, as NOTES.
+# Implied direction for non-ambiguous purposes so art. 38 register wording matches cash flow
+# (legacy entries with historical mismatches remain reversible in the append-only register).
 PURPOSE_DIRECTIONS = {
     "avance_honoraires": "recette",
     "dépôt_client": "recette",
@@ -191,24 +136,16 @@ PURPOSE_DIRECTIONS = {
     "déboursé_tiers": "déboursé",
 }
 
-# ── Withdrawal rules of RLRQ c. B-1, r. 5 (verified 2026-09-25, D14) ───────
-# Art. 58: fees and disbursements leave the general trust account « seulement
-# par chèque tiré à l'ordre de l'avocat ou par virement à un compte qui n'est
-# pas un compte en fidéicommis » — the two methods a fee payment may use.
+# Withdrawal rules of RLRQ c. B-1, r. 5:
+# Art. 58: fee payments leave general trust only by cheque to lawyer or non-trust transfer.
 FEE_WITHDRAWAL_METHODS = ("chèque", "virement")
-# Art. 57: no cash withdrawal from a general trust account, « sous réserve de
-# l'article 72 »: a lawyer who must refund, « en tout ou en partie », a sum of
-# 7 500 $ or more RECEIVED in cash must refund it in cash. The threshold is on
-# the sum RECEIVED, not on the refund (a partial refund of a 10 000 $ cash
-# receipt MUST be in cash) — so the rule is verified against the receipt the
-# refund cites (``cash_receipt_id``), never against the refund's own amount.
+# Art. 57 / art. 72: cash withdrawals prohibited except partial/full refund of >= 7 500 $ cash receipt.
 CASH_METHOD = "comptant"
 CASH_REFUND_PURPOSE = "remise_client"
-CASH_REFUND_THRESHOLD = 750_000  # cents — 7 500 $, art. 72
+CASH_REFUND_THRESHOLD = 750_000  # cents (7 500 $, art. 72)
 
 VALID_RECONCILIATION_STATUSES = ("brouillon", "complétée")
 
-# ── French display labels ──────────────────────────────────────────────────
 DIRECTION_LABELS = {"recette": "Recette", "déboursé": "Déboursé"}
 TX_STATUS_LABELS = {
     "en_circulation": "En circulation",
@@ -218,9 +155,7 @@ TX_STATUS_LABELS = {
 # Declared in ``PURPOSE_TYPES``.
 PURPOSE_LABELS = {purpose: purpose_type.label
                   for purpose, purpose_type in PURPOSE_TYPES.items()}
-# The counterparty field's label, by direction: the two halves of the
-# register's column (``BARREAU_COLUMNS``, pinned by tests/test_entry_types.py).
-# A correction takes its original's (``payee_label_of``).
+# Counterparty field labels by direction (corrections use their original's direction).
 PAYEE_LABELS = {"recette": "Somme reçue de", "déboursé": "Bénéficiaire du débours"}
 #: The label when the direction is unknown: the register's whole column.
 PAYEE_LABEL_FALLBACK = " / ".join(PAYEE_LABELS.values())
@@ -267,12 +202,7 @@ RECONCILIATION_STATUS_LABELS = {
     "complétée": "Complétée",
 }
 
-# ── Barreau register columns, normative order (spec §8) ─────────────────────
-# Column 7 « Recette / Crédit » is split into TWO per-direction columns
-# (« Recette » for recettes, « Crédit » for déboursés) — the confirmed Barreau
-# sheet shape (user decision 2026-07-16), a deliberate divergence from the
-# single-signed column the written spec §8 assumed. ``to_barreau_row`` is the
-# single mapping the HTML table, CSV and PDF all consume.
+# Column 7 is split into Recette / Déboursé; to_barreau_row is the shared source for HTML, CSV, and PDF.
 BARREAU_COLUMNS = (
     ("date", "Date"),
     ("n_ref", "N/Réf"),
@@ -285,51 +215,26 @@ BARREAU_COLUMNS = (
     ("solde", "Solde"),
 )
 
-# Keys whose values are integer cents (exports divide by 100 for display).
+# Keys stored as integer cents (Rule 4).
 BARREAU_CENTS_KEYS = ("recette", "credit", "solde")
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Pure functions (spec §6.1) — no Firestore, no Flask, no now(). These carry
-# the test suite. Mirror invoice.compute_totals: module-level, importable
-# without the client.
-# ═══════════════════════════════════════════════════════════════════════════
-
-
 def compute_deltas(direction: str, amount: int, status: str) -> dict:
-    """Per-entry contribution of one entry to each of the three balances (§4.2).
+    """Return ``{"book", "cleared", "bank"}`` cent contributions for one entry.
 
-    Returns ``{"book": int, "cleared": int, "bank": int}`` — the signed amount
-    this single entry, in the given ``direction``/``status``, contributes.
-    ``amount`` is always positive; ``direction`` carries the sign.
-
-    * **book** — ``+amount`` for a recette, ``-amount`` for a déboursé, in
-      **every** status **including ``annulée``**. An annulée entry nets to zero
-      only *together with its reversal*, and the register is chronological, so
-      both must count (§4.2). This is the value shown as « Solde ».
-    * **cleared** — the control balance (never shown as « Solde »). Receipts
-      count **only once ``compensée``**; disbursements count while
-      ``compensée`` **or** ``en_circulation`` (a written cheque commits the
-      funds immediately); ``annulée`` contributes nothing.
-    * **bank** — the reconciliation anchor: **only ``compensée``** entries,
-      ``+amount`` recette / ``-amount`` déboursé.
-
-    This is the atom of every operation (spec §4.4):
-    a *create* applies ``compute_deltas(dir, amt, "en_circulation")``; a status
-    change (*clear* / *annul*) applies the difference of the new and old
-    contributions; a *reversal* is simply a new entry whose contribution is
-    ``compute_deltas`` of its own state. Summed in sequence order it yields the
-    running book balance (``recompute_running_balances``).
+    ``book`` counts every status including ``annulée`` (which nets with its
+    reversal); ``cleared`` counts ``compensée`` recettes and all non-annulled
+    déboursés; ``bank`` counts ``compensée`` only.
     """
     signed = amount if direction == "recette" else -amount
 
-    book = signed  # every status, including annulée
+    book = signed
 
     if status == "annulée":
         cleared = 0
     elif direction == "recette":
         cleared = amount if status == "compensée" else 0
-    else:  # déboursé — committed while compensée OR en_circulation
+    else:
         cleared = -amount
 
     bank = signed if status == "compensée" else 0
@@ -338,14 +243,7 @@ def compute_deltas(direction: str, amount: int, status: str) -> dict:
 
 
 def check_disbursement_allowed(cleared_balance: int, amount: int) -> tuple[bool, str]:
-    """The overdraft control (spec §4.3): a déboursé may only draw on cleared
-    funds. Allowed iff ``cleared_balance - amount >= 0`` (exactly zero is
-    legal). Returns ``(ok, reason)`` — ``reason`` is a machine-stable abort
-    string when refused, ``""`` when allowed.
-
-    Confirmed as REQUIRED (user decision 2026-07-16): keep this control; do not
-    relax to a book-balance-only check.
-    """
+    """Enforce trust overdraft control against cleared balance (never book balance)."""
     if cleared_balance - amount < 0:
         return False, "solde_compensé_insuffisant"
     return True, ""
@@ -357,28 +255,15 @@ def reconciliation_variance(
     outstanding_cheques: int,
     deposits_in_transit: int,
 ) -> int:
-    """Bank-reconciliation variance in cents (spec §3.3). MUST be 0 to complete.
-
-    ``variance = statement_balance + deposits_in_transit
-                 - outstanding_cheques - book_balance``
-    """
+    """Bank-reconciliation variance in cents (must be 0 to complete)."""
     return statement_balance + deposits_in_transit - outstanding_cheques - book_balance
 
 
 def to_barreau_row(tx: dict, view: str) -> dict:
-    """Project a trust transaction onto the Barreau register columns (§8).
+    """Project a trust entry onto :data:`BARREAU_COLUMNS` (HTML/CSV/PDF source).
 
-    ``view`` ∈ ``{"journal", "carte"}`` selects which frozen balance lands in
-    « Solde » — ``balance_after_account`` for the journal, ``balance_after_client``
-    for the carte-client. Column 7 is split into « Recette » (recettes) and
-    « Crédit » (déboursés); the inapplicable amount column is ``None`` so it
-    renders blank rather than ``0,00 $``. An ``annulée`` row appends
-    « (annulée) » to « Objet » (§8.3). Returns a dict keyed by ``BARREAU_COLUMNS``
-    keys — the single source for the HTML table, CSV and PDF.
-
-    The « Recette »/« Crédit » amounts and « Solde » are returned as integer
-    cents (exports divide by 100); ``date`` is returned as its raw stored value
-    for the export layer to format.
+    ``view`` (``journal`` | ``carte``) picks which frozen balance fills
+    ``solde``; amounts are integer cents (Rule 4).
     """
     direction = tx.get("direction", "")
     amount = tx.get("amount", 0)
@@ -404,15 +289,7 @@ def to_barreau_row(tx: dict, view: str) -> dict:
 
 
 def recompute_running_balances(txs: list[dict], view: str) -> list[int]:
-    """Recompute the running **book** balance for each row from scratch, in the
-    order given — verification only (spec §13); never used to render.
-
-    Sums ``compute_deltas(...)["book"]`` down ``txs`` (which the caller must
-    pass in ``sequence`` order — the whole account for ``view="journal"``, one
-    ``(dossier, client)`` couple for ``view="carte"``). Returns the running
-    book balance *after* each row, in input order, for comparison against the
-    frozen ``balance_after_account`` / ``balance_after_client`` on the rows.
-    """
+    """Recompute running book balances in input order for integrity verification only."""
     running = 0
     out: list[int] = []
     for tx in txs:
@@ -422,12 +299,6 @@ def recompute_running_balances(txs: list[dict], view: str) -> list[int]:
         out.append(running)
     return out
 
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Firestore data-access layer (spec §5–§7). Append-only register: no update or
-# delete of a transaction. The overdraft control and backdating guard live
-# INSIDE the transaction; every read failure aborts (fails CLOSED).
-# ═══════════════════════════════════════════════════════════════════════════
 
 from datetime import timedelta  # noqa: E402  (kept beside its only users)
 
@@ -441,20 +312,10 @@ _ISSUED_INVOICE_STATUSES = ("envoyée", "en_retard")
 def fee_invoice_client_refusal(
     invoice: dict, dossier: Optional[dict], client_id: Optional[str],
 ) -> Optional[str]:
-    """D21 (2026-09-29) — the abort reason a fee payment drawing *client_id*'s
-    trust funds against *invoice* is refused on, or ``None``. PURE: the
-    model judges it on the invoice and the dossier ITS transaction read, and
-    the connector repeats it on its own read, one rule for both.
+    """Return abort reason if *client_id*'s trust funds cannot pay *invoice*, else ``None``.
 
-    * ``facture_autre_client`` — the invoice is addressed to ANOTHER client
-      than the one whose funds would leave trust: one client's funds never
-      settle another client's invoice, whatever he may have authorised (no
-      override).
-    * ``facture_sans_client`` — the invoice names NO client (only an import
-      can lack one) and the dossier has MORE THAN ONE: nothing says whose
-      funds pay it, so none may. With exactly one client there is no one
-      else it could be addressed to, and the payment stands (the rule
-      before this refusal).
+    Refuses invoices addressed to another client (``facture_autre_client``)
+    and unaddressed invoices on multi-client dossiers (``facture_sans_client``).
     """
     invoice_client = str((invoice or {}).get("client_id") or "").strip()
     if invoice_client:
@@ -465,16 +326,7 @@ def fee_invoice_client_refusal(
 
 
 def invoice_trust_client(invoice: dict, dossier: Optional[dict]) -> Optional[str]:
-    """The client whose trust funds stand against *invoice* — by the rule of
-    :func:`fee_invoice_client_refusal`, the funds a fee payment may draw:
-    the client the invoice names; for an invoice naming none (only an import
-    can lack one), the dossier's ONLY client; otherwise ``None``, since
-    nothing says whose funds they would be. PURE.
-
-    Serves the note d'honoraires' ``{{facture.solde_fideicommis}}``
-    (``services/note_honoraires``, 2026-11-08): the balance it prints is
-    the one the fee payments on this invoice draw down.
-    """
+    """Return the client ID whose trust funds may settle *invoice*, or ``None``."""
     invoice_client = str((invoice or {}).get("client_id") or "").strip()
     if invoice_client:
         return invoice_client
@@ -484,15 +336,7 @@ def invoice_trust_client(invoice: dict, dossier: Optional[dict]) -> Optional[str
 
 
 def client_book_balance(dossier: Optional[dict], client_id: str) -> int:
-    """What the register holds in trust for *client_id* in *dossier*: the
-    carte-client's BOOK balance (« solde au registre ») — entries still in
-    circulation included, so a withdrawal just recorded is already deducted.
-
-    Every trust write keeps it on the dossier (``trust_balance_by_client``)
-    in the same commit as its entry, and ``scripts/verify_trust_integrity``
-    re-proves it; a couple that never moved holds nothing. PURE: the caller
-    reads the dossier, strictly when the figure is printed.
-    """
+    """Return the carte-client book balance in cents for *client_id* on *dossier*."""
     balances = (dossier or {}).get("trust_balance_by_client") or {}
     return int(balances.get(client_id, 0) or 0)
 
@@ -512,29 +356,10 @@ class _TxnAbort(Exception):
 
 
 class _OwnCommitLanded(Exception):
-    """A RE-RUN of a create body found the entry THIS call minted (review of
-    lot 5a, step 3 — the ``models/invoice._OwnCommitLandedError`` doctrine).
-
-    The id is minted BEFORE the transaction and known to no other writer, so
-    finding it can only mean an earlier attempt of this very call COMMITTED:
-    the commit RPC is retried under the same transaction id after a lost
-    answer (``ServiceUnavailable``), the retry is answered ``Aborted``, and
-    the ``transactional`` decorator re-runs the body over the writes that
-    landed. Unchecked, that re-run read the debited balances and the
-    advanced counter, then ``set()`` the SAME entry again under the next
-    sequence and applied its amount a SECOND time — to the account, to the
-    client's two balances, and (a fee payment) to the invoice — and reported
-    success. Raised by the FIRST read of the body, before any guard can
-    word the landed state as a refusal."""
+    """Transaction re-run detected its own already-committed pre-minted entry."""
 
 
-# The answer of a create whose transaction RAISED after a commit was
-# attempted, or whose re-run found its own landed entry (review of lot 5a,
-# step 3). A raise out of a commit does not prove that nothing landed: the
-# server can apply it and the answer be lost. It is therefore never worded
-# « nothing was written » — a retry of a create is a SECOND withdrawal of
-# client funds — and the connector (lot 5b) recognizes this constant to keep
-# its idempotency claim, as it does ``models.invoice.CREATE_OUTCOME_UNCERTAIN``.
+# Never claim "nothing was written" after an ambiguous commit error so retries do not double-debit.
 CREATE_OUTCOME_UNCERTAIN = (
     "L'inscription au fidéicommis a échoué d'une façon qui ne permet pas de "
     "savoir si elle a été enregistrée : vérifiez le journal de caisse avant "
@@ -551,20 +376,14 @@ def _purposes_of(direction: str) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " et " + names[-1]
 
 
-# A reconciliation the transaction found gone — « already gone » to the web
-# route that abandons one (the refusals lot, 2026-11-06): the list, quietly.
 RECONCILIATION_NOT_FOUND = "Conciliation introuvable."
 
-# Machine-stable abort reason → French user message.
 _ABORT_MESSAGES = {
     "compte_introuvable": "Compte en fidéicommis introuvable.",
     "compte_fermé": "Ce compte est fermé.",
     "montant_invalide": "Le montant doit être un nombre entier de cents positif.",
     "direction_invalide": "Le sens de l'opération est invalide.",
     "objet_invalide": "L'objet de l'opération est invalide.",
-    # D24 (2026-09-29) — the objet ↔ sens map is the model's rule, web
-    # included. Derived from the map, so a fifth unambiguous purpose names
-    # itself here the day it joins it.
     "objet_sens_incohérent": (
         "L'objet contredit le sens de l'opération : "
         + _purposes_of("recette") + " sont des recettes, "
@@ -572,7 +391,6 @@ _ABORT_MESSAGES = {
         "ligne du registre dirait le contraire du mouvement : choisissez "
         "l'objet ou le sens qui décrit ce qui s'est passé à la banque."
     ),
-    # D24 — the purpose belongs to the two-leg transfer alone.
     "virement_inter_dossiers_réservé": (
         "Un virement inter-dossiers ne s'inscrit pas comme une écriture "
         "isolée : il déplace les fonds d'un client vers un autre, et "
@@ -595,35 +413,24 @@ _ABORT_MESSAGES = {
     ),
     "virement_direction": "Un paiement d'honoraires doit être un déboursé.",
     "facture_introuvable": "Facture introuvable.",
-    # Lot 3a — a standing radiation settles the invoice: no fee payment is
-    # imputed on it until the radiation is cancelled
-    # (models/invoice.reverse_write_off).
     "facture_radiee": (
         "Une radiation est inscrite sur cette facture : aucun paiement "
         "d'honoraires ne s'y impute tant qu'elle tient. Annulez d'abord la "
         "radiation (« Annuler la radiation », sur la fiche de la facture), "
         "puis inscrivez le paiement."
     ),
-    # D20 (2026-09-29, art. 56 2°) — the check still trusts the invoice's
-    # status; the refusal names who attests it (the lawyer) and says the
-    # rule, never a way around it (no « promote it first »).
+    # Art. 56 2° RLRQ c. B-1, r. 5: only lawyer-sent invoices permit fee withdrawal.
     "facture_non_émise": (
         "Seule la facture envoyée par le juriste ouvre un retrait "
         "d'honoraires (art. 56 2°, RLRQ c. B-1, r. 5), tant qu'elle reste "
         "due : celle-ci n'est ni « envoyée » ni « en retard »."
     ),
     "facture_autre_dossier": "La facture appartient à un autre dossier.",
-    # D21 (2026-09-29) — no override: one client's trust funds never settle
-    # another client's invoice. Neither a name nor an amount (the web
-    # re-render and the connector show it as is).
     "facture_autre_client": (
         "La facture est adressée à un autre client du dossier : un paiement "
         "d'honoraires ne tire que sur les fonds en fidéicommis du client à "
         "qui la facture est adressée."
     ),
-    # D21, suite (2026-09-29) — an invoice that names no client, in a
-    # dossier of several: whose funds pay it is unknowable. Neither a name
-    # nor an amount, and no way around it (the D20 discipline).
     "facture_sans_client": (
         "La facture n'est adressée à aucun client, et le dossier en compte "
         "plusieurs : rien ne dit de quel client les fonds en fidéicommis "
@@ -653,9 +460,6 @@ _ABORT_MESSAGES = {
     "compteur_indisponible": "Impossible d'allouer le numéro de séquence. Veuillez réessayer.",
     "motif_requis": "Un motif de contre-passation est requis.",
     "déjà_contrepassée": "Cette écriture a déjà été contre-passée.",
-    # A reversal judged on a version the caller no longer has (lot 5b
-    # review): the page — or the connector's read — decided on the entry's
-    # status, and the status decides what the reversal does.
     "écriture_modifiée": concurrency.STALE_ETAG_ERROR,
     "correction_non_contre_passable": (
         "Une écriture de correction ne se contre-passe pas : réinscrivez plutôt "
@@ -676,7 +480,6 @@ _ABORT_MESSAGES = {
         "le rendre : le contre-passer créerait un découvert dans son dossier."
     ),
     "écriture_introuvable": "Écriture introuvable.",
-    # Lot 5a — the fee payment's trust leg never stands alone.
     "paiement_honoraires_composite": (
         "Un paiement d'honoraires ne s'inscrit pas comme une écriture isolée : "
         "il s'inscrit en une seule opération avec sa recette au compte "
@@ -704,7 +507,7 @@ _ABORT_MESSAGES = {
     ),
     "conciliation_introuvable": RECONCILIATION_NOT_FOUND,
     "conciliation_non_brouillon": "Cette conciliation est déjà complétée.",
-    # 2026-11-10 — art. 32: no completion without the bank statement.
+    # Art. 32: bank statement required before completing a reconciliation.
     "conciliation_sans_relevé": releve_conciliation.REQUIRED_TO_COMPLETE,
     "conciliation_relevé_modifié": releve_conciliation.STATEMENT_CHANGED,
     "conciliation_variance": "La conciliation n'est pas équilibrée (écart non nul).",
@@ -752,17 +555,13 @@ _ABORT_MESSAGES = {
         "Le remboursement en espèces dépasse la somme reçue en espèces par cette "
         "écriture (remboursements en espèces antérieurs compris)."
     ),
-    # The reconciliation lock floor (D14, 2026-09-25) — admin_ledger's
-    # wording, plus the period so the lawyer knows WHICH reconciliation.
     "période_verrouillée": (
         "Cette date tombe dans une période déjà conciliée (conciliation "
         "complétée au {detail}) : une écriture datée ainsi ferait mentir cette "
         "conciliation. Inscrivez l'écriture à une date postérieure au {detail} "
         "et précisez la date réelle dans la description."
     ),
-    # The floor IS today (a reconciliation completed on its own period_end):
-    # « a date after the floor » would be tomorrow, which date_future
-    # refuses — the message must not prescribe what the model then refuses.
+    # When the floor equals today, the only permissible date is tomorrow (future dates rejected).
     "période_verrouillée_jour": (
         "Une conciliation complétée couvre déjà la date d'aujourd'hui "
         "(conciliation au {detail}) : aucune écriture ne peut être datée "
@@ -802,22 +601,13 @@ def _abort_message(reason: str, detail: Optional[str] = None,
 
 
 def _today_midnight_utc() -> datetime:
-    """Today on the MONTRÉAL calendar, stored at midnight UTC — the register's
-    date-only convention.
-
-    Never ``datetime.now(timezone.utc)``: from 20:00 EDT (19:00 EST) the UTC
-    date is already tomorrow's. A reversal or a transfer leg dated that way
-    landed on TOMORROW, and the backdating guard then refused every entry the
-    lawyer typed that same evening with today's date — while the
-    date/sequence invariant behind ``opening_book_balance`` broke for good
-    (the 2026-08-02 evening-band class; admin_ledger was fixed on
-    2026-08-14, trust on 2026-09-26)."""
+    """Today's Montréal calendar date at midnight UTC (Rule 5; prevents evening rollovers)."""
     t = today_mtl()
     return datetime(t.year, t.month, t.day, tzinfo=timezone.utc)
 
 
 def _sanitize_data(data: dict) -> dict:
-    """Sanitize every top-level string value (mirrors invoice._sanitize_data)."""
+    """Sanitize every top-level string value."""
     out: dict = {}
     for key, val in data.items():
         out[key] = sanitize(val, max_length=2000) if isinstance(val, str) else val
@@ -825,7 +615,7 @@ def _sanitize_data(data: dict) -> dict:
 
 
 def _as_utc(value):
-    """Normalize a datetime to tz-aware UTC (for order/date comparisons)."""
+    """Normalize a datetime to tz-aware UTC."""
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     if isinstance(value, date):
@@ -834,7 +624,7 @@ def _as_utc(value):
 
 
 def _midnight_utc(value) -> Optional[datetime]:
-    """Snap a date/datetime to midnight UTC (date-only storage convention)."""
+    """Snap a date/datetime to midnight UTC."""
     v = _as_utc(value)
     if not isinstance(v, datetime):
         return None
@@ -843,9 +633,6 @@ def _midnight_utc(value) -> Optional[datetime]:
 
 def _sub(a: dict, b: dict) -> dict:
     return {k: a[k] - b[k] for k in a}
-
-
-# ── trust_accounts CRUD + counter (spec §3.1, §3.5) ────────────────────────
 
 
 def _default_account() -> dict:
@@ -940,10 +727,6 @@ def list_accounts(status: Optional[str] = None) -> list[dict]:
     return accounts
 
 
-# The financial statements' whole-register readers (lot B): strict, inside
-# the caller's (read-only) transaction, capped — ``models/full_reads``.
-
-
 def list_accounts_strict(transaction) -> list[dict]:
     """Every trust account, closed ones included."""
     return full_reads.stream_all(db.collection(ACCOUNTS_COLLECTION),
@@ -957,18 +740,7 @@ def list_all_transactions_strict(transaction) -> list[dict]:
 
 
 def update_account(account_id: str, data: dict) -> tuple[Optional[dict], list[str]]:
-    """Update account METADATA only — balances and structure are never editable.
-
-    Read, validated and rewritten in ONE transaction (review of lot 5a, step
-    3). The account document CARRIES the denormalized balances every entry
-    moves (``book_balance``, ``bank_balance``), and this function rewrites
-    the whole document: read outside a transaction, an entry committed
-    between the read and the ``set()`` had its balance ERASED — a rename of
-    the account against a deposit, a fee payment — and every later entry's
-    frozen ``balance_after_account`` then started from the wrong figure. The
-    close rule (a zero book balance, §3.1) is judged on the same read: a
-    deposit landing meanwhile re-runs the transaction and refuses the
-    close, where it used to close the account AND reset its balance."""
+    """Update account metadata inside a transaction (never overwrites concurrent balances)."""
     editable = {
         k: v
         for k, v in _sanitize_data(data).items()
@@ -1010,28 +782,12 @@ def update_account(account_id: str, data: dict) -> tuple[Optional[dict], list[st
     return result["account"], []
 
 
-# ── Transaction assembly helpers ───────────────────────────────────────────
-
-
 def _read_lock_floor(account_id: str, txn=None) -> Optional[datetime]:
-    """``period_end`` of the account's latest COMPLETED reconciliation — the
-    lock floor. ``None`` when nothing was ever completed.
+    """Return ``period_end`` of the latest completed reconciliation (fail-closed), or ``None``.
 
-    A copy of admin_ledger._read_lock_floor on ``trust_reconciliations``
-    (the house rule for the two registers: mirror, never share). Streams the
-    account's reconciliations — few, monthly — on the existing
-    ``(account_id, period_end DESC)`` composite, the one
-    :func:`list_reconciliations` already reads; runnable inside a
-    transaction, where the query's result set joins the read-set (a
-    reconciliation completed concurrently aborts the write). Read errors
-    propagate: a mutation must never proceed on an unknown floor.
-
-    Why every trust write needs it (D14, 2026-09-25): a completed
-    reconciliation is the monthly attestation of art. 41, re-provable at its
-    period_end only while nothing dated inside the period moves. An entry
-    created, a clear dated, a reversal or a transfer leg booked on or before
-    the floor changes the as-of book balance or the resurrection sets, and
-    the closed reconciliation silently stops re-proving."""
+    Checked inside write transactions (art. 41 RLRQ c. B-1, r. 5) so no mutation
+    lands on or before a closed reconciliation period.
+    """
     q = (
         db.collection(RECONCILIATIONS_COLLECTION)
         .where(filter=FieldFilter("account_id", "==", account_id))
@@ -1092,8 +848,7 @@ def _build_transaction_doc(
     related_transaction_id: Optional[str] = None,
     admin_transaction_id: Optional[str] = None,
 ) -> dict:
-    """Assemble a full trust_transactions doc, snapshotting the dossier/client
-    labels off the read dossier (spec §3.2). ``date`` is stored midnight UTC."""
+    """Assemble a full trust_transactions doc with dossier/client snapshots and UTC-midnight ``date``."""
     client_name = ""
     dossier_file_number = ""
     dossier_title = ""
@@ -1126,8 +881,7 @@ def _build_transaction_doc(
         "description": description,
         "status": status,
         "cleared_date": _midnight_utc(cleared_date) if cleared_date else None,
-        # Plan rule 5: WHO cleared, beside WHEN (created_via/updated_via come
-        # from provenance.create_fields). "" while the entry is uncleared.
+        # Capture clearing provenance beside timestamp; blank while uncleared.
         "cleared_via": provenance.current_via() if cleared_date else "",
         "reconciliation_id": reconciliation_id,
         "invoice_id": invoice_id,
@@ -1160,14 +914,10 @@ def _cash_receipt_id(clean: dict) -> str:
 
 
 def _precheck_reason(clean: dict, *, reserved_ok: tuple = ()) -> Optional[str]:
-    """Guards that need no Firestore read (spec §5 step 2, the cheap subset).
+    """Read-free input guards returning machine-stable abort reason, or ``None``.
 
-    Returns the machine-stable abort reason, or ``None`` — a REASON, not a
-    message, so the caller can log what was refused (reason codes only,
-    never text).
-
-    ``reserved_ok`` lifts a purpose reserved to a composite write — only
-    ``models/fee_payment`` passes it, for :data:`FEE_PAYMENT_PURPOSE`."""
+    ``reserved_ok`` permits composite-only purposes (used by ``models/fee_payment``).
+    """
     amount = clean.get("amount")
     direction = clean.get("direction", "")
     purpose = clean.get("purpose", "")
@@ -1182,42 +932,27 @@ def _precheck_reason(clean: dict, *, reserved_ok: tuple = ()) -> Optional[str]:
         return "montant_invalide"
     if direction not in VALID_DIRECTIONS:
         return "direction_invalide"
-    # correction is reserved for reverse_transaction — reject it on the create path.
+    # correction is reserved for reverse_transaction.
     if purpose not in VALID_PURPOSES or purpose == REVERSAL_PURPOSE:
         return "objet_invalide"
-    # A fee payment is ONE operation with its administration recette and the
-    # payment on its invoice (lot 5a, D-4 made structural): its trust leg is
-    # never written alone, whoever the caller. Until lot 5a the rule lived
-    # in the route alone, and a direct model call let fees leave trust with
-    # no trace in the operations account — the July 2026 incident class.
+    # Fee payments must commit atomically with admin recette + invoice payment (models/fee_payment).
     if purpose == FEE_PAYMENT_PURPOSE and FEE_PAYMENT_PURPOSE not in reserved_ok:
         return "paiement_honoraires_composite"
-    # D24 (2026-09-29): an inter-dossier transfer is TWO linked legs, written
-    # together by create_inter_dossier_transfer — never one leg on its own
-    # (the web entry form offered the purpose; each such entry moved one
-    # client's balance with no counter-leg anywhere).
     if purpose == TRANSFER_PURPOSE:
         return "virement_inter_dossiers_réservé"
-    # D24: the purpose's NAME and the direction agree, whoever the caller —
-    # a « Dépôt du client » paid out prints a register line that says the
-    # opposite of the movement.
     implied = PURPOSE_DIRECTIONS.get(purpose)
     if implied is not None and direction != implied:
         return "objet_sens_incohérent"
     if method not in VALID_METHODS:
         return "mode_invalide"
-    # Art. 58 — a fee payment leaves trust by cheque or by transfer, never by
-    # a traite, a direct deposit or cash.
+    # Art. 58 RLRQ c. B-1, r. 5: fee payments by cheque or transfer only.
     if purpose == "virement_honoraires" and method not in FEE_WITHDRAWAL_METHODS:
         return "mode_retrait_honoraires"
-    # Art. 57 — no cash withdrawal, save the art. 72 refund, which must cite
-    # the cash receipt it refunds (verified inside the transaction).
+    # Art. 57 / 72 RLRQ c. B-1, r. 5: cash withdrawal allowed only when refunding a >= 7 500 $ cash receipt.
     if direction == "déboursé" and method == CASH_METHOD:
         receipt_id = _cash_receipt_id(clean)
         if purpose != CASH_REFUND_PURPOSE or not receipt_id:
             return "retrait_espèces_interdit"
-        # A document id never holds « / » — such a value would build an
-        # invalid reference and surface as a generic 500, not a refusal.
         if "/" in receipt_id:
             return "recette_espèces_introuvable"
     if not counterparty:
@@ -1229,34 +964,14 @@ def _precheck_reason(clean: dict, *, reserved_ok: tuple = ()) -> Optional[str]:
     tx_date = _midnight_utc(clean.get("date"))
     if tx_date is None:
         return "date_requise"
-    # The register records what HAPPENED (art. 37: at the time of the
-    # receipt or withdrawal). A future date is not merely wrong: through the
-    # backdating guard it refuses every ordinary entry until that date
-    # passes, and a later reversal (dated today) breaks the date/sequence
-    # invariant opening_book_balance relies on — for good. Montréal's
-    # calendar, never UTC's (see _today_midnight_utc).
+    # Art. 37: future dates disallowed (and would stall the backdating guard); Rule 5 Montréal calendar.
     if tx_date.date() > today_mtl():
         return "date_future"
     return None
 
 
-# ── create_transaction — the core transaction (spec §5) ────────────────────
-#
-# Three phases, so a COMPOSITE write can run them inside ONE Firestore
-# transaction beside another module's (lot 5a — the fee payment,
-# ``models/fee_payment``, writes the trust entry, its administration recette
-# and the invoice's payment in one commit):
-#
-# * :func:`_prepare_create` — sanitize + the read-free prechecks; builds the
-#   context (references, normalized fields). No I/O.
-# * :func:`_read_create` — EVERY read, inside the caller's transaction.
-# * :func:`_stage_create` — the guards, the arithmetic and the staged writes.
-#   It never reads, so a composite can run the other module's reads between
-#   this module's reads and its writes (Firestore refuses a read after a
-#   staged write).
-#
-# :func:`create_transaction` composes them in its own transaction — the web
-# path, byte for byte the behaviour it had as one function.
+# Split into _prepare_create / _read_create / _stage_create so composite writes
+# (models/fee_payment) can interleave reads before any staged write.
 
 
 def _prepare_create(
@@ -1452,59 +1167,26 @@ def _stage_create(txn, ctx: dict, reads: dict, now: datetime) -> dict:
             raise _TxnAbort("recette_espèces_invalide")
         if reads["prior_refunds"] + amount > int(receipt.get("amount", 0)):
             raise _TxnAbort("remboursement_espèces_excède")
-    # A fee transfer must be BACKED BY AN INVOICE. Two ways to satisfy that:
-    #   1. a linked Pallas Athéna invoice — fully verifiable (issued, same
-    #      dossier, addressed to THIS client, no provision, amount <= solde
-    #      dû); or
-    #   2. an external invoice number, for an invoice that predates Pallas
-    #      Athéna and has no row to link (user decision 2026-07-17). The
-    #      amount CANNOT be verified in that case — the register records what
-    #      the lawyer attests. Never both, never neither.
+    # Fee transfer requires either a linked Pallas Athéna invoice or an external reference (never both).
     if purpose == FEE_PAYMENT_PURPOSE:
         if direction != "déboursé":
             raise _TxnAbort("virement_direction")
         if invoice is not None:
             if invoice_external_ref:
                 raise _TxnAbort("facture_ambiguë")
-            # Lot 3a — a standing radiation settles the invoice: refused
-            # until it is cancelled, and BEFORE the status, which a
-            # radiation leaves « payée ». The fee payment's composite
-            # (models/fee_payment) runs this stage first, so it refuses
-            # here — and the administration stage's twin guard backs it.
+            # Standing write-off settles the invoice (even while status reads payée).
             if invoice_model.standing_write_offs(invoice):
                 raise _TxnAbort("facture_radiee")
             if invoice.get("status") not in _ISSUED_INVOICE_STATUSES:
                 raise _TxnAbort("facture_non_émise")
             if invoice.get("dossier_id") != dossier_id:
                 raise _TxnAbort("facture_autre_dossier")
-            # D21 (2026-09-29): the funds withdrawn are the INVOICED client's
-            # — never another client's of the same dossier, whatever he may
-            # have authorised (no override; until then a warning shown after
-            # the commit, the fees already out), judged here on the invoice
-            # and the dossier this transaction read, so web and connector
-            # cannot differ. An invoice that names no client (only an
-            # import can lack one) is refused when the dossier has more than
-            # one client — whose funds pay it is then unknowable — and
-            # stands with exactly one (:func:`fee_invoice_client_refusal`).
             refusal = fee_invoice_client_refusal(invoice, dossier, client_id)
             if refusal:
                 raise _TxnAbort(refusal)
-            # A provision imputed BY THE INVOICE (retainer_applied) is
-            # the client's trust money, already deducted from
-            # amount_due: withdrawing it again as a fee payment counts
-            # it twice — silently whenever the residual due still
-            # covers the transfer (the reprise refused these invoices at
-            # both stages).
-            # D14, 2026-09-25: refused outright, web and connector alike.
+            # Imputed retainers are already deducted from amount_due; paying again double-counts trust funds.
             if int(invoice.get("retainer_applied") or 0) > 0:
                 raise _TxnAbort("facture_avec_provision")
-            # The LIVE balance (invoice.balance_of, its one authority — never
-            # a copy of its subtraction), not the frozen amount_due: since
-            # Lot P recorded payments exist, a transfer capped on the frozen
-            # figure could take MORE of the client's trust money than the
-            # invoice still owes (2026-08-13 review — amount_paid is
-            # absent/0 on pre-Lot-P invoices, so this is the historical
-            # check unchanged there).
             if amount > invoice_model.balance_of(invoice):
                 raise _TxnAbort("virement_excède_facture")
         elif not invoice_external_ref:
@@ -1514,14 +1196,11 @@ def _stage_create(txn, ctx: dict, reads: dict, now: datetime) -> dict:
     cleared_map = dict((dossier or {}).get("trust_cleared_by_client") or {})
     current_cleared = int(cleared_map.get(client_id, 0)) if client_id else 0
 
-    # 3. Overdraft control (§4.3) — reversals bypass this, creates do not.
     if direction == "déboursé":
         ok, _reason = check_disbursement_allowed(current_cleared, amount)
         if not ok:
             raise _TxnAbort("solde_compensé_insuffisant")
 
-    # 4. COMPUTE (a create is en_circulation unless cleared_date is passed
-    # internally by an immediate-compensée bridge)
     seq = reads["seq_current"] + 1
     cd = ctx.get("cleared_date")
     status_val = "compensée" if cd is not None else "en_circulation"
@@ -1576,11 +1255,7 @@ def _stage_create(txn, ctx: dict, reads: dict, now: datetime) -> dict:
 def _uncertain_create(
     report_out: Optional[dict], message: str, **fields,
 ) -> tuple[None, list[str]]:
-    """The create's answer when its outcome is UNKNOWN (review of lot 5a,
-    step 3): logged (ids only, no traceback — the line is the signal), the
-    reason :data:`OUTCOME_UNCERTAIN_REASON`, the message
-    :data:`CREATE_OUTCOME_UNCERTAIN`. Never a refusal line: nothing was
-    refused, and the write may stand."""
+    """Log an uncertain create commit and return :data:`CREATE_OUTCOME_UNCERTAIN`."""
     log_unexpected(message, exc_info=False,
                    **{k: v for k, v in fields.items() if v})
     if report_out is not None:
@@ -1589,8 +1264,7 @@ def _uncertain_create(
 
 
 def _log_create_refusal(abort_reason: str, account_id, dossier_id) -> None:
-    """The create path's refusal log — one shape for the prechecks and the
-    in-transaction guards (the overdraft control keeps its own event)."""
+    """Emit structured log event for create precheck and transaction refusals."""
     if abort_reason == "solde_compensé_insuffisant":
         log_trust_event(
             "trust_overdraft_refused", "refused",
@@ -1607,16 +1281,10 @@ def _log_create_refusal(abort_reason: str, account_id, dossier_id) -> None:
 def create_transaction(
     data: dict, *, _report_out: Optional[dict] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Append one entry to a trust register inside a Firestore transaction (§5).
+    """Append one entry to a trust register inside a Firestore transaction.
 
-    Append-only. The overdraft control (§4.3) and backdating guard run INSIDE
-    the transaction on the same read-set as the write. Any read failure aborts
-    (fails CLOSED). Returns ``(entry, [])`` or ``(None, [french_errors])``.
-
-    ``_report_out``, when given, receives ``reason`` (the machine-stable
-    abort string of a refusal) or ``client_balance`` (``{"book",
-    "cleared"}`` after the write) — for a service that must report more
-    than a French sentence (``services/comptabilite``).
+    Enforces overdraft control and lock-floor guards on the transaction read-set
+    (fails closed). ``_report_out`` receives ``reason`` or ``client_balance``.
     """
     ctx, reason, clean = _prepare_create(data)
     if reason:
@@ -1637,12 +1305,7 @@ def create_transaction(
 
     @firestore.transactional
     def _create(txn) -> None:
-        # The instant is taken PER ATTEMPT (lot 5a): the decorator re-runs
-        # this body after an Aborted commit, and a ``now`` captured before
-        # the first attempt would stamp the entry EARLIER than the write
-        # that aborted it — while its sequence comes after. The integrity
-        # check orders a client's entries by creation instant, and would
-        # read that as a running-balance error.
+        # Capture instant per attempt so transaction retries never invert sequence/created_at order.
         now = datetime.now(timezone.utc)
         reads = _read_create(txn, ctx)
         result.update(_stage_create(txn, ctx, reads, now))
@@ -1687,22 +1350,15 @@ def create_transaction(
     return entry, []
 
 
-# ── clear_transaction / clear_transactions_bulk (spec §5.1) ────────────────
-
-
 def _clear_entries(
     tx_ids: list, cleared_date, reconciliation_id: Optional[str],
     *, _reason_out: Optional[dict] = None,
 ) -> tuple[list[dict], list[str]]:
-    """Clear en_circulation entries to compensée, all-or-nothing, in one
-    transaction. Returns ``(cleared_docs, failed_ids)``; any failure aborts the
-    whole batch (spec §5.1). Clearing a recette adds to the client's cleared
-    balance; both directions move the account's bank balance.
+    """Clear ``en_circulation`` entries atomically in one transaction (``(cleared, failed_ids)``).
 
-    ``_reason_out``, when given, receives ``{"reason", "detail"}`` of a
-    refusal whose message is more specific than the generic
-    ``compensation_invalide`` — so the web can SAY why instead of redirecting
-    in silence."""
+    ``_reason_out`` receives specific ``{"reason", "detail"}`` when a single defect
+    explains the refusal instead of generic ``compensation_invalide``.
+    """
     if not tx_ids:
         return [], []
     # The same entry twice in one request is refused, never cleared twice:
@@ -1759,10 +1415,7 @@ def _clear_entries(
         if not acc_snap.exists:
             raise _TxnAbort("compte_introuvable")
         account = acc_snap.to_dict()
-        # A clear dated inside a completed reconciliation takes the entry
-        # OUT of that period's resurrection set (_list_cleared_after needs
-        # cleared_date > period_end): the closed reconciliation would stop
-        # re-proving, in silence. admin_ledger has refused it since 2026-08.
+        # Reject clearing inside a completed reconciliation so its resurrection set stays intact.
         lock_floor = _read_lock_floor(account_id, txn)
         if lock_floor is not None and cd.date() <= lock_floor.date():
             raise _TxnAbort(
@@ -1836,7 +1489,7 @@ def _clear_entries(
 
 
 def _clear_refusal_message(reason_out: dict) -> str:
-    """The specific French refusal of a clear, or the historical generic one."""
+    """Return specific French refusal for a failed clear, or fallback."""
     return _abort_message(
         reason_out.get("reason") or "compensation_invalide",
         reason_out.get("detail"),
@@ -1845,7 +1498,7 @@ def _clear_refusal_message(reason_out: dict) -> str:
 
 
 def clear_transaction(tx_id: str, cleared_date) -> tuple[Optional[dict], list[str]]:
-    """Step 2 of the lifecycle: mark one en_circulation entry compensée (§5.1)."""
+    """Mark one ``en_circulation`` entry ``compensée``."""
     reason_out: dict = {}
     cleared, failed = _clear_entries([tx_id], cleared_date, None, _reason_out=reason_out)
     if failed or not cleared:
@@ -1867,12 +1520,10 @@ def clear_transaction(tx_id: str, cleared_date) -> tuple[Optional[dict], list[st
 def clear_transactions_bulk(
     tx_ids: list, cleared_date, *, _reason_out: Optional[dict] = None
 ) -> tuple[int, list[str]]:
-    """Clear many entries at once, all-or-nothing (§5.1). Returns
-    ``(cleared_count, failed_ids)`` — on any failure ``(0, failed_ids)``.
-    ``_reason_out`` receives the refusal's ``message`` (French) as well as
-    its reason, for a route that must say why — and, on success, the
-    cleared entries under ``cleared`` (a service reports the funds each
-    cleared recette releases)."""
+    """Clear entries all-or-nothing, returning ``(cleared_count, failed_ids)``.
+
+    Populates ``_reason_out`` with refusal message/reason or ``cleared`` docs.
+    """
     ids = list(tx_ids)
     reason_out: dict = {}
     cleared, failed = _clear_entries(ids, cleared_date, None, _reason_out=reason_out)
@@ -1897,15 +1548,8 @@ def clear_transactions_bulk(
     return len(cleared), []
 
 
-# ── reverse_transaction (spec §5.2) ────────────────────────────────────────
-
-
 def reversal_refusal(entry: dict) -> Optional[str]:
-    """Why *entry* can NEVER be reversed — ``None`` when it may be.
-
-    Pure, no read: the confirmation page asks it before offering a form the
-    model would refuse anyway (the model re-checks inside the transaction).
-    """
+    """Return pure refusal reason if *entry* can never be reversed, else ``None``."""
     if entry.get("reversed_by_id"):
         return _ABORT_MESSAGES["déjà_contrepassée"]
     if entry.get("purpose") == REVERSAL_PURPOSE or entry.get("reverses_id"):
@@ -1914,10 +1558,7 @@ def reversal_refusal(entry: dict) -> Optional[str]:
 
 
 def is_transfer_pair_leg(entry: dict) -> bool:
-    """A leg of a genuine two-leg inter-dossier transfer (linked by
-    ``related_transaction_id``). A legacy SINGLE-leg ``virement_inter_dossiers``
-    — the create form offered the purpose — carries no link and reverses
-    alone, like any entry."""
+    """True when *entry* is a linked two-leg inter-dossier transfer leg."""
     return entry.get("purpose") == TRANSFER_PURPOSE and bool(entry.get("related_transaction_id"))
 
 
@@ -1925,28 +1566,12 @@ def _read_reverse(
     txn, tx_id: str, today: datetime, *, fee_payment_ok: bool = False,
     expected_etag: Optional[str] = None,
 ) -> dict:
-    """Every read a reversal needs, inside *txn* — the read phase of
-    :func:`reverse_transaction`, split out so a composite can run it beside
-    the administration register's reads (lot 5a).
+    """Transactional read phase for reversals (shared with :mod:`models.fee_payment`).
 
-    Raises ``_TxnAbort`` for every refusal the reads alone decide (absent,
-    already reversed, a correction, a fee payment, a transfer pair out of
-    shape, the lock floor covering *today* — the reversal's date).
-    ``fee_payment_ok`` lifts the fee-payment refusal — only
-    ``models/fee_payment.reverse_fee_payment`` passes it.
-
-    ``expected_etag`` (lot 5b review) — the version of the entry its caller
-    decided on: the confirmation page that TOLD the lawyer what the
-    reversal would do (both entries annulée, or a reversal en circulation —
-    the stored status decides), or the connector's own read. Since the
-    connector clears entries, that status can change between the page and
-    the click: the reversal was then committed on a status the lawyer never
-    saw. A mismatch refuses (``écriture_modifiée``), nothing written;
-    ``None`` asserts nothing (a page rendered before the field). Checked
-    right AFTER « already reversed », never before it: a transaction re-run
-    over this call's OWN landed reversal must still read
-    ``déjà_contrepassée`` — the signal ``reverse_fee_payment`` turns into an
-    uncertain outcome instead of a refusal."""
+    Raises ``_TxnAbort`` for invalid targets or lock-floor conflicts. Checks
+    ``expected_etag`` right after ``déjà_contrepassée`` so transaction retries
+    over a landed reversal still detect the landed state.
+    """
     orig_ref = db.collection(TRANSACTIONS_COLLECTION).document(tx_id)
     o_snap = orig_ref.get(transaction=txn)
     if not o_snap.exists:
@@ -2113,49 +1738,15 @@ def reverse_transaction(
     tx_id: str, reason: str, *, expected_etag: Optional[str] = None,
     _report_out: Optional[dict] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Contre-passation: create an opposite « correction » entry; never edit the
-    original's amount or direction (§5.2). Reversing an ``en_circulation`` entry
-    stamps BOTH annulée; reversing a ``compensée`` entry creates an
-    ``en_circulation`` reversal. The overdraft control does NOT apply here —
-    with ONE exception, below.
+    """Create an opposite ``correction`` entry transactionally without modifying original amounts.
 
-    Three shapes are special:
-
-    * A **correction** is never reversed again (lot 0b, D14). Re-reversing
-      one re-applied the original movement with none of its guards — for a
-      reversed fee payment, fees left trust again with no invoice and no
-      admin recette. The undo of a mistaken reversal is a fresh entry
-      (admin_ledger refuses the same since 2026-08).
-    * A leg of a **two-leg inter-dossier transfer** reverses BOTH legs, in
-      one transaction (lot 0b). Reversing one leg alone moved one client's
-      balance with no bank movement and no counter-leg. Both reversals are
-      born ``compensée`` — the funds never left the account, exactly like
-      the transfer's own legs — and the recipient's cleared balance must
-      cover the amount (the overdraft control of the reverse transfer this
-      is): a reversal must not open a shortfall in a dossier that already
-      spent the money. If the other leg was already reversed alone (before
-      this rule), this leg reverses alone too, completing the pair.
-    * A **fee payment** is REFUSED here (``paiement_honoraires_contre_passation``,
-      lot 5a): it reverses together with its administration recette(s) and
-      the payment each carries on its invoice, in ONE transaction —
-      ``models/fee_payment.reverse_fee_payment``. Reversing the trust leg
-      alone put the money back into trust while the operations account
-      still counted it and the invoice still read « payée ».
-
-    ``expected_etag`` — the version of the entry the caller decided on (the
-    confirmation page, the connector's read): a mismatch refuses with
-    ``écriture_modifiée`` (see :func:`_read_reverse`); ``None`` asserts
-    nothing.
-
-    ``_report_out``, when given, receives ``reason`` on a refusal, or
-    ``client_cleared_after`` and ``original_status_after`` on success.
+    Reversing ``en_circulation`` marks both ``annulée``; reversing ``compensée`` creates an
+    ``en_circulation`` correction. Corrections themselves are non-reversible, two-leg
+    inter-dossier transfers reverse both legs with overdraft check on the recipient, and
+    fee payments must reverse via ``models/fee_payment.reverse_fee_payment``.
     """
-    # Sanitized like every stored text (lot 5a): the motif becomes the
-    # correction's description, printed in the register.
     reason = sanitize((reason or "").strip(), max_length=2000)
     if not reason:
-        # Logged like every other refusal (OBSERVABILITY: a refused reversal
-        # logs under trust_transaction_refused) — reason code only.
         log_trust_event(
             "trust_transaction_refused", "refused",
             transaction_id=tx_id, reason="motif_requis", operation="reverse",
@@ -2169,12 +1760,7 @@ def reverse_transaction(
 
     @firestore.transactional
     def _reverse(txn) -> None:
-        # The instant is taken PER ATTEMPT (lot 5a): the decorator re-runs
-        # this body after an Aborted commit, and a ``now`` captured before
-        # the first attempt would stamp the entry EARLIER than the write
-        # that aborted it — while its sequence comes after. The integrity
-        # check orders a client's entries by creation instant, and would
-        # read that as a running-balance error.
+        # Capture instant per attempt so transaction retries never invert sequence/created_at order.
         now = datetime.now(timezone.utc)
         today = _today_midnight_utc()
         ctx = _read_reverse(txn, tx_id, today, expected_etag=expected_etag)
@@ -2354,9 +1940,6 @@ def _stage_pair_reversal(
     }
 
 
-# ── create_inter_dossier_transfer (spec §6.4) ──────────────────────────────
-
-
 def create_inter_dossier_transfer(
     account_id: str,
     from_dossier_id: str,
@@ -2368,10 +1951,7 @@ def create_inter_dossier_transfer(
     method: str,
     reference: str,
 ) -> tuple[Optional[dict], list[str]]:
-    """Move funds between two (dossier, client) couples within ONE account, as
-    two linked ``compensée`` legs (§6.4). The overdraft control applies to the
-    source leg. ``account_id`` is required here (the spec signature omitted it,
-    but every leg needs an account); a single « général » account is the norm."""
+    """Move funds between two ``(dossier, client)`` pairs within *account_id* as two linked ``compensée`` legs."""
     precheck = None
     if (from_dossier_id, from_client_id) == (to_dossier_id, to_client_id):
         precheck = "transfert_identique"
@@ -2404,14 +1984,8 @@ def create_inter_dossier_transfer(
 
     @firestore.transactional
     def _transfer(txn) -> None:
-        # The instant is taken PER ATTEMPT, as create/reverse do since lot 5a
-        # (review of step 3): a ``now`` captured before the first attempt
-        # stamped a retried transfer EARLIER than the write that aborted it,
-        # while its sequences come after — and verify_trust_integrity, which
-        # orders a client's entries by creation instant, read the two legs'
-        # running balances as wrong. Both legs are dated TODAY on Montréal's
-        # calendar (never the UTC date, tomorrow's after 20:00 EDT — see
-        # _today_midnight_utc).
+        # Capture instant per attempt so retries keep sequence/created_at order;
+        # both legs date to today on Montréal's calendar (_today_midnight_utc).
         now = datetime.now(timezone.utc)
         today = _today_midnight_utc()
         # FIRST read: the leg THIS call minted — an earlier attempt that
@@ -2482,14 +2056,7 @@ def create_inter_dossier_transfer(
         from_cleared_after = int(from_cleared.get(from_client_id, 0)) - amount
         to_book_after = int(to_book.get(to_client_id, 0)) + amount
         to_cleared_after = int(to_cleared.get(to_client_id, 0)) + amount
-        # EXACT running balances, as the register reads them in sequence
-        # order (the art. 38 journal prints this figure in its « Solde »
-        # column): the déboursé leg lowers the book by the amount, the
-        # recette leg brings it back. Until lot 5 both legs stored the
-        # pair's NET balance, so the first leg's frozen figure was high by
-        # the amount — verify_trust_integrity check 1 flagged every
-        # transfer since Phase K, and those historical legs (append-only)
-        # keep it: the script reads that exact signature as a NOTE.
+        # Record exact per-leg running balances in sequence order (art. 38 journal).
         book_before = int(account.get("book_balance", 0))
 
         leg_a = _build_transaction_doc(
@@ -2578,9 +2145,6 @@ def create_inter_dossier_transfer(
     return legs[0], []
 
 
-# ── Reconciliation (spec §3.3, §7) ─────────────────────────────────────────
-
-
 def list_outstanding(account_id: str, as_of=None) -> list[dict]:
     """Outstanding cheques: en_circulation déboursés on the account (index #4)."""
     return _list_en_circ(account_id, "déboursé", as_of)
@@ -2643,39 +2207,11 @@ def book_balance_as_of(account_id: str, as_of) -> int:
 
 
 def opening_book_balance(account_id: str, as_of_exclusive) -> tuple[int, bool]:
-    """Carried-forward book balance the DAY BEFORE *as_of_exclusive*.
+    """Return ``(cents, had_prior_entry)`` carried forward just before *as_of_exclusive* (fail closed).
 
-    The « solde reporté » a period register opens on (art. 38 RLRQ c. B-1,
-    r. 5 wants the running balance after each entry; a period sheet is only
-    readable if it says what it opened on). Returns
-    ``(cents, had_prior_entry)`` — the flag separates « reporté : 0,00 $ »
-    from « no entry precedes this period at all », which a book of account
-    must not blur into an ambiguous zero.
-
-    Exact for the reason :func:`book_balance_as_of` is: per-account dates are
-    NON-DECREASING in sequence order — the backdating guard refuses an
-    earlier date and reversals are dated today (Montréal) — so the last entry dated before
-    D carries the balance the period opens on, already FROZEN in
-    ``balance_after_account``. No SUM, no recomputation.
-
-    Uses the SAME query shape as :func:`book_balance_as_of` — ``(account_id
-    ==, sequence DESC)``, index #1, in production since Phase K — and stops at
-    the first row dated before the cutoff.
-
-    It read ONE document until 2026-08-11: ``date < D`` ordered ``date DESC,
-    sequence DESC``, on the belief that Firestore serves a composite index's
-    complete inverse. It does — but « complete » means EVERY field flips,
-    ``account_id`` included, so the inverse of ``(account_id ASC, date ASC,
-    sequence ASC)`` is ``(account_id DESC, …)`` and not the ``(account_id ASC,
-    date DESC, sequence DESC)`` this needed. An equality field looks
-    direction-free from the query side and is not, in the index. Firestore
-    answered FAILED_PRECONDITION and the export served a generic error page.
-    A book of account is not the place to bet on an index-direction subtlety:
-    the proven shape costs the entries booked since the period opened, which
-    is what a reconciliation already reads.
-
-    Read errors propagate (fail CLOSED — the caller decides what a register
-    does when it cannot be trusted).
+    Separates explicit ``0,00 $`` carry-forward from no prior entries; queries
+    ``(account_id ==, sequence DESC)`` index #1 (avoids mixed-direction inverse
+    composite index failure) and relies on monotonic sequence/date invariant.
     """
     cutoff = _midnight_utc(as_of_exclusive)
     if cutoff is None:
@@ -2694,16 +2230,7 @@ def opening_book_balance(account_id: str, as_of_exclusive) -> tuple[int, bool]:
 
 
 def implied_opening_balance(first_tx: dict) -> int:
-    """The opening balance the period's FIRST entry implies, read back from
-    its own frozen running balance. Pure — no read.
-
-    ``balance_after_account`` minus that entry's own book contribution IS the
-    balance standing just before it. Cross-checking it against
-    :func:`opening_book_balance` costs nothing and catches the one thing that
-    would make the register silently wrong: a broken date/sequence invariant
-    (an entry written outside ``create_transaction``, a reset counter). A
-    mismatch is reported on the sheet, never swallowed.
-    """
+    """Derive opening balance prior to *first_tx* from its frozen ``balance_after_account`` (pure)."""
     delta = compute_deltas(
         first_tx.get("direction", ""),
         int(first_tx.get("amount") or 0),
@@ -2977,10 +2504,8 @@ def complete_reconciliation(
     statement_balance = int(rec.get("statement_balance", 0))
     checked_ids = set(cleared_tx_ids or [])
 
-    # Pre-pass: the as-of context (fresh reads) feeds the gate + the log.
-    # Streams cannot run inside the transaction (keyed reads only there);
-    # the etag sentinel + in-txn per-entry re-reads carry the concurrency
-    # duty the old « bank courant + deltas == relevé » equality used to.
+    # Pre-pass: as-of context feeds gate and log; etag sentinel + per-entry
+    # re-reads inside transaction guard concurrency (streams disallowed in txns).
     try:
         ctx = reconciliation_as_of_context(account_id, period_end)
     except Exception as exc:
@@ -3145,9 +2670,6 @@ def complete_reconciliation(
     return result["reconciliation"], []
 
 
-# ── Queries + summaries ────────────────────────────────────────────────────
-
-
 def get_transaction(tx_id: str) -> Optional[dict]:
     if not is_addressable_id(tx_id):
         return None
@@ -3160,14 +2682,7 @@ def get_transaction(tx_id: str) -> Optional[dict]:
 
 
 def get_transaction_strict(tx_id: str) -> Optional[dict]:
-    """One entry — a read failure PROPAGATES; ``None`` means the store
-    answered « no such entry » (or the id cannot name one).
-
-    For a caller that DECIDES on the answer (``services/comptabilite``
-    dispatches a reversal on the entry's purpose): :func:`get_transaction`
-    swallows an error into ``None``, and the old route read that as « not a
-    fee payment » — the administration recette's reversal was then skipped
-    without a word."""
+    """Fetch one entry or ``None`` if absent/non-addressable; propagates read errors."""
     if not is_addressable_id(tx_id):
         return None
     snap = db.collection(TRANSACTIONS_COLLECTION).document(tx_id).get()
@@ -3175,15 +2690,11 @@ def get_transaction_strict(tx_id: str) -> Optional[dict]:
 
 
 def find_transaction_by_sequence(account_id: str, sequence: int) -> Optional[dict]:
-    """The entry numbered *sequence* in *account_id* (« Écriture n° N ») —
-    how the lawyer names an entry on a form — or ``None``.
+    """Return entry numbered *sequence* in *account_id*, or ``None``; fails closed.
 
-    ``sequence >= N`` ordered ``sequence ASC``, limit 1, then an equality
-    check in Python: the query shape the existing ``(account_id ASC,
-    sequence ASC)`` composite serves, rather than a two-equality query whose
-    index-merge support a trust form should not bet on. Read errors
-    PROPAGATE — the caller must tell « no such entry » from « could not
-    read »."""
+    Queries ``sequence >= N`` with ``limit(1)`` on the ``(account_id, sequence)``
+    index and checks equality in Python.
+    """
     q = (
         db.collection(TRANSACTIONS_COLLECTION)
         .where(filter=FieldFilter("account_id", "==", account_id))
@@ -3308,24 +2819,7 @@ def list_register(
 
 
 def register_order(row: dict) -> tuple:
-    """Sort key of the register as the art. 38 sheet prints it: (calendar
-    day of ``date``, ``sequence``).
-
-    A date-only field is stored at midnight UTC (Architecture Rule 5), so
-    for every entry the model wrote, this is the order of the query that
-    feeds :func:`list_register`. A date written OUTSIDE the model can carry
-    a time of day — the Firestore console edits in local time, and
-    « 2026-09-01 at 7 PM » is stored 2026-09-01T23:00Z — which every reader
-    of the register still reads as its UTC day, 2026-09-01. Sorted on the
-    full timestamp, such an entry moved behind the rest of its day: the
-    balance column of the sheet jumped, and a sheet ending that day closed
-    on the wrong entry's balance. (Seq 106 of the general account, 2026-09-01,
-    is how this was found; ``scripts/verify_trust_integrity`` check 11 lists
-    every such date.) Within a day, the sequence is the order the frozen
-    balances were computed in — exact whenever days are non-decreasing in
-    sequence order, the invariant check 7 of that script holds the register
-    to.
-    """
+    """Return ``(utc_day, sequence)`` sort key for art. 38 register output (groups non-midnight timestamps by UTC day)."""
     d = _as_utc(row.get("date"))
     day = d.date() if isinstance(d, datetime) else date.min
     return (day, int(row.get("sequence") or 0))
@@ -3346,21 +2840,7 @@ def _journal_query(account_id: str) -> "firestore.Query":
 
 
 def count_journal_page(account_id: str) -> Optional[int]:
-    """Entries in this account's journal, or None if the count failed.
-
-    Runs on the SAME query object as the page read — order_by INCLUDED — so
-    the SAME index (#1) serves both. A COUNT adds no aggregated field to
-    trail the index; dropping the order_by would be a THIRD ordering that
-    fails (measured 2026-09-07 against production).
-
-    DELIBERATELY fails OPEN, beside a :func:`list_transactions_page` that
-    fails CLOSED — and the asymmetry is the point, not an oversight. An
-    unreadable REGISTER must never render as « aucune écriture » on a book
-    of account, so the page read propagates. A page INDICATOR gates no write
-    and decides nothing: losing it costs the « Fin » control, never a
-    figure. Returning None rather than 0 is what HIDES that control instead
-    of asserting a total the code does not have.
-    """
+    """Return total journal entries for *account_id* (same ``order_by`` index #1), failing open to ``None``."""
     try:
         values = aggregation_values(
             _journal_query(account_id).count(alias="n").get()
@@ -3378,9 +2858,7 @@ def list_transactions_page(
     limit: int = PAGE_SIZE,
     offset: int = 0,
 ) -> tuple[list[dict], Optional[str]]:
-    """Journal cursor pagination for one account, newest sequence first
-    (index #1). ``sequence`` is a total order, so it is the only cursor key —
-    no ``id`` tiebreaker (spec §11). Fails CLOSED: propagates on error."""
+    """Journal cursor pagination newest sequence first (index #1; ``sequence`` is unique cursor key; fails closed)."""
     if offset and cursor:
         raise ValueError(
             "cursor et offset s'excluent \u2014 chacun nomme une position"
@@ -3415,13 +2893,7 @@ def list_card_register(
     dossier_id: str, client_id: str, date_from=None, date_to=None,
     limit: int = 10000,
 ) -> tuple[list[dict], bool]:
-    """The carte-client PAGE's complete read (2026-11-10): every entry of one
-    (dossier, client) couple in the order and with the day bounds of
-    :func:`list_card_transactions` — chronological ASC by sequence (index
-    #3) —, which the card's exports and the dossier tab keep. Returns
-    ``(rows, truncated)``: the page shows NEWEST first, and a cap that kept
-    the oldest rows without saying so would pass the newest off as absent.
-    Fails CLOSED (propagates)."""
+    """Return ``(rows, truncated)`` in chronological sequence ASC order (fails closed)."""
     query = (
         db.collection(TRANSACTIONS_COLLECTION)
         .where(filter=FieldFilter("dossier_id", "==", dossier_id))
@@ -3453,21 +2925,7 @@ def list_dossier_transactions(dossier_id: str, limit: int = 10) -> list[dict]:
 
 
 def list_invoice_fee_payments(invoice_id: str) -> list[dict]:
-    """The trust entries imputed on an Athéna invoice (``invoice_id ==``).
-
-    A DISPLAY aid for the invoice sheet, which must not offer « Annuler » on
-    an invoice a standing « paiement d'honoraires » still settles —
-    ``models.invoice.void_invoice_report`` refuses that void, and a button
-    shown only to be refused is a design defect. The case it closes is the
-    one the administration receipts cannot: the automatic admin recette of a
-    fee payment failed (that orchestration is fail-open), so ``amount_paid``
-    is still 0 and no admin row names the invoice.
-
-    Fails OPEN (``[]``), like ``admin_ledger.list_invoice_receipts``: the
-    void re-reads these rows INSIDE its own transaction and refuses there,
-    so a failed read here costs a refusal banner, never a wrong write.
-    Single-field equality — the automatic index, no composite.
-    """
+    """Return trust entries linked to *invoice_id*; fails open to ``[]`` for display."""
     if not invoice_id:
         return []
     try:
@@ -3531,31 +2989,13 @@ def _reconciliation_overdue(
     now: Optional[datetime] = None,
     account_floor: Optional[datetime] = None,
 ) -> bool:
-    """True when some month-end whose grace has expired is unreconciled.
+    """Return True when any prior month-end past ``RECONCILIATION_GRACE_DAYS`` remains unreconciled.
 
-    The original predicate compared only against LAST month's end, behind a
-    grace early-return. Two silent failure modes followed (PA-D06): a
-    NEVER-reconciled account could read False on ~344 days of the year
-    (the None branch sat below the early-return — and in February it was
-    unreachable outright, Jan 31 + 30 d landing in March); and arrears older
-    than one month were invisible (last reconciled Nov 30, asked on Feb 15:
-    January was still in grace, so December's overdue reconciliation
-    reported False).
-
-    Now: ``due_through`` = the latest month-end at least
-    RECONCILIATION_GRACE_DAYS in the past — the most recent period whose
-    reconciliation is DUE. Overdue ⇔ the last completed reconciliation ends
-    before it (or none exists). *account_floor* (account created_at)
-    exempts an account younger than its first due month-end.
+    Exempts accounts created after ``due_through`` (*account_floor*).
     """
     now = now or datetime.now(timezone.utc)
-    # The calendar day is MONTRÉAL's, never UTC's (the evening-band doctrine,
-    # 2026-08-02/2026-08-14): from 20:00 EDT the UTC date is already
-    # tomorrow's, so whenever (now − grace) crossed a month end the badge lit
-    # up to 4-5 h early — on the hub, the dashboard AND MCP at once
-    # (2026-08-15 review). Only the CLOCK converts: period_end stays a
-    # date-only value read as its UTC calendar date. Mirror of
-    # admin_ledger._reconciliation_overdue — fix both or neither.
+    # Use Montréal date for the grace clock (evening EDT shifts UTC date early);
+    # keep period_end as UTC date-only. Mirror of admin_ledger._reconciliation_overdue.
     today = to_mtl(now).date()
     due_through = _month_end_on_or_before(
         today - timedelta(days=RECONCILIATION_GRACE_DAYS)
@@ -3568,20 +3008,7 @@ def _reconciliation_overdue(
 
 
 def get_firm_trust_snapshot() -> dict:
-    """Firm-wide trust picture for the dashboard + MCP. Totals are summed in
-    Python over bounded lists — no SUM aggregation (spec §6.2).
-    (:func:`count_journal_page` is a COUNT, not a SUM: it aggregates no
-    FIELD, so it needs no aggregation-index tail and sidesteps the
-    June-2026 trap that rule exists for. It also fails OPEN, because a
-    page indicator decides nothing.)
-
-    Reconciliation state is PER ACCOUNT (each account row gains
-    last_reconciliation_date / never_reconciled / reconciliation_overdue) and
-    the firm flag is their OR — a single reconciled account used to mask
-    every never-reconciled sibling. The outstanding/in-transit rows, already
-    fetched for the totals, are returned instead of discarded so stale
-    cheques become visible (each row annotated with its account_id).
-    """
+    """Firm-wide trust snapshot for dashboard and MCP (Python-summed totals over bounded lists; per-account overdue flags)."""
     now = datetime.now(timezone.utc)
     accounts = [dict(a) for a in list_accounts()]
     total_held = sum(int(a.get("book_balance", 0)) for a in accounts)
@@ -3607,10 +3034,7 @@ def get_firm_trust_snapshot() -> dict:
         a_last = max(mine, default=None)
         a["last_reconciliation_date"] = a_last
         a["never_reconciled"] = a_last is None
-        # Aucune conciliation mensuelle n'est due après clôture : sans ce
-        # garde, un compte fermé lisait « Conciliation en retard » POUR
-        # TOUJOURS (le prédicat ne connaît que des dates) — sur le hub, le
-        # tableau de bord et MCP à la fois (revue 2026-08-15). Miroir admin.
+        # Closed accounts owe no ongoing monthly reconciliations. Mirror of admin_ledger.
         if a.get("status") == "fermé":
             a["reconciliation_overdue"] = False
         else:
@@ -3672,9 +3096,6 @@ def list_dossiers_with_trust(limit: int = 200) -> list[dict]:
         return []
     rows.sort(key=lambda r: r.get("file_number", ""), reverse=True)
     return rows
-
-
-# ── Supporting receipts (pièces justificatives) ───────────────────────────
 
 
 def receipt_content_type(

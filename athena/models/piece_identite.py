@@ -1,140 +1,19 @@
-"""Proofs of identity: the copies a contact's identity was checked against.
+"""Proofs of identity — ``parties/{partie_id}/pieces_identite/{proof_id}``.
 
-Art. 22 of the Règlement sur la comptabilité et les normes d'exercice
-professionnel des avocats (RLRQ c. B-1, r. 5) has the lawyer keep « au
-dossier » a copy of the documents an identity was verified with. This module
-is the ONE door to those copies — their records, their Storage objects and
-every rule on both. Filing a proof never changes a compliance status:
-``identity_verified`` stays the lawyer's decision (« The lawyer decides »),
-and nothing here can reach it.
+Implements Art. 22 of RLRQ c. B-1, r. 5 for identity verification documents.
+Filing a proof never alters ``identity_verified`` (the lawyer decides).
 
-Shape — ``parties/{partie_id}/pieces_identite/{proof_id}``, a subcollection
-the contact owns (Architecture Rule 2; ``pieces_identite`` is the key the
-portal intake already reserves for it, ``client/routes.py``)::
-
-    {
-      "id": str,            # UUIDv4 RESERVED when the upload session opens,
-                            # carried by the staging name (Rule 6)
-      "partie_id": str,     # the owner: the parent contact's id
-      "display_name": str,  # the lawyer's name for it, ≤ DISPLAY_NAME_MAX;
-                            # the file name's stem by default; REFUSED, never
-                            # stripped, when security.sanitize would alter it
-                            # or it holds a control character
-      "file_type": str,     # the SNIFFED MIME type — one of MIME_TYPES' values
-      "file_size": int,     # bytes: the staged object's REAL size
-      "storage_path": str,  # users/{uid}/parties/{partie_id}/pieces_identite/{id}{ext}
-      "created_at", "updated_at", "etag", "created_via", "updated_via"
-                            # Rule 7, stamped through models/provenance.py
-    }
-
-No ``original_filename``: the browser's file name serves once, as the
-default display name, and is never stored (data minimisation). No file name
-reaches an object name either — a path holds ids only.
-
-The id (Rule 6) is minted by the server when the session opens and comes
-back inside the staging name; that is the documents' reserved-id pattern
-(``document.ingest_blob_as_document``). The name is re-checked to its exact
-shape under the request's uid, and the record is written with ``create()``:
-a forged id can only CREATE a proof of the caller's own upload, never
-overwrite one.
-
-Not DAV-exposed: a proof has no vCard property and no UID (Rule 11 does not
-apply). No write here touches ``parties/{id}``, so the contact's etag, its
-CTag (``dav_sync/parties``) and its place in the contact list never move:
-there is no CTag to bump.
-
-Never reachable by the connector (D7): no module of ``mcp/``, ``services/``
-or ``dav/`` imports this one (pinned by a sweep), and the deletion trail's
-``piece_identite`` rows are filtered out of ``list_deletions``. Proofs are
-not documents — documents are bound to a dossier and the connector reads
-them. ``parties.kyc_document_ids`` is unrelated (legacy, always ``[]``).
-
-The upload path — the bytes go browser → GCS (App Engine caps a request at
-32 MB) and never transit the application:
-
-1. :func:`open_proof_upload` judges the file name, its extension
-   (lower-cased), the declared size, the contact and the cap BEFORE any byte
-   moves, reserves the proof's id and opens a create-only resumable session
-   (``if_generation_match=0``) on ``staging/{uid}/identite/{proof_id}/upload{ext}``
-   whose content type is the whitelist's, never the browser's;
-2. :func:`file_staged_proof` checks the staging name's exact shape, then the
-   name, the real size and the contact, sniffs 512 bytes, copies the object
-   GCS-side and create-only to its canonical path — the object BEFORE the
-   record — patches its content type, and creates the record with
-   ``create()`` in a transaction that re-reads the contact and re-counts the
-   cap. From the shape check on, the staging object is consumed whatever the
-   outcome, bar one (below).
-
-The five-segment staging shape and its literal third segment are refused by
-every other finalizer — the documents' and the receipts' (exactly four
-segments), the connector's (``staging/{uid}/mcp/…``) — and this module
-refuses theirs, and the zip exports' (``staging/{uid}/exports/…``).
-
-Deletion (D6) erases the live object first, by generation, then deletes the
-record EXACTLY ONCE, in a transaction that reads it: only the call that
-removed the record answers ``supprime`` — the one its caller journals (ONE
-neutral ``audit_events`` row) — and a call that finds it already gone
-answers ``deja``. The reverse order, on a failed erase, would strand a
-confidential object no screen reaches; this one leaves at worst a listed
-entry whose file is gone, which « Consulter » reports and the next
-« Supprimer » completes (``incomplet``).
-
-Declared exceptions to the house rules:
-
-* **Writers return (doc, errors, code).** The :class:`Outcome` triple, not
-  ``(doc, errors)``: ``code`` belongs to the writer's closed vocabulary
-  (:data:`SESSION_CODES`, :data:`FILING_CODES`, :data:`RENAME_CODES`,
-  :data:`DELETE_CODES`), so a route maps it to a status or a banner without
-  parsing French; ``errors`` carries the French sentence of every code that
-  is not a success.
-* **Erase, never delete.** Every object this module removes — a rollback, a
-  deletion, a consumed staging object — is deleted AT THE GENERATION its own
-  reload loaded. google-cloud-storage 3.15.0's ``Blob.delete`` hands
-  ``generation=self.generation`` to ``Bucket.delete_blob`` (``blob.py``,
-  851-861), whose ``generation`` « permanently deletes a specific revision »
-  (``bucket.py`` 1791): the versioned bucket keeps no non-current copy (180
-  days), only its 7-day soft delete applies. A rollback erases ONLY the
-  generation THIS call created. An object ADOPTED at the reserved path (the
-  create-only copy's 412 on identical bytes) is never erased, whatever
-  fails afterwards: it may be a parallel finalization's, still to commit
-  its record; the « incertain » predecessor's kept copy; or this call's own
-  — the library retries a ``rewrite`` sent with ``ifGenerationMatch=0``
-  (``DEFAULT_RETRY_IF_GENERATION_SPECIFIED``), so a lost answer comes back
-  as a 412 on the object the first attempt created. A call that adopted an
-  object and then files nothing (``refus``, ``indisponible``) logs « id
-  proof: adopted object left »; a reserved path held by other bytes, or
-  that cannot be reloaded, is refused and logs « id proof: object
-  occupied ». Both lines carry the ids that name the object kept.
-* **An unknown filing outcome KEEPS both objects.** When the record's commit
-  raised and the read-back that would settle it
-  (``concurrency.settle_failed_create``) fails too, the final object and the
-  staging object both stay, « id proof: filing uncertain » is logged with
-  ids, and the answer is ``incertain``. The page re-posts the finalization
-  once, which the reserved id, the create-only copy and the adoption of
-  identical bytes make idempotent; that re-post settles the outcome only
-  when the store answers it (``rejoue`` when the first commit landed,
-  ``verse`` otherwise). Otherwise the page keeps the uncertain sentence,
-  and if the proof is never listed, its object stays under the contact's
-  ``pieces_identite/`` prefix, which no screen, deletion or lifecycle rule
-  reaches: an operator erases it by hand, from the ids of « id proof:
-  filing uncertain ». Erasing instead would leave a listed proof with no
-  bytes whenever that commit did land. The same rule holds wherever a
-  rollback cannot read whether a committed record points at this call's
-  object (« id proof: rollback check unreadable »), and for an adopted or
-  occupying object (above): the object is kept, never erased, and the ids
-  logged name it for an operator, who erases it the same way once no
-  proof under that id is listed.
-* **No fail-open single reader.** No display path reads one proof; the
-  fail-open twin of :func:`list_proofs_strict` is :func:`list_proofs`.
-* **Capped** at :data:`MAX_PER_CONTACT` proofs per contact, checked when a
-  session opens AND inside the create transaction.
-* **The deletion's etag guards its erase, not its record delete (Rule 7).**
-  :func:`delete_proof` compares ``expected_etag`` on the strict read made
-  just before the erase — a GCS erase cannot join a Firestore transaction.
-  The record delete that follows checks presence only, on purpose:
-  refusing it once the file is erased would leave a listed proof with no
-  file. A rename landing in that window is deleted with the proof: same
-  id, same bytes, and the trail row is neutral.
+* Data minimization: browser file names seed ``display_name`` only and are
+  never stored as ``original_filename`` or inside GCS paths.
+* Rule 6/7: server-mints ``id`` at session open (written via ``create()``) and
+  stamps via ``models/provenance``. Not DAV-exposed (no Rule 11 UID/CTag) and
+  unreachable by the MCP connector (hidden in ``audit_events``).
+* Writers return ``Outcome(doc, errors, code)``; uploads stream browser -> GCS
+  via create-only resumable sessions (``staging/{uid}/identite/{id}/upload{ext}``),
+  sniffed and copied create-only (adopting identical bytes on 412, keeping both
+  objects on unknown commit outcomes).
+* Deletions erase the live GCS generation first, then delete the record once
+  (checking ``expected_etag`` pre-erase since GCS cannot join Firestore txns).
 """
 
 from __future__ import annotations
@@ -163,8 +42,6 @@ from utils.format_fr import formats_label
 from utils.logging_setup import log_unexpected, sanitize_log_value
 
 logger = logging.getLogger(__name__)
-
-# ── Constants (one source; their labels are derived and pinned) ──────────
 
 SUBCOLLECTION = "pieces_identite"
 STAGING_SEGMENT = "identite"
@@ -196,8 +73,6 @@ MAX_PER_CONTACT = 20
 DISPLAY_NAME_MAX = document_model.DISPLAY_NAME_MAX
 SIGNED_URL_MINUTES = 15
 
-# ── Outcome codes (closed vocabularies, one per writer) ──────────────────
-
 CODE_OK = "ok"                      # a session is open
 CODE_VERSE = "verse"                # this call filed the proof
 CODE_REJOUE = "rejoue"              # already filed (a replay): nothing new
@@ -223,8 +98,6 @@ RENAME_CODES = (CODE_MODIFIE, CODE_INCHANGE, CODE_VERSION, CODE_INTROUVABLE,
 DELETE_CODES = (CODE_SUPPRIME, CODE_DEJA, CODE_VERSION, CODE_INTROUVABLE,
                 CODE_CHEMIN, CODE_FICHIER, CODE_INCOMPLET, CODE_INDISPONIBLE,
                 CODE_INCERTAIN)
-
-# ── French sentences (every number formatted from its constant) ─────────
 
 DISPLAY_NAME_LABEL = "Nom du document"
 FILE_NAME_LABEL = "Nom du fichier"
@@ -297,14 +170,8 @@ TRUNCATED_NOTICE = (
     f"Liste tronquée : seules les {MAX_PER_CONTACT} premières preuves sont "
     "affichées."
 )
-# A proof's NEUTRAL name, wherever its own name must not appear: the title of
-# its deletion-trail row (D6 — ``audit_events`` is write-once, and a name
-# typed by hand, an ID number in it, must not outlive the erased file), and
-# the file name « Consulter » serves when a stored name is unusable.
+# Neutral title used in write-once audit_events so proof names/ID numbers never outlive deletion.
 NEUTRAL_NAME = "Preuve d'identité"
-
-
-# ── Results and exceptions ───────────────────────────────────────────────
 
 
 class Listing(NamedTuple):
@@ -350,9 +217,6 @@ class _Exists(Exception):
 
 class _Gone(Exception):
     """The record to delete is already absent (read inside the transaction)."""
-
-
-# ── Pure checks ──────────────────────────────────────────────────────────
 
 
 def file_extension(filename: object) -> str:
@@ -504,7 +368,7 @@ def _consult_filename(proof: dict, ext: str) -> str:
     return name + ext
 
 
-# ── Readers ──────────────────────────────────────────────────────────────
+# Readers
 
 
 def _collection(partie_id: str):
@@ -573,7 +437,7 @@ def _count_strict(partie_id: str) -> int:
     return sum(1 for _ in _collection(partie_id).limit(MAX_PER_CONTACT).stream())
 
 
-# ── Storage helpers ──────────────────────────────────────────────────────
+# Storage helpers
 
 
 def _error_type(exc: BaseException) -> str:
@@ -619,7 +483,7 @@ def _consume_staging(blob) -> None:
                        type(exc).__name__)
 
 
-# ── Writers ──────────────────────────────────────────────────────────────
+# Writers
 
 
 def _ids(partie_id: object, proof_id: object = None) -> dict:
@@ -1133,36 +997,14 @@ def delete_proof(
     *,
     expected_etag: Optional[str],
 ) -> Outcome:
-    """Delete one proof for good (D6): its object, then its record.
+    """Delete one proof for good: its GCS object (by generation), then its record.
 
-    ``expected_etag`` is required, and it guards the ERASE, not the record
-    delete (a declared exception to Rule 7): it is compared on the strict
-    read made just before the erase, since a GCS erase cannot join a
-    Firestore transaction, while the record delete checks presence only, on
-    purpose — refusing it once the file is erased would leave a listed
-    proof with no file. A rename landing in that window is deleted with the
-    proof (same id, same bytes, neutral trail row).
-
-    The record is read strictly and its stored path re-checked
-    (:func:`checked_path`); the live object is then erased BY GENERATION
-    (``fichier`` when it could not be: nothing was deleted; ``incertain``
-    when that cannot be told), and only then is the record deleted, EXACTLY
-    ONCE, in a transaction that reads it: present → deleted, ``supprime``;
-    absent → ``deja``. A commit that raised is settled by re-reading:
-    absent after this call staged the delete → ``supprime``; still present
-    → ``incomplet`` (the object is gone, the next call completes it);
-    unreadable → ``incertain``. A failure line is logged BEFORE the read
-    that settles it, so it can precede a success: « id proof: erase
-    failed » precedes ``fichier`` or ``incertain`` — or, when the follow-up
-    reload finds the object gone (the delete landed, its answer lost), the
-    record step and its ``supprime`` —, and « id proof: record delete
-    failed after erase » precedes ``supprime``, ``deja``, ``incomplet`` or
-    ``incertain``.
-
-    Only ``supprime`` means THIS call removed the record: the caller writes
-    the one ``audit_events`` row and the one event then, and never on
-    ``deja``. ``doc`` is the deleted record on ``supprime``. Codes:
-    :data:`DELETE_CODES`."""
+    ``expected_etag`` is checked on the strict read before erasing (Rule 7
+    exception since GCS cannot join a Firestore transaction); the subsequent
+    record delete checks presence only so a concurrent rename never leaves an
+    unbacked proof entry. Codes: :data:`DELETE_CODES` (caller journals one
+    neutral ``audit_events`` row only on ``supprime``).
+    """
     if expected_etag is None:
         return Outcome(None, [VERSION_REQUIRED], CODE_VERSION)
     ids = _ids(partie_id, proof_id)

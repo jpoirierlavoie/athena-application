@@ -1,29 +1,10 @@
-"""The fields of a generation from a gabarit — the READ half (lot 2A, T6).
+"""Read-only gabarit slot/field resolution and validation.
 
-What a generation needs before it writes anything: the dossier and the
-party slots (:func:`resolve_slots`), the auto values resolved server-side
-(:func:`resolve_auto_values`), the placeholder inventory
-(:func:`field_inventory` — kinds and RESOLVED FLAGS, never a value) or the
-popup's prefilled fields (:func:`form_fields`), the check of a
-submitted form (:func:`values_from_submission`), and the connector's fill
-values (:func:`values_for_connector`, lot 2A T8 — the server's auto values
-plus the blocs and manual fields Claude wrote). Nothing here writes: the
-fill and the save into « Projets » live in :mod:`services.gabarits`, which
-re-exports every name of this module so the web route keeps ONE import.
-
-Split out of ``services/gabarits.py`` for the connector's ``list_templates``
-(the preview of what a fill would resolve). The « never » sweep of
-``tests/test_mcp_disclosure.py`` reads every service a connector module
-imports WHOLE — a module that names ``upload_document`` or
-``ensure_system_folder`` breaks the « document » promise even if the tool
-only calls its readers. So the read half is its own module, and a read
-tool that imports it provably reaches no writer. ``fill_gabarit`` (a
-later step) imports the write half and changes the promise with it.
-
-See :mod:`services.gabarits` for the pipeline and the refusal contract:
-every refusal is a :class:`GenerationRefused` with a machine-stable
-``reason``, a French ``message`` that never quotes a value, and the
-``field`` it concerns.
+Split from ``services.gabarits`` (which re-exports this module) so MCP read
+tools like ``list_templates`` can import field resolution without reaching
+any writer (pinned by ``tests/test_mcp_disclosure.py``). Every refusal raises
+:class:`GenerationRefused` with a machine-stable ``reason``, French ``message``,
+and ``field``.
 """
 
 from __future__ import annotations
@@ -47,33 +28,14 @@ from utils.template_fields import (
     resolve_values,
 )
 
-# ── Ceilings ─────────────────────────────────────────────────────────────
-#
-# The longest value a submitted field may carry, per kind. A value past its
-# ceiling is REFUSED (reason ``value_too_long``), never cut.
-#
-# * A MANUAL field is short letter metadata (objet, référence, pièces
-#   jointes): the historical 2 000.
-# * An AUTO field prints stored case data, and the longest single stored
-#   field the catalog reads is ``dossier.sommaire`` (5 000 —
-#   ``models.dossier._SOMMAIRE_MAX_LENGTH``; every other dossier and partie
-#   string is capped at 2 000). A composite the catalog BUILDS (an address
-#   line, a list of party names) can exceed any one field: its ceiling is
-#   then its own resolved length — what the server itself would print is
-#   never refused. ``tests/test_gabarit_service.py`` pins the 5 000 to the
-#   model's cap.
-# * A MULTI-LINE value (a party block, a multi-paragraph sommaire): 20 000
-#   — five parties with their addresses already exceed 2 000 — or, for an
-#   auto field, its resolved length when longer.
+# Per-kind ceilings enforced by refusal (value_too_long), never truncated;
+# AUTO_MAX_CHARS matches dossier.sommaire (5000).
 MANUAL_MAX_CHARS = 2000
 AUTO_MAX_CHARS = 5000
 MULTILINE_MAX_CHARS = 20000
 
-# The prefix the popup names its value inputs with (``champ__{name}``).
 FIELD_PREFIX = "champ__"
 
-# French messages of the pre-existing refusals — kept VERBATIM from the
-# route they come from (the web says exactly what it said before the hoist).
 DOSSIER_NOT_FOUND = (
     "Le dossier sélectionné est introuvable. Fermez la fenêtre et réessayez."
 )
@@ -86,24 +48,7 @@ _SLOT_LABELS = {
 
 
 class GenerationRefused(Exception):
-    """A generation that must not proceed — nothing was written.
-
-    Declared exception: ``save_uncertain`` (``services.gabarits.
-    save_generated``, the « incertain » lot, 2026-11-06) — the save RAISED
-    and its record could not be read back, so the document MAY be filed.
-    A caller never words it « rien n'a été généré » nor invites a blind
-    retry: the connector keeps its idempotency claim, the web shows the
-    model's sentence (``concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR``).
-
-    ``reason`` is machine-stable (the ``generation_failed`` vocabulary),
-    ``message`` is French and never quotes a submitted value, ``field``
-    names what the refusal concerns: a slot parameter (``client_id`` …),
-    ``dossier_id``, or a placeholder name.
-
-    The messages are the POPUP's wording (« rouvrez la fenêtre », kept
-    verbatim for the refusals that predate the hoist); a surface without a
-    window — the connector — phrases its own from ``reason`` and ``field``.
-    """
+    """Refusal raised before any write (except ``save_uncertain`` when write outcome is unknown)."""
 
     def __init__(self, reason: str, message: str, field: str = "") -> None:
         super().__init__(message)
@@ -145,14 +90,7 @@ def _entry_ids(entries: Optional[list]) -> list[str]:
 
 
 def dossier_parties(dossier: Optional[dict]) -> dict:
-    """Every party of *dossier*, loaded in ONE round-trip: {id: partie doc}.
-
-    The dossier's clients[]/opposing_parties[] entries are name snapshots
-    with no address, so the role-scoped blocks need the documents
-    themselves. ``get_parties_bulk`` is a keyed ``db.get_all`` (no index)
-    and fails OPEN to ``{}`` — which degrades a block to names alone, never
-    to an error: this is a document-rendering aid, not a register.
-    """
+    """Bulk-load party docs for *dossier*'s role-scoped blocks (fail-open ``{}``)."""
     if not dossier:
         return {}
     ids = _entry_ids(dossier.get("clients")) + _entry_ids(
@@ -175,31 +113,7 @@ def resolve_slots(
     required_slots: Collection[str] = (),
     refuse_ambiguous: bool = False,
 ) -> SlotResolution:
-    """Resolve the generation's dossier and party slots.
-
-    STRICT (the default — every path that produces a document) raises
-    :class:`GenerationRefused`:
-
-    * ``dossier_not_found`` — *dossier_id* names no dossier;
-    * ``slot_foreign`` — a *client_id* or *adverse_id* that is not among the
-      dossier's clients / opposing parties (an adverse slot without a
-      dossier included: there is nothing it could be on);
-    * ``slot_unknown`` — a *destinataire_id* (any contact) or, without a
-      dossier, a *client_id* (the free pick) that names no contact;
-    * ``slot_ambiguous`` — only when *refuse_ambiguous*: a slot of
-      *required_slots* omitted while the dossier offers several candidates
-      (the connector must name its choice; the popup shows its default).
-
-    An omitted client or adverse slot defaults to the dossier's first entry.
-    A slot the DOSSIER vouches for whose contact document fails to load is
-    not refused: its fields resolve to nothing and print the visible
-    « [CHAMP MANQUANT : …] » marker, as they always did.
-
-    ``lenient=True`` is the popup render's selection repair (see the module
-    docstring) and reproduces the pre-hoist render: an unknown
-    dossier reads as none, a foreign slot is reset to the dossier's first
-    entry, an unknown contact is dropped.
-    """
+    """Resolve dossier and party slots; raises :class:`GenerationRefused` unless ``lenient=True``."""
     dossier_id = (dossier_id or "").strip()
     client_id = (client_id or "").strip()
     adverse_id = (adverse_id or "").strip()
@@ -228,8 +142,7 @@ def resolve_slots(
             "ne peut pas être retenue sans dossier : choisissez d'abord le "
             "dossier. Rien n'a été généré."))
     else:
-        # No dossier: the client slot is a free contact pick (spec §5); the
-        # adverse slot has no fallback.
+        # Without a dossier, client is a free contact pick and adverse has no fallback.
         adverse_id = ""
 
     client = get_partie(client_id) if client_id else None
@@ -297,24 +210,7 @@ PARTIES_UNREADABLE = (
 
 
 def require_parties_read(slots: SlotResolution) -> None:
-    """Refuse (``parties_unreadable``) when a party the DOSSIER lists did
-    not load — the bulk read behind the role-scoped blocks, or a client /
-    opposing-party slot's own read.
-
-    Both readers fail OPEN (``get_parties_bulk`` to ``{}``, ``get_partie``
-    to ``None``), which :func:`resolve_slots` accepts on purpose: the web
-    popup SHOWS every resolved value before anything is generated, and a
-    field that resolves to nothing prints the visible « [CHAMP MANQUANT] »
-    marker. A surface that files a document it never shows — the connector
-    — must call this instead: without it, one transient read error filed a
-    procedure whose intitulé lost its parties' names and addresses, and the
-    result called that « données manquantes au dossier » (reviews of lot 2A
-    T4 and T8; the completeness critic). The same fail-closed rule
-    ``services.docx_identifiers.dossier_identifiers`` applies to the same
-    bulk read. A party a dossier lists cannot be deleted (the partie FK
-    check fails closed), so a refusal that persists means a record the
-    lawyer must look at, never a routine case.
-    """
+    """Fail-closed check that every dossier-listed party loaded (used by non-interactive callers)."""
     if not slots.dossier:
         return
     listed = _entry_ids(slots.clients) + _entry_ids(slots.opposing_parties)
@@ -373,16 +269,12 @@ def resolve_auto_values(
 
 
 def _is_multiline(value: str) -> bool:
-    """A value carrying a blank line is a BLOCK: ``docx_fill`` clones the
-    host paragraph once per chunk. It must round-trip through a
-    ``<textarea>`` — an ``<input type=text>`` strips newlines by the HTML
-    value-sanitization algorithm, which would flatten the block into one
-    line and the expansion would silently never fire."""
+    """True when *value* has blank-line blocks requiring a ``<textarea>`` (``<input>`` strips newlines)."""
     return "\n\n" in value.replace("\r\n", "\n")
 
 
 def field_ceiling(kind: str, *, multiline: bool, resolved: str = "") -> int:
-    """The longest value a field of *kind* may carry (see the Ceilings)."""
+    """Max allowed character length for *kind* (auto fields allow at least their resolved value)."""
     own = len((resolved or "").replace("\r\n", "\n"))
     if kind == "auto":
         base = MULTILINE_MAX_CHARS if multiline else AUTO_MAX_CHARS
@@ -413,11 +305,8 @@ class Inventory:
 
 
 def _prompted(template: dict, lang: str = "fr"):
-    """(name, kind) for every placeholder, in document order."""
+    """Yield ``(name, kind)`` in document order, re-classified live from placeholders."""
     placeholders = _placeholders_for(template, lang)
-    # Re-classified on every call so the field set is always correct — even
-    # for templates uploaded before this taxonomy (their stored *_fields
-    # lists may be stale).
     classification = classify_placeholders(placeholders)
     auto_set = set(classification.auto)
     manual_set = set(classification.manual)
@@ -437,11 +326,7 @@ def field_inventory(
     resolved: Optional[Mapping[str, str]] = None,
     lang: str = "fr",
 ) -> Inventory:
-    """Every placeholder of *template* — its kind, whether the server
-    resolves it on *slots*, its ceiling — and NO value (SPEC H.4 D5: the
-    connector needs to know a field is the server's, not what the client's
-    address is). *resolved* avoids a second resolution when the caller
-    already holds one."""
+    """Return placeholder kinds, resolved booleans, ceilings, and required slots (no values)."""
     norm_lang = normalize_lang(lang)
     if resolved is None:
         resolved = resolve_auto_values(template, slots, lang=norm_lang)
@@ -512,21 +397,7 @@ def values_from_submission(
     resolved: Optional[Mapping[str, str]] = None,
     lang: str = "fr",
 ) -> tuple[dict[str, str], int]:
-    """One value per prompted placeholder from *submitted* (``{name: raw}``);
-    blanks become the visible fallback strings (§6.7).
-
-    Passthrough placeholders (former blocks, civilité, salutations, unknown
-    names) are omitted from the result, so :func:`fill_docx` leaves each
-    ``{{name}}`` verbatim in the output for the user to complete in Word.
-
-    Each raw value is checked against :func:`field_ceiling` — *resolved*
-    (the server's own auto values, when the caller has them) lifting an
-    auto field's ceiling to its own length — and REFUSED past it
-    (``value_too_long``); a manual value outside its option list is refused
-    too (``manual_option_invalid``: the ``<select>`` is the only constraint
-    on the browser side, and a crafted or stale POST must not write an
-    arbitrary mention into a letter). Returns ``(values, missing)``.
-    """
+    """Validate and normalize web-submitted field values; omit passthroughs for Word."""
     norm_lang = normalize_lang(lang)
     resolved = resolved or {}
     values: dict[str, str] = {}
@@ -566,30 +437,14 @@ def values_from_submission(
     return values, missing
 
 
-# ── 5. The connector's values (lot 2A, T8 — ``fill_gabarit``) ────────────
-#
-# The web fills what the lawyer SUBMITTED in the popup (step 4); the
-# connector fills what the SERVER resolves, plus the two things only Claude
-# can write: the gabarit's BLOCS (passthrough names — « {{FAITS}} ») and its
-# MANUAL fields (letter metadata). Nothing else is Claude's: an auto field
-# named as a bloc is refused, never « overridden » — the application, not
-# the model, prints the parties and the file number (SPEC H.4 D1).
-#
-# Ceilings (SPEC H.4 §4.3; the connector's schema copies them as literals,
-# pinned against these by tests/test_gabarit_mcp.py): a bloc is a SECTION
-# of a procedure, 20 000 characters; all the blocs of one call, 60 000 —
-# the 1 MB /mcp body cap stays the hard bound; a manual field is short
-# letter metadata, the form's own 2 000.
+# Connector fill limits (pinned against MCP input schema).
 BLOCS_MAX_ITEMS = 12
 CHAMPS_MANUELS_MAX_ITEMS = 12
 BLOC_MAX_CHARS = 20_000
 BLOCS_TOTAL_MAX_CHARS = 60_000
 CHAMP_MANUEL_MAX_CHARS = MANUAL_MAX_CHARS
 
-# What the fill engine strips in silence (utils/docx_fill._CONTROL_RE): a
-# C0 control character other than tab, newline and carriage return, a lone
-# surrogate, U+FFFE or U+FFFF. Refused rather than stripped — nothing
-# supplied is altered without a word.
+# Characters utils/docx_fill._CONTROL_RE would strip silently; refused on connector input.
 _CONTROL_CHARS = frozenset(
     [chr(c) for c in range(32) if chr(c) not in ("\t", "\n", "\r")]
     + [chr(c) for c in range(0xD800, 0xE000)] + ["\ufffe", "\uffff"])
@@ -597,26 +452,7 @@ _NOTHING = "Rien n'a été généré."
 
 
 def markdown_problem(text: str) -> str:
-    """The reason code a MARKDOWN text is refused for once FORMATTED, or
-    ``""`` — judged on the very OOXML the fill engine would splice.
-
-    * ``sigils`` — the formatted XML holds « {{ » or « }} » although the
-      source may not: a Markdown backslash escape (``\\{``) and an HTML
-      character reference (``&#123;``, ``&lbrace;`` — in the text or in a
-      link's URL, which the formatter prints after the link) both render as
-      a brace. The engine's passes after the rich one rescan that XML and
-      would read ``{{dossier.titre}}`` there as a field to fill with the
-      dossier's data (review of lot 2A T8 — the raw-text check alone was
-      bypassed). The engine matches a placeholder on CONTIGUOUS raw XML
-      (``docx_fill._name_pattern``), and no OOXML markup ever carries a
-      brace, so a brace pair anywhere in this XML is exactly the danger.
-    * ``unformattable`` — the formatter refuses the text itself (nesting
-      past its ceiling). Filled anyway, the text would be demoted to raw
-      Markdown under a message blaming the TEMPLATE's paragraph.
-
-    The seed paragraph/run properties are the host's in the real fill; they
-    carry no text, so the default seed judges the same characters.
-    """
+    """Check formatted OOXML for brace re-substitution (``sigils``) or ``unformattable`` nesting."""
     from utils.markdown_docx import markdown_to_ooxml  # lazy — pure module
 
     try:
@@ -681,9 +517,7 @@ def _refuse_text(problem: str, where: str, ceiling: int, *, field: str) -> Gener
             f"{where} dépasse {ceiling} caractères : découpez-le, ou "
             f"rédigez la suite dans Word. {_NOTHING}"), field=field)
     if problem == "sigils":
-        # The engine would read « {{nom}} » inside the text as a field to
-        # fill (its later passes rescan what an earlier one inserted) and
-        # print dossier data there — the review's « re-substitution ».
+        # Subsequent fill passes rescan inserted XML and would re-substitute {{...}}.
         return GenerationRefused("value_refused", (
             f"{where} contient « {{{{ » ou « }}}} » : l'application les "
             "lirait comme un champ à remplir et y imprimerait des données du "
@@ -706,29 +540,7 @@ def values_for_connector(
     manuels: list,
     lang: str = "fr",
 ) -> ConnectorValues:
-    """The fill of *template* on the server's *resolved* auto values plus
-    the blocs and manual fields Claude supplied — or a refusal.
-
-    *blocs* are ``{nom, contenu, markdown?}`` dicts, *manuels* ``{nom,
-    valeur}`` dicts, in request order; names are compared EXACTLY with the
-    template's placeholders, as ``list_templates`` reports them. Raises
-    :class:`GenerationRefused` — nothing is filled — for: too many entries
-    (``too_many_items``); a bloc that names no passthrough placeholder of
-    the template, or names an auto or manual field (``bloc_unknown``); a
-    manual entry that names no manual field (``manual_unknown``); a name
-    given twice, or both as a bloc and as a manual field (``bloc_conflict``);
-    a manual value outside its option list (``manual_option_invalid``); a
-    text past its ceiling (``value_too_long``); an empty text, a text
-    carrying ``{{``/``}}`` or a control character, or a Markdown bloc whose
-    FORMATTED text would carry them (``value_refused`` —
-    :func:`markdown_problem`); a Markdown bloc the formatter cannot convert
-    (``markdown_unformattable``).
-    Positions in the messages are 1-based; a supplied name is never quoted
-    unless it IS a placeholder of the template.
-
-    Markdown hygiene (autolinks, the chevrons ``bleach`` would strip) is the
-    caller's, BEFORE this: it owns the normalization the note writes share.
-    """
+    """Validate connector-supplied blocs and manual fields and merge with server-resolved auto values."""
     norm_lang = normalize_lang(lang)
     placeholders = _placeholders_for(template, lang=norm_lang)
     classification = classify_placeholders(placeholders)

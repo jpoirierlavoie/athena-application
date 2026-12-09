@@ -1,15 +1,12 @@
-"""Gestionnaire Cloud Tasks + réconciliation cron du portail (spec L1 §8.3-8.4).
+"""Gestionnaire Cloud Tasks + réconciliation cron du portail.
 
-MACHINE blueprint — no @login_required, CSRF-exempt (main.py), reachable
-only by App Engine-internal dispatches: the ``X-AppEngine-QueueName`` /
-``X-Appengine-Cron`` headers are STRIPPED from all external traffic, so the
-in-handler guards below are proof of origin (the before_request bypasses in
-security.py/main.py rely on the same fact).
+Blueprint MACHINE — sans @login_required, exempté de CSRF (main.py),
+accessible uniquement via App Engine (`X-AppEngine-QueueName` /
+`X-Appengine-Cron` retirés du trafic externe).
 
-Retry semantics (§8.3): any raised exception → 5xx → the queue retries per
-its policy; « nothing to do » branches return 200. Everything here is
-idempotent — the single non-idempotent effect (the accusé email) is guarded
-by the transactional test-and-set ``poser_accuse``.
+Sémantique de reprise : toute exception levée renvoie 5xx (reprise Cloud Tasks) ;
+les branches sans action renvoient 200. ``poser_accuse`` protège transactionnellement
+l'envoi unique de l'accusé de réception.
 """
 
 import hashlib
@@ -49,7 +46,7 @@ taches_portail_bp = Blueprint(
     "taches_portail", __name__, url_prefix="/taches/portail"
 )
 
-_HASH_CHUNK = 8 * 1024 * 1024  # 8 MiB streaming slices (§8.3.b)
+_HASH_CHUNK = 8 * 1024 * 1024  # 8 MiB streaming slices
 
 
 def _bucket():
@@ -75,18 +72,9 @@ def _sha512_blob(blob) -> str:
         return sha512_flux(f)
 
 
-# ── Accusé de réception « bordereau » (spec A.2) ─────────────────────────
+# ── Accusé de réception « bordereau » ──────────────────────────────────────
 
-# Bloc DESTINATAIRE (cabinet) — composé depuis utils.cabinet.cabinet_dict(),
-# l'UNE autorité des coordonnées du cabinet (audit 2026-08-26 : ce bloc les
-# recopiait en dur, et son propre commentaire nommait la dette). Toujours
-# SANS le cellulaire (décision utilisateur 2026-07-25 — cabinet_dict n'en a
-# pas) ; « organisation » reste local, cabinet_dict n'a pas ce champ ; le
-# bordereau garde son format de téléphone local (sans le préfixe « +1 »).
-# Repli intégral quand les FIRM_* ne sont pas configurés (défaut "" —
-# tests, poste local sans .env) : un bloc DESTINATAIRE VIDE sur un courriel
-# client serait pire que ces littéraux ; en production app.yaml les fournit
-# et l'autorité s'applique.
+# Repli du bloc destinataire sans cellulaire si les réglages ne sont pas configurés.
 _CABINET_REPLI = {
     "nom": "Me Jason Poirier Lavoie",
     "organisation": "Poirier Lavoie, avocat",
@@ -115,13 +103,7 @@ def _composer_cabinet() -> dict:
     }
 
 
-# DELIBERATELY NOT a module-level constant. This module is imported
-# unconditionally by main.py's create_app(), so evaluating the composition
-# here would (a) put a Firestore read on every cold start, inside app
-# construction, and (b) FREEZE the firm profile for the whole life of the
-# gunicorn worker — editing the address would never reach the accusé email
-# until a redeploy. tests/test_settings_cabinet.py pins the absence of a
-# `_CABINET` attribute so this cannot be reintroduced by a later hand.
+# Ne jamais matérialiser _CABINET au niveau module (lecture Firestore à froid et figement du profil).
 
 
 def _taille_lisible(octets: int, *, lang: str = "fr") -> str:
@@ -135,14 +117,7 @@ def _taille_lisible(octets: int, *, lang: str = "fr") -> str:
 
 
 def _adresse_lignes(partie: dict, *, lang: str = "fr") -> list[str]:
-    """3-line letter address (mirror of templates/parties/_address_letter).
-
-    The BLOCK is chosen by ``template_fields.selected_address`` — the one
-    authority, shared with the gabarits: reading ``address_*`` directly left a
-    personne morale's accusé de réception with a blank address (a company's
-    address can only be entered under « Adresse professionnelle »). Only the
-    three-line letter assembly stays here; template_fields has no such format.
-    """
+    """Build 3-line address using ``template_fields.selected_address``."""
     adresse = selected_address(partie)
 
     def champ(suffixe: str) -> str:
@@ -202,9 +177,7 @@ def _client_expediteur(
             "courriel": courriel_client,
         }
     telephone = selected_phone(partie)
-    # A natural person's employer shows under their name only when the
-    # accusé is addressed to the work block (template_fields — personal
-    # first since 2026-10-30).
+    # Include employer only when addressing the professional block.
     organisation = (
         partie.get("organization")
         if partie.get("type") != "organization" and uses_work_block(partie)
@@ -268,12 +241,12 @@ def _corps_accuse(invitation: dict, fichiers: list[dict], quand_utc: datetime,
     return objet, corps
 
 
-# ── Traitement d'une soumission (§8.3 « soumise ») ───────────────────────
+# ── Traitement d'une soumission « soumise » ─────────────────────────────
 
 
 def _construire_manifeste(bucket, inv_id: str, batch: str,
                           envelope: dict) -> dict:
-    """(a)+(b): rapprocher fichiers déclarés ↔ objets présents, hacher."""
+    """Reconcile declared files against GCS objects and hash each blob."""
     prefix = f"submissions/{inv_id}/{batch}/"
     blobs = {b.name: b for b in bucket.list_blobs(prefix=prefix + "files/")}
     fichiers: list[dict] = []
@@ -293,7 +266,7 @@ def _construire_manifeste(bucket, inv_id: str, batch: str,
         }
         blob = blobs.get(objet)
         if blob is None:
-            # Declared but never landed — recorded, never blocking (§8.3.a).
+            # Record missing declared objects without blocking manifest generation.
             entree["etat"] = "manquant"
             entree["divergence"] = "objet absent du stockage"
         else:
@@ -302,8 +275,6 @@ def _construire_manifeste(bucket, inv_id: str, batch: str,
                 entree["divergence"] = "taille déclarée ≠ taille reçue"
             entree["sha512"] = _sha512_blob(blob)
         fichiers.append(entree)
-    # Objects present but undeclared (a client that lost state mid-batch):
-    # hashed and surfaced rather than silently ignored.
     for name, blob in sorted(blobs.items()):
         if name not in declares:
             fichiers.append({
@@ -320,9 +291,7 @@ def _construire_manifeste(bucket, inv_id: str, batch: str,
         "batch": batch,
         "invitation_id": inv_id,
         "hashed_at": datetime.now(timezone.utc).isoformat(),
-        # Recopiés de l'enveloppe pour que Réception (horodatage, IP/UA —
-        # §9.2) et l'accusé (date de RÉCEPTION, pas de traitement) n'aient
-        # jamais à relire envelope.json.
+        # Copy receipt timestamp and client metadata so downstream views need not re-read envelope.json.
         "submitted_at": str(envelope.get("submitted_at") or ""),
         "http": envelope.get("http") or {},
         "files": fichiers,
@@ -363,7 +332,6 @@ def _traiter_soumission(inv_id: str, batch: str) -> None:
 
     env_blob = bucket.blob(prefix + "envelope.json")
     if not env_blob.exists():
-        # No envelope → the client never finalized; nothing durable exists.
         log_portail_event(
             "tache_recue", "refused",
             invitation_id=inv_id, batch=batch, reason="envelope_missing",
@@ -372,7 +340,7 @@ def _traiter_soumission(inv_id: str, batch: str) -> None:
 
     manifest_blob = bucket.blob(prefix + "manifeste.json")
     if manifest_blob.exists():
-        # Idempotence (§8.3.b / §13.m): hashes are computed exactly once.
+        # Idempotent: compute hashes once per manifest.
         manifeste = json.loads(manifest_blob.download_as_bytes())
     else:
         envelope = json.loads(env_blob.download_as_bytes())
@@ -387,36 +355,21 @@ def _traiter_soumission(inv_id: str, batch: str) -> None:
             files_count=len(manifeste["files"]),
         )
 
-    # (d) invitation: statut → soumise + append the submission if absent
-    # (both idempotent). A failure here must RETRY — raise.
     recus = [f for f in manifeste["files"] if f.get("etat") != "manquant"]
     total = sum(int(f.get("size_gcs") or 0) for f in recus)
     if not pi.ajouter_soumission(inv_id, batch, len(recus), total):
         raise RuntimeError("portail invitation submission update failed")
 
-    # (e) accusé — the transactional marker is the ONLY guard of the ONLY
-    # non-idempotent effect. Once won, a send failure is logged at ERROR but
-    # NOT raised: the marker is already set, so a retry could never resend —
-    # it would only burn queue attempts on no-ops.
+    # Transactional marker guards one-shot accusé sending; never raise after poser_accuse succeeds.
     if pi.poser_accuse(inv_id, batch):
         if not recus:
-            # Aucun fichier n'a atteint GCS (lot abandonné en cours, ou
-            # charge de finalisation falsifiée) : NE PAS expédier un accusé
-            # attestant « réception des fichiers suivants » avec zéro fichier
-            # (faux dans un contexte probatoire). Le marqueur poser_accuse a
-            # été posé à dessein — il fait converger la réconciliation (les
-            # objets ne réapparaîtront pas, le lot est clos côté client) au
-            # lieu de la laisser ré-enfiler ce lot vide à chaque passage. Le
-            # lot figure déjà en Réception (manifeste tout-« manquant » +
-            # soumission files_count=0), où le juriste peut relancer le client.
+            # Skip email when zero files reached GCS (marker still closes reconciliation loop).
             log_portail_event(
                 "accuse_envoye", "refused",
                 invitation_id=inv_id, batch=batch, reason="aucun_fichier_recu",
             )
             return
         invitation = pi.lire_invitation(inv_id) or {}
-        # Sender (client) + judicial-file block resolved main-side; a lookup
-        # failure degrades the block, never the accusé (best-effort).
         try:
             partie = get_partie(invitation.get("partie_id") or "")
         except Exception:
@@ -425,22 +378,12 @@ def _traiter_soumission(inv_id: str, batch: str) -> None:
             dossier = get_dossier(invitation.get("dossier_id") or "")
         except Exception:
             dossier = None
-        # L'accusé atteste la date de RÉCEPTION (l'enveloppe écrite = la
-        # soumission acquise, §7.4) — jamais l'heure de traitement, qui peut
-        # suivre de plusieurs minutes (file, réconciliation).
+        # Attest envelope submission timestamp rather than task execution time.
         try:
             quand = datetime.fromisoformat(manifeste.get("submitted_at") or "")
         except ValueError:
             quand = datetime.now(timezone.utc)
-        # Le RENDU est aussi best-effort — et pour une raison plus grave que
-        # les deux lectures ci-dessus : poser_accuse a DÉJÀ commis son
-        # marqueur (le test-and-set transactionnel, unique garde de l'unique
-        # effet non idempotent). Une exception ici remonterait en 5xx, Cloud
-        # Tasks rejouerait, poser_accuse rendrait alors False — et l'accusé ne
-        # partirait JAMAIS, sans même un courriel_echec, la réconciliation
-        # jugeant le lot complet. L'au-plus-une-fois dégénérerait en
-        # zéro-fois pour un bordereau à valeur probatoire. On dégrade donc en
-        # échec de courriel, journalisé, comme le fait déjà le bloc d'envoi.
+        # Keep render/send best-effort after poser_accuse commits so retries cannot drop errors silently.
         try:
             objet, corps = _corps_accuse(invitation, recus, quand, partie, dossier)
         except Exception:
@@ -473,7 +416,6 @@ def _traiter_soumission(inv_id: str, batch: str) -> None:
 
 
 def _enveloppe_intake_valide(envelope: dict) -> bool:
-    """Contrôle de forme minimal (§4.2) — le portail a déjà tout borné."""
     return (
         isinstance(envelope, dict)
         and envelope.get("type") == "intake"
@@ -486,14 +428,7 @@ def _enveloppe_intake_valide(envelope: dict) -> bool:
 def _corps_confirmation_intake(
     quand_utc: datetime, *, lang: str = "fr"
 ) -> tuple[str, str]:
-    """Gabarit A.3 — confirmation de RÉCEPTION, jamais d'ouverture.
-
-    Le libellé est juridiquement chargé : accuser réception d'un formulaire ne
-    forme aucun mandat et n'ouvre aucun dossier. La dernière phrase le dit
-    explicitement, et ne doit pas être adoucie. Aucune donnée du formulaire
-    n'est reprise dans le courriel — la boîte du client n'est pas le lieu où
-    faire circuler les noms qu'il vient de déclarer.
-    """
+    """Confirmation de réception sans création de mandat ni reprise de données client."""
     use_en = lang == "en"
     local = to_mtl(quand_utc)
     quand = (
@@ -515,14 +450,7 @@ def _corps_confirmation_intake(
 
 
 def _traiter_intake(inv_id: str, batch: str, invitation: dict) -> None:
-    """Branche « ouverture » du traitement d'une soumission (L3 §4.2).
-
-    Aucune empreinte de fichier : l'enveloppe EST la soumission. Ce qui doit
-    absolument arriver, c'est que ``soumissions[]`` ET ``accuses[batch]``
-    finissent renseignés — la réconciliation ne connaît que ces deux critères,
-    donc un lot qui n'en pose qu'un serait ré-enfilé à chaque passage, à
-    perpétuité.
-    """
+    """Traite une soumission d'ouverture en posant les deux marqueurs de convergence."""
     bucket = _bucket()
     prefix = f"submissions/{inv_id}/{batch}/"
     env_blob = bucket.blob(prefix + "envelope.json")
@@ -541,9 +469,6 @@ def _traiter_intake(inv_id: str, batch: str, invitation: dict) -> None:
 
     lisible = _enveloppe_intake_valide(envelope)
     if not lisible:
-        # Consigner FORT, mais poser quand même les deux marqueurs : sans eux
-        # la réconciliation ré-enfilerait ce lot indéfiniment. Réception
-        # l'affiche avec un bandeau, donc rien ne disparaît en silence.
         log_portail_event(
             "intake_soumis", "failure",
             invitation_id=inv_id, batch=batch, reason="enveloppe_malformee",
@@ -590,7 +515,7 @@ def _traiter_intake(inv_id: str, batch: str, invitation: dict) -> None:
             )
 
 
-# ── Rendez-vous portail (Lot 2) ──────────────────────────────────────────
+# ── Rendez-vous portail ──────────────────────────────────────────────────
 
 
 _MAX_RDV_DEMANDES_24H = 3
@@ -1333,8 +1258,6 @@ def _traiter_rdv_annuler(inv_id: str, batch: str) -> None:
 
 @taches_portail_bp.post("/evenement")
 def evenement():
-    # Proof of origin: App Engine strips X-AppEngine-* from ALL external
-    # traffic; only a genuine dispatch from OUR queue carries this value.
     if request.headers.get("X-AppEngine-QueueName") != PORTAIL_QUEUE:
         abort(403)
 
@@ -1349,8 +1272,7 @@ def evenement():
         evenement=str(event), retry_count=retry_count,
     )
 
-    # A malformed payload is a bug, not a transient: retrying it ten times
-    # would change nothing. 200 + WARNING instead of a retry storm.
+    # Malformed payloads never recover on retry; return 200 after logging.
     if event not in taches.EVENEMENTS or not inv_id:
         log_portail_event(
             "tache_recue", "refused", invitation_id=inv_id or None,
@@ -1359,29 +1281,19 @@ def evenement():
         return jsonify({"ok": False, "motif": "charge invalide"}), 200
 
     if event == "ouverte":
-        # Transactional CAS — a plain read-check-write could race the
-        # « soumise » task and regress the statut (Cloud Tasks guarantees
-        # no ordering).
         if not pi.marquer_ouverte(inv_id):
             raise RuntimeError("statut ouverte update failed")  # retry
         return jsonify({"ok": True})
 
     if event == "renvoi":
         invitation = pi.lire_invitation(inv_id)
-        # peut_relancer, NOT est_active: must mirror the portal's own test
-        # (D-2 allows a resend while « soumise »; D-4 caps the total), or this
-        # pre-check silently drops a renvoi the client was told was sent.
+        # Mirror portal's ``peut_relancer`` (allows resend while ``soumise``).
         if invitation is None or not pi.peut_relancer(invitation):
             return jsonify({"ok": True, "motif": "invitation inactive"})
         ok, _message, lien_manuel = emission.renvoyer_invitation(inv_id)
         if not ok:
-            raise RuntimeError("renvoi failed")  # possibly transient — retry
+            raise RuntimeError("renvoi failed")
         if lien_manuel and Config.graph_configured():
-            # L'envoi a échoué (GraphError transitoire) alors que Graph EST
-            # configuré ; en contexte de tâche, personne ne peut remettre le
-            # lien manuel au client — lever pour que la file réessaie
-            # (§8.3 : échec → lever, la reprise appartient à Cloud Tasks).
-            # Graph non configuré : rien à réessayer, 200.
             raise RuntimeError("renvoi email send failed")
         return jsonify({"ok": True})
 
@@ -1421,12 +1333,7 @@ def evenement():
             "tache_recue", "refused", invitation_id=inv_id, reason="no_batch",
         )
         return jsonify({"ok": False, "motif": "charge invalide"}), 200
-    # Aiguillage documents / ouverture. Il se fait sur l'INVITATION, pas sur
-    # l'enveloppe : la lecture de envelope.json vit à l'intérieur du
-    # court-circuit d'idempotence de _traiter_soumission (« si le manifeste
-    # existe, ne rien recalculer »), donc un aiguillage placé là ne
-    # s'exécuterait qu'au premier essai — jamais sur un rejeu ni sur une
-    # réparation de la réconciliation.
+    # Dispatch from invitation.type (not envelope.json) so replays/repairs always route right.
     invitation = pi.lire_invitation(inv_id)
     if invitation is not None and invitation.get("type") == "intake":
         _traiter_intake(inv_id, str(batch), invitation)
@@ -1435,13 +1342,11 @@ def evenement():
     return jsonify({"ok": True})
 
 
-# ── GET /taches/portail/reconciliation (cron, §8.4) ──────────────────────
+# ── GET /taches/portail/reconciliation ───────────────────────────────────
 
 
 @taches_portail_bp.get("/reconciliation")
 def reconciliation():
-    # Cron requests carry X-Appengine-Cron: true — stripped from external
-    # traffic exactly like the queue header.
     if request.headers.get("X-Appengine-Cron") != "true":
         abort(403)
 
@@ -1449,20 +1354,13 @@ def reconciliation():
     lots_vus = 0
     repares = 0
 
-    # Two-level prefix walk (delimiter "/"): submissions/{inv}/{batch}/ —
-    # trivial volume at a single-practice scale.
     racine = bucket.list_blobs(prefix="submissions/", delimiter="/")
-    list(racine)  # consume the iterator so .prefixes populates
+    list(racine)
     for p_inv in sorted(racine.prefixes):
         niveau2 = bucket.list_blobs(prefix=p_inv, delimiter="/")
         list(niveau2)
         for p_batch in sorted(niveau2.prefixes):
             if not bucket.blob(p_batch + "envelope.json").exists():
-                # No envelope = the client never pressed « Soumettre ». Usually
-                # an upload still in flight — but if the newest object stopped
-                # moving a while ago, the batch is ABANDONED: nothing will ever
-                # reference it, Réception cannot see it, and the 90-day
-                # lifecycle deletes the client's files unnoticed. Surface it.
                 if _lot_abandonne(bucket, p_batch):
                     parts = p_batch.strip("/").split("/")
                     log_portail_event(
@@ -1485,12 +1383,8 @@ def reconciliation():
                     (invitation.get("accuses") or {}).get(batch)
                 )
             if complet:
-                continue  # fully processed — intact (§8.4.4)
+                continue
 
-            # The queue lost work — replay it. Every repair is an ERROR by
-            # design: it must be SEEN (§8.4.3). A failed re-enqueue must not
-            # abort the sweep — the remaining lots still deserve their scan
-            # (this lot comes back next cycle).
             try:
                 taches.signaler("soumise", inv_id, batch=batch)
             except Exception:

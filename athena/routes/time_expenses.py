@@ -116,9 +116,6 @@ def _template_context() -> dict:
         "category_labels": CATEGORY_LABELS,
         "valid_categories": VALID_CATEGORIES,
         "quick_descriptions": QUICK_DESCRIPTIONS,
-        # Phase O cascading picker (components/_phase_selector.html). Cached
-        # in utils.phases, so handing it to every view costs a dict reference;
-        # only the forms actually serialize it.
         "phases_payload": phases.form_payload(),
         "phase_labels": phases.PHASE_LABELS,
         "sous_phase_labels": phases.SOUS_PHASE_LABELS,
@@ -127,12 +124,7 @@ def _template_context() -> dict:
 
 
 def _phase_prefill(dossier_id: str, recent_rows: list[dict]) -> dict:
-    """Suggested phase + recent codes for a form opened WITH a dossier.
-
-    The protocol derivation costs ~10 reads — paid only when the dossier is
-    already known at GET (the dossier-tab entry point, the dominant case);
-    a blank form pays nothing and the DAV/MCP paths never come here.
-    """
+    """Suggested protocol phase and recent codes when opening a form for a known dossier."""
     if not dossier_id:
         return {"phase_default": "", "sous_phase_default": "",
                 "phase_recents": []}
@@ -142,13 +134,7 @@ def _phase_prefill(dossier_id: str, recent_rows: list[dict]) -> dict:
 
 
 def _recent_codes(recent_rows: list[dict]) -> list[str]:
-    """The dossier's recently-used sub-codes, in order, deduplicated.
-
-    Shared with the reclassification form, which offers the same chips but
-    deliberately NOT the protocol-derived default: suggesting the dossier's
-    CURRENT phase for a two-year-old billed entry would propose the wrong
-    answer with the authority of a default.
-    """
+    """Deduplicated recent sub-codes (used without protocol default on reclassification)."""
     recents: list[str] = []
     for row in recent_rows:
         code = row.get("sous_phase") or ""
@@ -158,13 +144,7 @@ def _recent_codes(recent_rows: list[dict]) -> list[str]:
 
 
 def _enrich_dossier_info(data: dict) -> dict:
-    """Attach the denormalized dossier labels (shared helper).
-
-    Conscious behavior change (audit 2026-08-26): an UNRESOLVABLE id used
-    to be KEPT silently — the entry saved referencing a dead dossier with
-    blank labels. It is now blanked, so the models' « Un dossier doit être
-    associé… » validation refuses the save instead.
-    """
+    """Attach dossier labels, blanking unknown IDs so model validation refuses them."""
     data, _ = enrich_dossier_labels(
         data, blank_value="", resolver=get_dossier
     )
@@ -195,15 +175,7 @@ def dossier_search() -> str:
 @time_expenses_bp.route("/")
 @login_required
 def time_list() -> str:
-    """Render the standalone time & expense list.
-
-    Both tabs use Firestore-native cursor pagination (~PAGE_SIZE reads per
-    page) with server-side filters, and an aggregation query for the running
-    totals. One exception stays on the legacy in-memory path: dossier_id
-    combined with the billable/invoiced filter — each such pairing would
-    need its own composite index, and a dossier-scoped result set stays
-    small enough for a full scan.
-    """
+    """Render standalone time & expense list (cursor pagination, or full scan for ``dossier_id + billable_filter``)."""
     active_tab = request.args.get("tab", "heures")
     billable_filter = request.args.get("filter", "")
     dossier_id = request.args.get("dossier_id", "").strip()
@@ -220,9 +192,6 @@ def time_list() -> str:
         dossier_id=dossier_id,
         date_from=request.args.get("date_from", ""),
         date_to=request.args.get("date_to", ""),
-        # The refusal of a delete whose entry could not be shown on its own
-        # form (time_entry_delete / expense_delete: neither read answered).
-        # Free text, sanitized, autoescaped — the other lists' posture.
         erreur=sanitize(request.args.get("erreur", ""), max_length=300),
     )
 
@@ -431,23 +400,13 @@ def time_entry_update(entry_id: str) -> str:
 @time_expenses_bp.route("/<entry_id>/delete", methods=["POST"])
 @login_required
 def time_entry_delete(entry_id: str) -> str:
-    """Delete a time entry and redirect to the list (or back to the caller).
-
-    A refusal is SAID at 200 on the entry's form, htmx included (it got a
-    422 fragment htmx never swaps — the refusals lot, 2026-11-06); when no
-    read can show the entry, on the list. Only a deletion, or an entry the
-    model found gone (``TIME_ENTRY_NOT_FOUND``), redirects like one."""
-    # Validated ONCE, here: the redirect below and the refusal's re-render
-    # both take this value, so a hostile one is a single log line.
+    """Delete time entry; render refusal 200 on entry form or redirect to list."""
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
     existing = get_time_entry(entry_id)
     success, error = delete_time_entry(entry_id)
 
     if success:
-        # Append-only deletion trail (PA-G06). No « facturée » status: the
-        # model deletes only inside the transaction that re-read the entry
-        # as NOT invoiced (lot 0b), so that label could only come from the
-        # pre-read above — and be false, an invoice voided in between.
+        # Omit invoiced status: transactional delete already guarantees the entry was not invoiced.
         record_deletion(
             "time_entry", entry_id,
             dossier_id=(existing or {}).get("dossier_id", ""),
@@ -455,21 +414,11 @@ def time_entry_delete(entry_id: str) -> str:
         )
 
     if not success and error != TIME_ENTRY_NOT_FOUND:
-        # The re-read fails open to None: then the entry is NOT known to be
-        # gone, and the reason is still said, on the entry as it stood
-        # before this request.
         current = get_time_entry(entry_id) or existing
         if current:
-            # The refusal is SAID, at 200, on the form of the entry as it
-            # now stands (its invoiced banner included). It used to vanish
-            # into the redirect below — the entry still on the list, not a
-            # word — and since lot 0b it can also come from an invoice that
-            # committed during this very request.
             ctx = _template_context()
             ctx.update(entry=current, errors=[error], return_to=return_to)
             return render_template("time_expenses/time_form.html", **ctx)
-        # Neither read answered: no form to say it on — the list does. It
-        # fell through to the redirect of a deletion, without a word.
         return redirect_after_post(url_for(
             "time_expenses.time_list", erreur=error))
 
@@ -599,17 +548,12 @@ def expense_update(expense_id: str) -> str:
 @time_expenses_bp.route("/depenses/<expense_id>/delete", methods=["POST"])
 @login_required
 def expense_delete(expense_id: str) -> str:
-    """Delete an expense and redirect to the list (or back to the caller).
-
-    Its refusals are time_entry_delete's: said at 200 on the expense's form
-    (htmx included), or on the list when no read can show it."""
-    # Validated ONCE, here — see time_entry_delete.
+    """Delete expense; render refusal 200 on form or redirect to list."""
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
     existing = get_expense(expense_id)
     success, error = delete_expense(expense_id)
 
     if success:
-        # No « facturée » status — see time_entry_delete.
         record_deletion(
             "expense", expense_id,
             dossier_id=(existing or {}).get("dossier_id", ""),
@@ -617,10 +561,8 @@ def expense_delete(expense_id: str) -> str:
         )
 
     if not success and error != EXPENSE_NOT_FOUND:
-        # the re-read failed too — see time_entry_delete
         current = get_expense(expense_id) or existing
         if current:
-            # Said, at 200, on the form — see time_entry_delete.
             ctx = _template_context()
             ctx.update(expense=current, errors=[error], return_to=return_to)
             return render_template("time_expenses/expense_form.html", **ctx)
@@ -631,18 +573,8 @@ def expense_delete(expense_id: str) -> str:
         return_to or url_for("time_expenses.time_list", tab="depenses"))
 
 
-# ── Export ───────────────────────────────────────────────────────────────
-
-
-# ── Reclassement de phase (août 2026) ────────────────────────────────────
-#
-# La SEULE écriture que l'application autorise sur une ligne déjà facturée,
-# et elle ne porte que sur `phase`/`sous_phase` : ce couple ne figure sur
-# aucune facture (les postes en sont des copies indépendantes qui n'en
-# portent pas), sur aucun gabarit, dans aucun sérialiseur DAV — il ne sert
-# qu'au budget par phase, lequel compte le travail FACTURÉ. Le formulaire
-# d'édition ordinaire garde donc son refus intact : c'est une porte étroite
-# à côté du mur, jamais une brèche dedans.
+# Phase-only reclassification (allowed on invoiced entries for budget tracking;
+# invoices keep independent line snapshots with no phase field).
 
 
 def _phase_form_context(
@@ -660,11 +592,7 @@ def _phase_form_context(
 
 
 def _phase_form_data() -> tuple[str, str]:
-    """(phase, sous_phase) from the submitted form.
-
-    The return_to is NOT returned here: each handler reads it through
-    safe_internal_redirect itself. A tuple holding it beside the raw codes
-    would read, to a taint analysis, as tainted as they are."""
+    """Extract ``(phase, sous_phase)``; callers handle ``return_to`` separately."""
     f = request.form
     return (
         f.get("phase", "").strip(),
@@ -683,17 +611,7 @@ def _phase_refusal(
     sous_phase: str,
     return_to: str,
 ) -> str:
-    """Re-render the phase form after a refused save (both kinds).
-
-    The read-only recap shows a STORED row, never one overlaid with the
-    submitted pair: its « Phase actuelle » line would otherwise name the
-    very pair this save failed to write — and on a stale refusal hide the
-    phase another writer just set, the one fact the banner is about. On a
-    stale refusal that row is the CURRENT one, from the same read that
-    supplied the etag the form now carries (a second read could show a
-    newer row under an older etag); otherwise it is the row the save was
-    attempted on. The submitted pair travels to the selector alone.
-    """
+    """Re-render phase form showing stored row (refreshed on stale etag) and submitted codes."""
     is_time = kind == "time_entry"
     getter = get_time_entry if is_time else get_expense
     reread: list[Optional[dict]] = []
@@ -874,10 +792,7 @@ _EXPENSE_EXPORT_COLUMNS_PDF = [
     ("invoiced", "Facturé", 0.6),
 ]
 
-# Phase O — exports show the LABEL, never the bare code (D-13: « CTS » is a
-# visual anagram of the action domaine « CST » in a CSV). The "" entry is
-# deliberately excluded so a legacy row exports an empty cell, not
-# « Non renseignée » on every pre-Phase-O line.
+# Export labels rather than raw codes; exclude "" so unphased rows stay empty.
 _PHASE_EXPORT_LABELS = {
     code: label for code, label in phases.SOUS_PHASE_LABELS.items() if code
 }

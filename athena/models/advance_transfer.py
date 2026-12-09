@@ -1,5 +1,5 @@
 """Operations -> Trust client-advance bridge -- ONE transaction, both legs
-born ``status="compensée"`` immediately (Phase 3 / Lot C).
+born ``status="compensée"`` immediately.
 
 Moves client advances received in an active firm ``opérations`` account into
 an active ``trust`` account for a named ``dossier_id`` and ``client_id``,

@@ -1,26 +1,4 @@
-"""Génère la compétence « Analyse documentaire » et ses fichiers de
-référence, DEPUIS les tables de ``utils/analyse_taxonomies``.
-
-    python -m scripts.exporter_competence_analyse [--sortie CHEMIN]
-
-Pourquoi générer plutôt que recopier. Les annexes A, B et D n'existent
-qu'en prose, dans le spec — et **cinq de leurs lignes sont fausses** (art.
-389 sur-ancré, art. 107 pénalisé à tort, art. 120 confondu avec le 119,
-§5.6 en contradiction avec §6.5, SECRET_COMMERCIAL placé au niveau 2).
-Le module de taxonomie EST la version corrigée, sous contrôle de source
-et couverte par 48 tests. Coller le spec brut installerait les erreurs
-dans la compétence, et la compétence dériverait ensuite de ce que la v1
-utilisera. Générer ferme les deux problèmes d'un coup : c'est la règle
-maison « dérive, ne recopie pas », appliquée à de la prose.
-
-Ce script est PUR et LOCAL : il lit un module Firestore-free, écrit des
-fichiers texte, et ne touche ni au réseau ni à la base. Les fichiers
-produits se collent ensuite dans un Skill claude.ai — le corps dans
-les instructions, les trois annexes en fichiers de référence.
-
-Rerun-le après toute modification des tables : la compétence se révise
-alors en une nouvelle version, et l'historique garde la précédente.
-"""
+"""Génère la compétence « Analyse documentaire » et ses annexes depuis ``utils/analyse_taxonomies``."""
 
 import argparse
 import os
@@ -30,9 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils import analyse_taxonomies as tax  # noqa: E402
 
-# Les plafonds des fichiers de référence d'un Skill. Vérifiés à la génération
-# plutôt qu'au téléversement : un fichier trop long se découvre ici, pas
-# devant un formulaire qui refuse.
+# Skill reference upload limits checked at generation time.
 BODY_MAX = 30_000
 FILE_MAX = 40_000
 MAX_FILES = 6
@@ -291,9 +267,6 @@ def annexe_b() -> str:
         for c in s.champs:
             libelle = _LIBELLES_CHAMPS[c]
             if c in s.champs_sans_penalite:
-                # Marqué DANS la table, pas seulement en prose : un lecteur
-                # qui parcourt les lignes verrait sinon une exigence là où
-                # l'absence est l'état normal, et la signalerait.
                 libelle += " †"
                 exemptions = True
             libelles.append(libelle)
@@ -422,36 +395,7 @@ _FICHIERS = (
 
 
 def deplier(texte: str) -> str:
-    """Rendre au Markdown ses paragraphes d'un seul tenant.
-
-    Les littéraux de ce fichier sont coupés à ~72 colonnes, ce qui est la
-    bonne forme pour de la SOURCE Python : ça se lit, ça se relit en revue,
-    et un diff montre la phrase modifiée plutôt que le paragraphe entier.
-
-    Ce n'est pas la bonne forme pour la DESTINATION. Le corps atterrit dans
-    un champ de texte que le juriste édite lui-même, et du texte pré-coupé
-    y est pénible : ajouter un mot oblige à recouper tout le paragraphe à
-    la main, sans quoi la mesure part en accordéon. Le Markdown se replie
-    tout seul sur la fenêtre — la coupure ne lui apporte rien.
-
-    Ce qui garde ses retours, et pourquoi :
-
-    * une ligne VIDE — c'est la seule frontière de paragraphe du Markdown ;
-    * un titre (``#``) — un titre est une ligne, jamais un paragraphe ;
-    * un bloc INDENTÉ de 4 espaces ou plus — c'est du code au sens du
-      Markdown, où chaque retour est significatif (l'exemple de compte
-      rendu en lot en est un) ;
-    * une ligne de TABLEAU (``|``) — une rangée est une ligne ;
-    * une ligne de CITATION (``>``) — joindre deux lignes de citation
-      laisserait un ``>`` littéral au MILIEU de la phrase, que le
-      rendu affiche tel quel. Le contrôle « mêmes mots » ne voit pas
-      ce défaut : le mot est là, c'est la mise en forme qui casse ;
-    * un séparateur (``---``, ``***``).
-
-    Un item de liste (``-``, ``*``, ``1.``) OUVRE une ligne : ses
-    continuations indentées de 2 espaces le rejoignent, mais l'item suivant
-    en commence une nouvelle.
-    """
+    """Rejoint les paragraphes coupés à 72 col. tout en préservant blocs code, titres, tableaux, citations, séparateurs et items."""
     sortie: list[str] = []
     tampon: list[str] = []
 
@@ -462,7 +406,6 @@ def deplier(texte: str) -> str:
 
     for ligne in texte.split("\n"):
         nu = ligne.strip()
-        # Bloc indenté : du code. Chaque retour compte, on ne touche à rien.
         if ligne.startswith("    ") and nu:
             vider()
             sortie.append(ligne)
@@ -476,8 +419,6 @@ def deplier(texte: str) -> str:
             vider()
             sortie.append(ligne)
             continue
-        # Un item de liste ouvre sa propre ligne ; ce qui suit, indenté de
-        # deux espaces, le continue et le rejoint.
         est_item = (nu[:2] in ("- ", "* ", "+ ")
                     or (nu[:1].isdigit() and ". " in nu[:4]))
         if est_item:
@@ -501,15 +442,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    # Le compte rendu est en français et porte « → » (U+2192) : une console
-    # Windows en cp1252 lèverait UnicodeEncodeError. Même remède que
-    # scripts/migrate_vocabulaires.py — les FICHIERS, eux, sont écrits en
-    # UTF-8 explicite quoi qu'il arrive.
+    # Avoid cp1252 UnicodeEncodeError on Windows consoles.
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except (AttributeError, ValueError):
-        # stdout enveloppé ou trop ancien : l'encodage reste tel quel.
-        # Volontairement ignoré — cosmétique de sortie, jamais des données.
         pass
 
     sortie = os.path.abspath(args.sortie)

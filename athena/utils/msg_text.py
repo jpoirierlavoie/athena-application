@@ -1,5 +1,4 @@
-"""The text of a pièce justificative filed as an Outlook .msg — olefile,
-bounded (2026-11-10).
+"""Bounded text extraction for Outlook ``.msg`` receipts (olefile).
 
 The .msg twin of ``utils/email_text`` (whose :class:`EmailText` it returns):
 the five headers, the body, the attachments' names, types and sizes, and the

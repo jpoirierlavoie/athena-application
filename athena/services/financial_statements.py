@@ -1,25 +1,8 @@
-"""The financial statements' read — lot B (2026-11-07).
+"""Financial statements and write-off journal snapshot orchestration.
 
-ONE read-only Firestore transaction per request — a page, a PDF, or a
-connector series of periods (``build_series``) — reads every collection the
-statements rest on (``models/financial_statements.COLLECTIONS``): one
-consistent snapshot, so a register write landing between two reads can
-never tear the balance sheet. Each collection is read by its model's strict
-whole-collection reader (``models/full_reads``): a failed or truncated
-read makes the sections that need it « indisponible », never zero
-(CLAUDE.md « A failed read never passes for absence »). A transaction that
-cannot begin, or whose (empty) commit fails, loses every collection.
-
-The « Journal des radiations et intérêts » (lot 3c, ``build_write_off_journal``)
-reads the invoices alone through the same reader — its own read-only
-transaction, the same strict reader, cap and log lines —, so it fails
-exactly as the statements' invoice sections do.
-
-The transaction comes from a model module's client (``admin_ledger.db``,
-read at call time): this module holds no client of its own.
-
-This module orchestrates and owns no rule: every figure and label is
-``models/financial_statements``'.
+Reads all required collections in a single read-only Firestore transaction
+using strict whole-collection readers; truncated or failed reads mark the
+affected sections unavailable rather than zero.
 """
 
 from __future__ import annotations
@@ -48,9 +31,7 @@ READERS = {
 
 
 def _root_error(exc: BaseException) -> BaseException:
-    """The first Google API error in *exc*'s context chain, else *exc*: when
-    BeginTransaction fails, the transactional decorator's rollback raises a
-    ValueError over it (no transaction id to roll back), hiding the cause."""
+    """Unwrap the underlying GoogleAPIError when transactional rollback masks BeginTransaction."""
     seen = exc
     while seen is not None:
         if isinstance(seen, api_exceptions.GoogleAPIError):
@@ -60,10 +41,7 @@ def _root_error(exc: BaseException) -> BaseException:
 
 
 def read_snapshot(names: tuple = fs.COLLECTIONS) -> fs.Snapshot:
-    """The collections *names* of the statements — every one, by default —
-    read in ONE read-only transaction; a collection whose read fails is
-    ``None`` with its reason in ``failures``. A collection left out of
-    *names* is ``None`` with no reason: nothing may ask for it."""
+    """Read *names* in one read-only transaction; failed collections populate ``failures``."""
     snapshot = fs.Snapshot()
     transaction = al.db.transaction(read_only=True)
 
@@ -96,37 +74,28 @@ def read_snapshot(names: tuple = fs.COLLECTIONS) -> fs.Snapshot:
 
 
 def row_counts(snapshot: fs.Snapshot) -> dict:
-    """``{collection: rows read}`` (absent when the read failed) — ids and
-    counts only, for the export log line."""
+    """Return ``{collection: count}`` for successfully read collections (no PII)."""
     return {name: len(getattr(snapshot, name)) for name in fs.COLLECTIONS
             if getattr(snapshot, name) is not None}
 
 
 def build(period, *, today: date, now: datetime) -> tuple:
-    """``(statements, view, row counts)`` for *period*: the snapshot read,
-    the model's computation, its labelled presentation."""
+    """Return ``(statements, presentation, row_counts)`` for *period*."""
     snapshot = read_snapshot()
     statements = fs.compute(snapshot, period, today=today, now=now)
     return statements, fs.present(statements), row_counts(snapshot)
 
 
 def build_series(periods: list, *, today: date, now: datetime) -> tuple:
-    """``(statements of each period, in order; the snapshot)`` — ONE read
-    for the whole series (the connector's ``get_financial_statements``), so
-    every period of a comparative rests on the same consistent data."""
+    """Compute statements for all *periods* from one consistent snapshot."""
     snapshot = read_snapshot()
     return [fs.compute(snapshot, p, today=today, now=now) for p in periods], snapshot
 
 
-#: What the « Journal des radiations et intérêts » reads (lot 3c): the
-#: invoices alone — their write-off events are its rows.
 JOURNAL_COLLECTIONS = ("invoices",)
 
 
 def build_write_off_journal(period, *, today: date) -> fs.WriteOffJournal:
-    """The journal of *period* (lot 3c): the invoices read through
-    :func:`read_snapshot`, then the model's derivation
-    (``models/financial_statements.write_off_journal``) — « indisponible »
-    when that read failed or was truncated."""
+    """Build the write-off and interest journal for *period* from a strict invoice snapshot."""
     return fs.write_off_journal(read_snapshot(JOURNAL_COLLECTIONS), period,
                                 today=today)

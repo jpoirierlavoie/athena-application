@@ -1,27 +1,11 @@
-"""The deployment configuration checks — run them from a CLI or from a route.
+"""Deployment configuration checks for CLI (``scripts/check_config.py``) and web UI.
 
-Moved out of ``scripts/check_config.py`` so the knowledge is reachable from
-more than a terminal. That coupling was the whole defect: ``scripts/check_config.py`` was the
-only thing which reported a missing ``cf-origin-secret``, *and nothing ran
-it* — so the entire edge-defence layer was off for months with nothing
-signalling it.
+Three-way split:
+* ``utils/deployment_inventory`` — static tables (pure stdlib).
+* ``utils/deployment_report`` — report rows/renderers (pure stdlib).
+* **this module** — reads environment, repo files, and Secret Manager (not pure).
 
-The split is three-way and deliberate:
-
-* ``utils/deployment_inventory`` — the tables. PURE, stdlib only.
-* ``utils/deployment_report`` — the rows. PURE, stdlib only.
-* **this module** — the checks. Reads the environment, the committed files and
-  Secret Manager, so it is emphatically NOT pure; it is the only one of the
-  three a pure test cannot import for free.
-
-``scripts/check_config.py`` is now a thin CLI over :func:`run_all`, and
-« Paramètres → Configuration » renders the same rows. One inventory, one set of
-predicates, two surfaces — which is the point.
-
-NEVER RENDER OR LOG A PAYLOAD. Every secret row carries a length, a version
-and a verdict; the value itself does not leave this module. The rule comes
-from the original checker and is repeated here because this module is what a
-web page consumes.
+NEVER RENDER OR LOG A SECRET PAYLOAD: report only lengths, versions, and verdicts.
 """
 
 import os
@@ -116,7 +100,6 @@ def check_runtime_env(rpt: Report, is_prod: bool) -> None:
     else:
         rpt.emit(OK, "REQUIRE_MFA=true", var="REQUIRE_MFA")
 
-    # The connector is always served (its kill switches left on 2026-10-05).
     if not os.environ.get("MCP_CANONICAL_ORIGIN", "") and is_prod:
         rpt.emit(
             WARN,
@@ -205,12 +188,8 @@ def check_prod_secrets(rpt: Report) -> None:
             )
             continue
 
-        # Two tiers, and they must NOT collapse back into one. A FAIL says
-        # the value is broken TODAY — a 500 or a 403 on every request. A WARN
-        # says it is merely unusual, which a working deployment is allowed to
-        # be; a control that reddens a working deployment stops being read,
-        # and a control nobody reads is the state `cf-origin-secret` spent
-        # months in.
+        # Keep FAIL (broken at runtime) distinct from WARN (unusual chars in a
+        # working setup) so alerts remain actionable without false alarms.
         verdict = secret.shape(payload) if secret.shape else None
         if verdict and verdict.severity == SHAPE_FAIL:
             rpt.emit(
@@ -296,17 +275,10 @@ def check_integrations(rpt: Report) -> None:
             integration="bookings",
         )
 
-    # An EMPTY keyword tuple is a total, silent outage: the predicate never
-    # matches, nothing is imported, and the absence loop then flags every
-    # already-imported reservation as cancelled by the client.
-    #
-    # READ FROM THE STORE, not from Config — the keywords became editable in
-    # « Paramètres → Intégrations ». Left on Config this row would report OK
-    # while `settings/integrations` holds an empty set: the diagnostic page
-    # lying about precisely the outage it exists to catch. The import is LAZY
-    # so this module stays importable by the credential-less CLI, and the read
-    # degrades to Config on any failure (a diagnostic must never be the thing
-    # that breaks).
+    # Empty keyword tuples cause a silent outage (no matches, absence loop flags
+    # reservations as cancelled). Read lazily from settings/integrations
+    # (degrading to Config on failure) so diagnostics reflect live settings while
+    # staying CLI-importable.
     mots_cles = Config.BOOKINGS_SUBJECT_KEYWORDS
     try:
         from models.integrations import get_integrations_state

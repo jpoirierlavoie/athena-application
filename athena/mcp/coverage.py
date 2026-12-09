@@ -1,47 +1,7 @@
-"""Coverage checks — the pure half of ``get_coverage_report`` (lot 5).
+"""Pure compliance coverage predicates for ``get_coverage_report`` (no model/Firestore imports).
 
-Answers « which open files are missing something », in one call instead of
-one ``get_dossier`` per dossier.
-
-**No model imports.** This module pulls in nothing from ``models``:
-``models/__init__.py`` builds the Firestore client at import time, and
-``mcp/tools.py`` imports the registry below at startup. Every predicate here
-takes plain dicts the handler already fetched, so the whole check suite is
-unit-testable with no Firestore client and no mocking — same discipline as
-``mcp/output_schemas.py``. (The package ``__init__`` still reads config, so
-a test importing it sets the usual env vars; nothing here touches a
-database.)
-
-Two vocabularies, both French and both closed:
-
-* ``manquement`` — something the file is REQUIRED to have. The two
-  deontological checks (conflict of interest, identity verification) live
-  here; they are regulatory obligations, not preferences of data entry.
-* ``signalement`` — something worth a look, not a breach.
-
-**A finding is an observation, never an instruction.** Every ``detail``
-string that says what to do says it IN THE APPLICATION first — and, where a
-connector write does the same thing, names that tool beside it (the IMP-07
-convention of ``mcp/import_audit.py``; finitions, truth-8): a protocol
-(``create_protocol`` since lot 1b; a wrong regime suspended by
-``update_protocol``), a signification (``record_signification``, since July
-2026), the recourse (``complete_dossier`` / ``update_dossier``), a task left
-open on a closed file (``complete_task``, ``set_dossier_status``). Until then
-every detail pointed at the application alone, and a caller reading it
-concluded the connector could not act. An identity or conflict check is NOT
-one of them in substance: since lot 4b the connector can INSCRIBE one
-(``record_kyc_status``), but only as PRESUMED — the verification itself
-stays the lawyer's, so its detail names the tool together with that limit
-(the check stays open until he confirms it), never as a way to close the
-finding: a report that implied the connector could close the check would
-invite a write it must never make (see below).
-
-**A presumed check is an OPEN check** (D7, lot 4a). A status the connector
-inscribes is stored as presumed until the lawyer clicks « Confirmer » in the
-fiche (``utils/kyc``): it is not decided, so the two deontological checks
-keep reporting it — and their detail says how many of the open ones are
-such inscriptions, so the lawyer knows a confirmation, not a verification,
-is what is left.
+Every predicate consumes plain dicts so checks stay unit-testable without mocks.
+Presumed KYC connector entries remain open until confirmed in the UI.
 """
 
 from typing import Optional
@@ -51,34 +11,18 @@ from utils import kyc
 MANQUEMENT = "manquement"
 SIGNALEMENT = "signalement"
 
-# Statuses that close a file. A task or protocol still open on one of these
-# is the « ghost » case the audit reported.
+# Dossiers with these statuses cannot hold open tasks or active protocols.
 CLOSED_STATUSES = ("fermé", "archivé")
 
-# `identity_verified` has TWO decided states (utils/kyc, D2): « identifié »
-# — the identification every file owes (art. 13-14), verification being
-# owed only when funds are handled (art. 20-21) — and « vérifié ». The
-# mandate's literal rule (≠ vérifié) would raise a false manquement on the
-# first — on a deontological check, which is where a false positive costs
-# the most credibility. A stored « exempté » (retired) reads as « identifié »
-# through kyc.stored_status. « conflit_détecté » is likewise decided: the
-# check WAS run.
-#
-# Re-exported from utils/kyc (pure — this module still imports no model).
-# These are the decided STATUSES; whether a check is decided also depends on
-# its provenance (kyc.is_decided — a presumed inscription is not).
+# Decided KYC status sets from pure utils/kyc (no model imports); presumed entries stay open.
 IDENTITY_DECIDED = kyc.DECIDED[kyc.FIELD_IDENTITY]
 CONFLICT_DECIDED = kyc.DECIDED[kyc.FIELD_CONFLICT]
-# « « Identifié » ou « Vérifié » » — the identity check's detail names the
-# decided statuses as the fiche labels them, derived from the one source.
 _IDENTITY_DECIDED_LABELS = " ou ".join(
     f"« {kyc.STATUS_LABELS[status]} »" for status in IDENTITY_DECIDED)
 
 
 def _judicial(dossier: dict) -> bool:
-    """A file before a court of general jurisdiction, where the C.p.c.
-    obligations below apply. Administrative and federal forums have their
-    own rules; « prejudiciaire » means nothing has been filed at all."""
+    """True when the dossier is before a court of general jurisdiction (C.p.c. rules apply)."""
     return (dossier.get("forum_type") or "judiciaire") == "judiciaire"
 
 
@@ -91,14 +35,7 @@ def _opposing_ids(dossier: dict) -> list[str]:
 
 
 def operative_significations(dossier: dict) -> set:
-    """Party ids served by a signification that no sibling supersedes.
-
-    ``superseded_by`` handles the corrected-second-PV case: the operative
-    service is the one nothing replaces. Restricted to OPPOSING parties on
-    purpose — the model's own validation admits a client id too (arts.
-    145/147 delays run per party), so counting the raw register would let a
-    signification on one's own client mask a defendant never served.
-    """
+    """Opposing-party IDs with an unsuperseded signification (client IDs excluded so they cannot mask an unserved defendant)."""
     opposing = set(_opposing_ids(dossier))
     return {
         str(s.get("partie_id"))
@@ -109,17 +46,15 @@ def operative_significations(dossier: dict) -> set:
     }
 
 
-# ── The checks ──────────────────────────────────────────────────────────
-# Each predicate returns a French `detail` string when it fires, else None.
-# `needs` names the extra context a check consumes, so the handler can skip
-# — and DECLARE it skipped — when that context could not be read.
+# Check predicates return a French detail string when triggered, else None.
+# `needs` names optional context so handlers skip cleanly and report checks_skipped.
 
 
 def _proto_absent(d: dict, ctx: dict) -> Optional[str]:
     if not _judicial(d):
         return None
     if not (d.get("court_file_number") or "").strip():
-        return None          # nothing filed yet — NO_COUR_ABSENT covers it
+        return None
     if d.get("id") in ctx["active_protocol_dossiers"]:
         return None
     return (
@@ -192,17 +127,14 @@ def _no_cour_absent(d: dict, ctx: dict) -> Optional[str]:
     if not _judicial(d):
         return None
     number = (d.get("court_file_number") or "").strip()
-    # « Préjudiciaire » is the placeholder a pre-litigation file carries so
-    # gabarits can cite something; on a judiciaire file it means the real
-    # number was never entered.
+    # « Préjudiciaire » is a gabarit placeholder; on a judiciaire file it still flags a missing court number.
     if number and number != "Préjudiciaire":
         return None
     return "Forum judiciaire sans numéro de cour saisi."
 
 
 def _valeur_absente(d: dict, ctx: dict) -> Optional[str]:
-    # `is None`, NEVER a falsy test: 0 is a value (a purely declaratory
-    # recourse), and treating it as absent would nag about a decided field.
+    # Explicit None check: 0 is valid for a purely declaratory recourse.
     if d.get("valeur_cents") is not None:
         return None
     return (
@@ -211,8 +143,6 @@ def _valeur_absente(d: dict, ctx: dict) -> Optional[str]:
     )
 
 
-# The connector path of the two deontological checks, with its limit —
-# the tool is named because it exists, never as a way to close the finding.
 _KYC_CONNECTOR_CLAUSE = (
     " Le connecteur ne peut que l'inscrire présumée (record_kyc_status, sur "
     "l'instruction du juriste) : elle reste alors ouverte ici jusqu'à sa "
@@ -221,7 +151,6 @@ _KYC_CONNECTOR_CLAUSE = (
 
 
 def _presumed_clause(unresolved: list, field: str) -> str:
-    """« — dont N inscrite(s) par Claude, à confirmer dans la fiche »."""
     presumed = sum(1 for c in unresolved if kyc.is_presumed(c, field))
     if not presumed:
         return ""
@@ -232,11 +161,7 @@ def _presumed_clause(unresolved: list, field: str) -> str:
 
 
 def _presumed_conflict_clause(unresolved: list) -> str:
-    """A PRESUMED « conflit_détecté » is an open check too — but reported
-    only as « non faite » it would read as a verification still to run,
-    when Claude has in fact signalled a CONFLICT. Under-warning on a bar to
-    acting is the costly failure (the asymmetric doctrine that keeps such a
-    badge RED on the fiche): the alarm is named here."""
+    """Surface a presumed conflict warning loudly rather than folding it into generic unverified counts."""
     detected = sum(
         1 for c in unresolved
         if kyc.is_presumed(c, kyc.FIELD_CONFLICT)
@@ -286,9 +211,7 @@ def _client_introuvable(d: dict, ctx: dict) -> Optional[str]:
     missing = ctx["missing_clients_of"](d)
     if not missing:
         return None
-    # Without this check a deleted contact reads as « verified » (it is
-    # simply absent from the KYC scan) and the deontological checks above
-    # would report a clean file that has no client at all.
+    # Flag deleted contacts explicitly so missing clients do not silently pass KYC checks.
     return (
         f"{len(missing)} client(s) référencé(s) au dossier n'existe(nt) plus "
         "dans les contacts. Le dossier cite une partie introuvable."
@@ -309,10 +232,7 @@ CHECKS: tuple = (
     ("VALEUR_ABSENTE", SIGNALEMENT, "Valeur en litige absente", _valeur_absente, None),
 )
 
-# Cross-scope: these fire on CLOSED files, so under the default « actif »
-# filter they could never appear. The ghost task on a closed dossier is one
-# of the audit's motivating examples, so they run firm-wide and report into
-# their own array rather than being silently unreachable.
+# Cross-scope checks run firm-wide because active filters omit closed dossiers.
 CROSS_SCOPE_CODES = ("TACHE_OUVERTE_DOSSIER_FERME", "PROTO_ACTIF_DOSSIER_FERME")
 
 ALL_CODES: tuple = tuple(c[0] for c in CHECKS) + CROSS_SCOPE_CODES
@@ -336,12 +256,7 @@ def run_checks(
     *,
     skip: frozenset = frozenset(),
 ) -> list[dict]:
-    """Run every applicable check over ONE dossier. Pure.
-
-    ``skip`` names the codes the handler suppressed because their context
-    could not be read — never silently: the caller lists them in
-    ``checks_skipped`` so a shortened report cannot pass for a clean one.
-    """
+    """Run applicable checks over one dossier; callers record ``skip`` codes in ``checks_skipped``."""
     findings: list[dict] = []
     for code, severity, label, predicate, _needs in CHECKS:
         if code in skip:

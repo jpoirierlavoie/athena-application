@@ -2,12 +2,9 @@
 {% block title %}{{ template.name }} — Pallas Athena{% endblock %}
 
 {% block content %}
-{#- Imported INSIDE the block (never at root level): a test that renders
-    only this block would not see a root-level import. #}
+{#- Import inside block so block-only renders see it. #}
 {% from "components/_edit_conflict.html" import etag_field %}
-{#- A modèle (kind « modele », 2026-11-11) is downloaded and adapted in
-    Word, never filled: no « Générer », no field inventory, and its links
-    lead back to the Modèles list. #}
+{#- A modèle is downloaded and adapted in Word, never filled. #}
 {% set modele = template.kind == modele_kind %}
 <div class="max-w-4xl mx-auto px-4 py-6">
 
@@ -36,8 +33,7 @@
     </div>
   </div>
 
-  {# ── Bandeaux : ce qu'une action vient de faire, ou pourquoi elle a été
-       refusée (une redirection 2xx les porte — htmx n'échange que les 2xx). #}
+  {# ── Bandeaux d'action / refus (redirections 2xx pour HTMX) ──── #}
   {% if message %}
   <div role="status" class="mb-4 p-3 bg-white border border-gray-200 rounded-xl text-sm text-gray-700 wrap-anywhere">{{ message }}</div>
   {% endif %}
@@ -142,8 +138,7 @@
     </div>
   </div>
 
-  {# ── Désignation « actif » (D11) — un seul gabarit par type spécial,
-       choisi ICI par le juriste, jamais par la récence ni par Claude. ── #}
+  {# ── Désignation « actif » (un seul gabarit choisi par le juriste) ─ #}
   {% if special %}
   {% if designated %}
   <div class="mb-4 p-4 bg-white border border-gray-200 rounded-xl text-sm text-gray-700">
@@ -154,8 +149,7 @@
       Désigné le {{ (template.active_designated_at|to_mtl).strftime('%Y-%m-%d') }}.
       {%- endif %}
     </p>
-    {#- Le geste inverse (correctifs du lot 2A) — la version affichée voyage
-        avec le bouton ; ensuite AUCUN gabarit du type n'est désigné. #}
+    {#- Retrait : conserve la version affichée ; ensuite aucun gabarit n'est désigné. #}
     <form method="POST" class="mt-2"
           action="{{ url_for('doc_templates.template_deactivate', template_id=template.id) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -243,8 +237,7 @@
     </div>
     {% endif %}
 
-    {#- Les champs propres à un type spécial (facture.*, nc.*, note.* —
-        lot 3d) : sa génération les remplit, jamais Word. #}
+    {#- Champs propres à un type spécial : remplis à la génération, jamais dans Word. #}
     {% if flow_fields %}
     <p class="text-xs text-gray-500 mb-1">Remplis depuis {{ flow_source }}</p>
     <div class="flex items-center gap-2 flex-wrap mb-4">
@@ -326,9 +319,7 @@
   {% endif %}
   {% endif %}
 
-  {# ── Versions (D11) — un remplacement ne détruit plus rien : chaque
-       fichier installé reste ici, et « Rétablir » en fait une NOUVELLE
-       version (l'historique ne fait que croître). ────────────────── #}
+  {# ── Historique des versions (append-only ; « Rétablir » crée une nouvelle version) #}
   {% if versions %}
   <div class="bg-white rounded-xl border border-gray-200 p-5 mb-4">
     <h2 class="text-sm font-semibold text-gray-900 mb-3">{{ 'Versions — FR' if has_en else 'Versions' }}</h2>

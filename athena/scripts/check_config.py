@@ -1,47 +1,6 @@
-"""Pre-deploy configuration checker for a Pallas Athena redeployment.
+"""Pre-deploy configuration checker CLI (`python -m scripts.check_config [--prod] [--json]`).
 
-Written for adopters standing up their OWN instance: it verifies that the
-runtime environment and the committed config are internally consistent and no
-longer point at the original deployment.
-
-Four sections exist, but a LOCAL run prints three: pass 2 is nested inside
-pass 1 behind ``if is_prod`` (``config_checks.check_runtime_env``), because off
-production the secrets come from ``.env`` and reporting a Secret-Manager-backed
-value as « unset » from ``os.environ`` would be a false negative by
-construction. ``run_all`` therefore invokes three checks, not four:
-
-  1. Runtime env       — required env vars resolve; fail-open security controls
-                         are set (or explicitly acknowledged); SECRET_KEY
-                         present locally, or the SIX Secret Manager secrets
-                         resolve in production.
-  2. Secret Manager    — each secret resolves, is non-empty, carries no stray
-                         whitespace, and has the right shape. Never prints a
-                         payload — only its shape.
-  3. Integrations      — Graph / Bookings / the Outlook mirror, and WHICH
-                         field is missing when one is not wired up.
-  4. Owner-literal scan — greps the committed config (app.yaml, portail.yaml,
-                         dispatch.yaml, config.py, main.py, client/config.py)
-                         for values hardcoded to the original owner's
-                         deployment that MUST be replaced.
-
-This is a static/offline aid, not a security control — passing it does not
-make a deployment secure, it only catches the common "forgot to change X"
-mistakes.
-
-THIS FILE IS NOW A THIN CLI. The tables live in
-``utils/deployment_inventory``, the rows in ``utils/deployment_report`` and the
-checks in ``utils/config_checks`` — all three shared with
-« Paramètres → Configuration », so the inventory cannot drift between the
-terminal and the screen. That split exists because the knowledge being
-reachable only from a terminal WAS the defect: nothing runs this script
-automatically, which is how a missing ``cf-origin-secret`` went unreported for
-months.
-
-Run from the athena/ directory:
-
-    python -m scripts.check_config          # checks ENV from your shell/.env
-    python -m scripts.check_config --prod   # force the production ruleset
-    python -m scripts.check_config --json   # structured, for a machine
+Delegates checks and inventory to `utils.config_checks` and `utils.deployment_inventory`.
 """
 
 import argparse

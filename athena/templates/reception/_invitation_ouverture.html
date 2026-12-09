@@ -1,23 +1,4 @@
-{# Invitation à remplir le formulaire d'ouverture de dossier (portail L3,
-   annexe A.1) — corps du courriel. Rendu par
-   services/portail_emission._corps_invitation et expédié par Graph.
-   AUTOESCAPÉ (display_label est saisi par le juriste).
-
-   Ce courriel existe parce que l'invitation d'ouverture empruntait le gabarit
-   « documents » : son objet annonçait une « Transmission de documents » et son
-   corps énumérait les formats de fichiers admis, alors que le lien mène à un
-   formulaire. Le renvoi souffrait du même défaut — y compris quand c'est le
-   CLIENT qui redemande un lien depuis le portail.
-
-   Le troisième paragraphe ne parle que de NOMS. Le formulaire lui-même
-   enjoint au client de ne pas exposer sa situation ni les faits de l'affaire ;
-   le courriel ne doit pas l'y inviter par la bande.
-
-   Contexte attendu :
-     display_label : la SEULE désignation que le client voit
-     lien          : lien de connexion Firebase (usage unique)
-     + le contexte de _invitation_pied.html
-#}
+{# Invitation au formulaire d'ouverture — courriel autoescapé (ne sollicite aucun récit des faits ; display_label, lien). #}
 {% extends "reception/_courriel_cadre.html" %}
 {% set _en = (lang is defined and lang == 'en') %}
 {% block email_kicker %}{{ 'File opening' if _en else 'Ouverture de dossier' }}{% endblock %}

@@ -2,11 +2,7 @@
 {% block title %}Affichage — Pallas Athena{% endblock %}
 
 {% block content %}
-{# POST + redirection, jamais htmx (routes/settings.py) : aucun attribut
-   hx-*, aucun script. Un bouton par thème, si bien qu'un seul toucher
-   applique le choix ; chacun dépasse 44 px (règle 9). Les thèmes, leurs
-   libellés et leurs descriptions viennent de utils/theme.py, jamais
-   d'une liste écrite ici. Le choix vit dans un témoin de CET appareil. #}
+{# POST + redirection sans HTMX (thèmes dérivés de utils/theme.py ; préférence par appareil). #}
 <div class="max-w-2xl mx-auto px-4 py-6">
 
   <h1 class="text-lg font-semibold text-gray-900 mb-6">Paramètres</h1>

@@ -1,7 +1,4 @@
-{# Résultats d'autocomplétion du sélecteur de client (Réception → inviter).
-   Chaque ligne porte data-id/data-name/data-email ; un écouteur délégué sous
-   nonce (dans inviter.html) remplit partie_id + nom + courriel au clic.
-   Aucun gestionnaire inline (CSP). #}
+{# Autocomplétion du sélecteur de client (écouteur délégué sous nonce dans inviter.html ; CSP sans handler inline). #}
 {% if parties is none %}
 <div class="px-3 py-2 text-sm text-gray-500">Tapez au moins 2 caractères…</div>
 {% elif not parties %}

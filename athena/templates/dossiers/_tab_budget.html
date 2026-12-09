@@ -1,8 +1,4 @@
-{# Budget tab fragment (Phase O sequel — protocol ↔ budget ↔ time join).
-   Rendered by dossiers.dossier_tab; context: budget (latest version or
-   None), budget_view (build_budget_view rows), budget_version_count,
-   tab_return_to. Progress bars use INLINE style widths (style-src keeps
-   'unsafe-inline') — never a dynamic Tailwind class. #}
+{# Budget tab fragment (dossiers.dossier_tab); progress bars use inline styles (CSP style-src). #}
 <div class="space-y-4">
 
   {% if not budget %}

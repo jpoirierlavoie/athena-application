@@ -42,25 +42,10 @@ from datetime import date, datetime
 from utils.format_fr import format_date_fr
 from utils.recours import DAYS, MONTHS, YEARS, Period, add_period
 
-# Hard ceiling on how many occurrences one series may hold.
-#
-# 60 is not a round number picked for comfort — it is the largest value that
-# satisfies four independent constraints at once, and raising it breaks them in
-# the order listed:
-#
-#   * an atomic chain delete is ``2N + 1`` Firestore ops (N deletes + N
-#     tombstones + 1 CTag bump) against the 500-op batch cap, and the repo's
-#     own safety chunk is 450 (``models/folder.py`` ``_BATCH_CHUNK``) → N ≤ 224;
-#   * the ``/audiences`` list window is 100 rows with NO pagination control, so
-#     two series at this cap already fill the lawyer's own calendar screen;
-#   * the Outlook mirror window is 500 rows, and once full it DISARMS orphan
-#     deletion for every mirror;
-#   * the deletion journal is a 200-row window that every filter is applied to
-#     in Python AFTER the fetch.
-#
-# It buys: hebdomadaire ≈ 14 mois, mensuelle = 5 ans, trimestrielle = 15 ans,
-# annuelle = 60 ans. Deliberately a module constant, not a ``Config`` value, so
-# a test can pin it.
+# Hard cap on series length, bounded simultaneously by Firestore batch-delete
+# chunks (2N + 1 ops <= 450), unpaginated /audiences rows (100), Outlook mirror
+# orphan-deletion safety threshold (500), and the 200-row deletion journal.
+# Fixed constant rather than Config so tests can pin it.
 MAX_SERIE_OCCURRENCES = 60
 
 # key -> (French label, Period). The Period feeds ``recours.add_period``.
@@ -99,9 +84,8 @@ def validate_rule(
 ) -> list[str]:
     """French validation of a recurrence rule. Empty list = valid.
 
-    An end is MANDATORY and must be given exactly one way — a count or an end
-    date, never both, never neither. An unbounded series has no honest
-    materialised representation, and the lawyer asked for the bound.
+    An end bound is mandatory and must be specified by either count or end date
+    (never both or neither) so every series has a finite materialized bound.
     """
     errors: list[str] = []
 
@@ -202,7 +186,7 @@ def build_rule(
 
 
 def describe(rule: dict | None) -> str:
-    """« Chaque mois — 12 occurrences » / « Chaque semaine — jusqu'au 3 mai 2027 »."""
+    """Format a short French summary of a stored rule (count or inclusive end date)."""
     if not rule:
         return ""
     label = FREQUENCY_LABELS.get(rule.get("freq") or "", "")

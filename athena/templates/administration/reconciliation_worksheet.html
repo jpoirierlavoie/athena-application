@@ -19,8 +19,7 @@
   </div>
   {% endif %}
 
-  {# Le relevé bancaire (2026-11-10, art. 32) : requis pour compléter, figé
-     une fois la conciliation complétée — components/_releve_conciliation.html. #}
+  {# Relevé bancaire requis pour compléter et figé à la complétion (art. 32). #}
   {% include "components/_releve_conciliation.html" %}
 
   {% if rec.status == 'complétée' %}
@@ -28,8 +27,7 @@
     <div><p class="text-xs text-gray-500">Statut</p><p><span class="text-xs px-2 py-0.5 rounded-full bg-green-100 text-green-700">Complétée</span></p></div>
     <div><p class="text-xs text-gray-500">Complétée le</p><p class="text-gray-900">{{ rec.completed_date.strftime('%Y-%m-%d') if rec.completed_date else '' }}</p></div>
     <div><p class="text-xs text-gray-500">Solde du relevé</p><p class="text-gray-900">{{ rec.statement_balance | cents_fr }}</p></div>
-    {# book_balance est l'instantané AS-OF period_end, en SIGNE REGISTRE
-       (négatif quand la carte doit) — jamais le solde courant. #}
+    {# Instantané as-of period_end en signe registre (négatif si carte due). #}
     <div><p class="text-xs text-gray-500">Solde aux livres au {{ rec.period_end.strftime('%Y-%m-%d') if rec.period_end else '' }}</p><p class="text-gray-900">{{ rec.book_balance | cents_fr }}</p></div>
     <div><p class="text-xs text-gray-500">{% if carte %}Charges non relevées{% else %}Déboursés en circulation{% endif %}</p><p class="text-gray-900">{{ rec.outstanding_total | cents_fr }}</p></div>
     <div><p class="text-xs text-gray-500">{% if carte %}Paiements non relevés{% else %}Recettes en transit{% endif %}</p><p class="text-gray-900">{{ rec.in_transit_total | cents_fr }}</p></div>
@@ -37,10 +35,7 @@
   </div>
   <p class="mt-3 text-xs text-gray-500">Cette conciliation VERROUILLE sa période : les écritures datées au plus tard du {{ rec.period_end.strftime('%Y-%m-%d') if rec.period_end else '' }} ne se modifient plus — la correction passe par une contre-passation.</p>
   {% else %}
-  {# Le recalcul client consomme les MÊMES nombres as-of que la porte serveur
-     (reconciliation_as_of_context, un seul seuil). statementCents est le
-     relevé CONVERTI en signe registre (statement_to_ledger — un relevé de
-     carte énonce le solde dû) ; la porte serveur reste la seule autorité. #}
+  {# Recalcul d'aperçu sur les valeurs as-of du serveur (la porte serveur reste autorité). #}
   <form method="post" action="{{ url_for('admin_ledger.reconciliation_complete', rec_id=rec.id) }}"
         x-data="{
           statementCents: {{ statement_ledger | int }},
@@ -95,9 +90,7 @@
     </div>
     {% endif %}
 
-    {# ── Ensembles de résurrection (conciliation rétroactive) : réglés APRÈS
-       cette période, donc encore en circulation AU relevé. Comptés dans
-       l'écart via fixedOutstanding/fixedInTransit ; JAMAIS cochables. #}
+    {# Écritures réglées après la période (comptées via fixedOutstanding/fixedInTransit, non cochables). #}
     {% if cleared_later %}
     <h2 class="text-sm font-semibold text-gray-900 mb-2">Compensées après cette période</h2>
     <p class="text-xs text-gray-500 mb-2">Ces écritures comptent comme en circulation au {{ rec.period_end.strftime('%Y-%m-%d') if rec.period_end else '' }} ; elles ne sont pas à cocher.</p>
@@ -126,8 +119,7 @@
     <div class="flex justify-between items-center">
       <button type="button" @click="$dispatch('open-confirm-abandon-conciliation')"
               class="px-4 py-2.5 text-sm font-medium text-red-600 bg-white border border-gray-300 rounded-xl hover:bg-red-50">Abandonner</button>
-      {# Le téléverseur du relevé (une autre racine Alpine) signale son
-         envoi : compléter pendant un remplacement figerait l'ancien. #}
+      {# Bloque la complétion pendant le téléversement d'un relevé de remplacement. #}
       <button type="submit" :disabled="varianceCents !== 0 || !releveJoint || releveOccupe"
               @releve-occupe.window="releveOccupe = $event.detail"
               :class="(varianceCents === 0 && releveJoint && !releveOccupe) ? 'bg-gray-900 hover:bg-gray-800' : 'bg-gray-300 cursor-not-allowed'"

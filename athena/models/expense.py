@@ -20,10 +20,8 @@ logger = logging.getLogger(__name__)
 # Firestore collection path
 COLLECTION = "expenses"
 
-# Rows per create_expenses_bulk call — ONE Firestore batch, all or nothing;
-# the twin of models.time_entry.BULK_CREATE_MAX, for the same reasons.
-# mcp.tools.ENTRY_BULK_MAX is pinned equal to both
-# (tests/test_mcp_entry_bulk.py).
+# Rows per create_expenses_bulk call — ONE Firestore batch, all or nothing.
+# Kept aligned with models.time_entry.BULK_CREATE_MAX and mcp.tools.ENTRY_BULK_MAX.
 BULK_CREATE_MAX = 50
 
 # Valid expense categories
@@ -48,9 +46,8 @@ CATEGORY_LABELS = {
     "autre": "Autre",
 }
 
-# Phase-of-litigation vocabulary (Phase O, axis 1) — lives in utils/phases.py,
-# NOT here. ORTHOGONAL to `category` above (D-11: type of disbursement ≠
-# phase of litigation — never overload one with the other).
+# Phase-of-litigation vocabulary lives in utils/phases.py and is orthogonal
+# to `category` (type of disbursement != litigation phase).
 VALID_PHASES = phases.VALID_PHASES
 VALID_SOUS_PHASES = phases.VALID_SOUS_PHASES
 PHASE_LABELS = phases.PHASE_LABELS
@@ -88,7 +85,7 @@ def _default_doc() -> dict:
         "date": None,
         "description": "",
         "category": "autre",
-        # Phase O — "" = non renseignée (legacy docs are never backfilled)
+        # "" = non renseignée (legacy docs are not backfilled)
         "phase": "",
         "sous_phase": "",
         "amount": 0,          # cents
@@ -96,13 +93,8 @@ def _default_doc() -> dict:
         "receipt_document_id": None,
         "invoiced": False,
         "invoice_id": None,
-        # Identifiant de l'enregistrement dans le système d'origine,
-        # posé par la reprise historique (août 2026) ; « » partout
-        # ailleurs. C'est l'ancre anti-doublon DURABLE : la clé
-        # d'idempotence MCP expire en 24 h et une reprise s'étale sur
-        # des jours, donc seul un identifiant porté par la donnée
-        # elle-même permet à une reprise interrompue de retrouver ce
-        # qu'elle a déjà écrit. Jamais sérialisé en vCard ni en iCal.
+        # Durable deduplication anchor for imported historical records
+        # ("" otherwise); never serialized to vCard or iCal.
         "legacy_ref": "",
         "created_at": None,
         "updated_at": None,
@@ -148,7 +140,7 @@ def _validate(data: dict) -> list[str]:
     return errors
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
+# CRUD
 
 
 def _prepare_create(data: dict) -> tuple[dict, list[str]]:
@@ -178,7 +170,7 @@ def create_expense(data: dict) -> tuple[Optional[dict], list[str]]:
         ref.set(merged)
     except Exception:
         log_unexpected("expense write failed")
-        # The id is fresh: read it back before answering (robustness-1).
+        # Fresh id: read back to settle uncertain commit outcomes.
         outcome, _stored = concurrency.settle_failed_create(ref)
         if outcome == concurrency.WRITE_UNKNOWN:
             return None, [concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR]
@@ -307,19 +299,11 @@ def _filtered_query(
 ) -> "firestore.Query":
     """Build the filtered, (date DESC, id DESC)-ordered expense query.
 
-    Shared by :func:`list_expenses_page` and
-    :func:`get_filtered_expense_totals` so the exact same composite index
-    serves both the page reads and the totals aggregation. The ``date``
-    range filters ride the primary order field (no extra index dimension).
-    Only ``non_facture`` is meaningful for expenses (mirrors
-    :func:`list_expenses`); the dossier_id + billable_filter combination is
-    NOT supported server-side — callers route it through the legacy
-    :func:`list_expenses` full scan.
-
-    The refusal is ENFORCED here, not only documented (audit 2026-08-26) —
-    same rationale as time_entry._filtered_query: every failure path
-    swallows FAILED_PRECONDITION into empty/zero, so an unguarded caller
-    would produce a silently empty list with a $0 total.
+    Shared by :func:`list_expenses_page` and :func:`get_filtered_expense_totals`
+    so both use the same composite index. ``dossier_id + billable_filter`` is
+    not indexed server-side and raises here (rather than letting downstream
+    swallow ``FAILED_PRECONDITION`` into empty/zero); callers use
+    :func:`list_expenses`.
     """
     if dossier_id and billable_filter:
         raise ValueError(
@@ -398,21 +382,10 @@ def count_expenses_page(
 ) -> Optional[int]:
     """Rows in the filtered set, or None when the count could not be read.
 
-    Runs on the SAME query object as the page read — order_by INCLUDED — so
-    the SAME index serves both. An aggregation forwards its nested query
-    verbatim, and a COUNT adds no aggregated field to trail the index
-    (contrast the SUM tails). Dropping the order_by makes the backend apply
-    its own implicit ordering, which is a THIRD ordering that FAILS —
-    measured 2026-09-07: `dossier_id ==` plus a `date` range without the
-    order_by answers « the query requires an index ».
-
-    That shared ordering is also what keeps the count HONEST: an order_by
-    excludes documents missing the key, from the count and the page read
-    alike, so the two can never disagree (cross-checked against a bare
-    collection COUNT: gap of 0 on all five collections).
-
-    Returns None, NEVER 0, on failure — « Page 7 / 0 » is a confident lie,
-    and a plausible zero is the shape of the June-2026 incident.
+    Runs on the same ordered query as the page read so both share one index
+    (an unordered range query fails index lookup, and ``order_by`` keeps
+    counts consistent with page pagination). Returns ``None``, never ``0``,
+    on failure.
     """
     try:
         values = aggregation_values(
@@ -471,20 +444,13 @@ def get_filtered_expense_totals(
 def update_expense(
     expense_id: str, data: dict, *, expected_etag: Optional[str] = None
 ) -> tuple[Optional[dict], list[str]]:
-    """Update an existing expense. Returns (updated_doc, errors).
+    """Update an existing expense inside a transaction. Returns ``(updated_doc, errors)``.
 
-    The twin of ``time_entry.update_time_entry`` — read that docstring: ONE
-    transaction whatever the caller passes (lot 0b, 2026-09-26), the etag
-    comparison and the invoiced refusal on the transaction's own read, and
-    the document written merged from it, so an invoice committing between
-    the read and the write can no longer have ``invoiced``/``invoice_id``
-    written back to ``False``/``None``. ``expected_etag`` (keyword-only): a
-    stale one returns ``[STALE_ETAG_ERROR]`` and writes nothing; ``None``
-    asserts nothing about the version. The amount stays caller-set, never
-    recomputed. A key of :data:`_PROTECTED_ON_UPDATE` in *data* is ignored.
-    A CHANGED ``dossier_id`` moves the disbursement by
-    :func:`move_expense`'s rule (``models.billing_move``): the target
-    re-read in this transaction, its labels taken from that read.
+    Reads, checks ``expected_etag`` / ``invoiced``, and writes inside one
+    transaction so a concurrent invoice commit cannot lose its ``invoiced``
+    flip. Amount stays caller-set; :data:`_PROTECTED_ON_UPDATE` keys are ignored;
+    changing ``dossier_id`` applies :mod:`models.billing_move` inside the same
+    transaction.
     """
     changes = {
         key: value for key, value in _sanitize_data(data).items()
@@ -549,13 +515,10 @@ def move_expense(
     from_dossier_id: str,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], bool]:
-    """File an UN-INVOICED disbursement under another dossier (lot 3a).
+    """Move an un-invoiced disbursement to another dossier. Returns ``(doc, errors, moved)``.
 
-    The twin of ``time_entry.move_time_entry`` — read that docstring: the
-    same ``(doc, errors, moved)`` triple, the same six checks in the same
-    order inside ONE transaction, the same partial ``update()`` of
-    :data:`models.billing_move.LABEL_KEYS` plus the provenance stamp. The
-    amount, the category, the taxable flag and the phase stay as stored.
+    Mirrors ``time_entry.move_time_entry``: runs checks inside one transaction
+    and partially updates only ``models.billing_move.LABEL_KEYS`` plus provenance.
     """
     to_id = billing_move.target_id(to_dossier)
     if not to_id:
@@ -686,12 +649,10 @@ EXPENSE_NOT_FOUND = "Dépense introuvable."
 
 
 def delete_expense(expense_id: str) -> tuple[bool, str]:
-    """Delete an expense. Returns (success, error_message).
+    """Delete an expense inside a transaction. Returns ``(success, error_message)``.
 
-    The twin of ``time_entry.delete_time_entry``: the read, the invoiced
-    refusal and the delete in ONE transaction (lot 0b, 2026-09-26), so an
-    invoice committing between the check and the delete can no longer leave
-    a line item citing a deleted disbursement.
+    Reads, checks ``invoiced``, and deletes atomically so a concurrent invoice
+    commit cannot cite a deleted disbursement.
     """
     ref = db.collection(COLLECTION).document(expense_id)
 
@@ -714,7 +675,7 @@ def delete_expense(expense_id: str) -> tuple[bool, str]:
     return True, ""
 
 
-# ── Summary & batch operations ────────────────────────────────────────────
+# Summary & batch operations
 
 
 def get_expense_summary(dossier_id: str, entries: Optional[list[dict]] = None) -> dict:
@@ -757,9 +718,7 @@ def list_expenses_strict(dossier_id: str) -> list[dict]:
 
 
 def list_all_strict(transaction) -> list[dict]:
-    """Every disbursement of every dossier, read inside *transaction* —
-    strict and capped (``models/full_reads``): the financial statements'
-    work-in-progress reader (lot B)."""
+    """Strict capped reader over all expenses inside *transaction* (``models/full_reads``)."""
     return full_reads.stream_all(db.collection(COLLECTION), transaction=transaction)
 
 

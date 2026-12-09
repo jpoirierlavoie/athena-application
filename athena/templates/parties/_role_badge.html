@@ -1,7 +1,4 @@
-{# The contact-role badge's colours — one list, imported by the contact list
-   rows and the fiche (they kept two copies until 2026-11-11). Palette
-   utilities only, each already compiled with its dark value (Rule 10); a
-   role absent here is grey. Each caller keeps its own padding. #}
+{# Contact-role badge palette classes (shared by rows and detail; absent roles fall back to grey). #}
 {% macro role_badge_class(role) -%}
 {{ {
   'client': 'bg-indigo-100 text-indigo-700',

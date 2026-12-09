@@ -1,15 +1,10 @@
-"""« Réception » — revue des transmissions du portail client (spec L1 §9).
+"""« Réception » — revue des transmissions du portail client.
 
-Tout est @login_required, français, POST+redirect avec messages en query
-(motif maison sans flash). RIEN n'est ingéré automatiquement : chaque octet
-client n'entre au stockage canonique que sur clic « Verser » du juriste, et
-seuls les fichiers conformes au vocabulaire documents (11 types depuis le
-2026-08-13, ≤ 200 Mo depuis le 2026-08-12) sont versables — par COPIE
-côté serveur (les octets ne transitent jamais par l'app) ; les autres se
-téléchargent (attachment forcé, §7.5) et se traitent hors application.
-
-Fail-open d'affichage : la base « portail » ou le bucket absents (infra pas
-encore créée) rendent des états vides et un avertissement, jamais un 500.
+Tout est @login_required, français, POST+redirect sans flash. Rien n'est ingéré
+automatiquement : chaque fichier en quarantaine n'entre au stockage canonique que
+sur clic « Verser » par copie côté serveur ; les fichiers non versables se
+téléchargent en pièce jointe forcée. Échoue ouvert à l'affichage si la base ou le
+seau « portail » est absent.
 """
 
 import json
@@ -65,8 +60,6 @@ from models.dossier import (
 )
 from models.folder import (
     PORTAL_FOLDER_NAME,
-    SYSTEM_FOLDER_NAMES,
-    SYSTEM_ROLE_CORRESPONDANCE,
     SYSTEM_ROLE_PORTAIL,
     build_folder_tree,
     ensure_default_tree,
@@ -125,16 +118,8 @@ reception_bp = Blueprint("reception", __name__, url_prefix="/reception")
 _ONGLETS = ("tout", "documents", "rdv", "ouvertures", "archives")
 _JOURS_CHOIX = (14, 30, 60, 90)
 
-# D18 : la catégorie que le sélecteur du VERSEMENT présélectionne
-# (templates/reception/index.html la reçoit d'ici, jamais d'un littéral
-# recopié). Ce n'est PAS celle du formulaire de téléversement (« autre »,
-# models.document.UPLOAD_DEFAULT_CATEGORY) : un fichier reçu du client est
-# d'abord une pièce. Une catégorie restée à cette valeur n'a pas été
-# choisie ; seule une valeur que le juriste a QUITTÉE l'est. Revue des
-# correctifs du lot 2A : la route comparait à « autre », si bien que chaque
-# versement laissé sur « pièce » était enregistré comme un choix du juriste
-# (que Claude ne pouvait plus corriger), et un « autre » délibérément choisi
-# comme un défaut.
+# Valeur présélectionnée au versement (distincte d'« autre » sur téléversement) :
+# seule une catégorie modifiée hors de cette valeur compte comme choix du juriste.
 VERSEMENT_DEFAULT_CATEGORY = "pièce"
 
 
@@ -168,14 +153,7 @@ def _compter_rdv() -> int:
 
 
 def compteur_reception() -> Optional[int]:
-    """Transmissions « soumise » + rendez-vous « à_confirmer » en attente de
-    revue — pour la pastille de nav.
-
-    Un COUNT Firestore par page serait payé sur CHAQUE rendu de gabarit ;
-    cache processus de 60 s. Fail-open : la base « portail » absente rend
-    ``compter_soumises`` None — on affiche quand même les RDV le cas échéant,
-    et None (les deux indisponibles) → aucune pastille, jamais une page cassée.
-    """
+    """Compte en cache (60 s, fail-open) des soumissions et RDV en attente."""
     now = time.monotonic()
     if now - _badge_cache["at"] <= _BADGE_TTL_SECONDS:
         return _badge_cache["n"]
@@ -211,8 +189,7 @@ def _lire_manifeste(inv_id: str, batch: str) -> Optional[dict]:
 
 
 def _lire_enveloppe(inv_id: str, batch: str) -> Optional[dict]:
-    """Jumeau de _lire_manifeste pour les ouvertures (L3) : l'enveloppe EST la
-    soumission — il n'y a ni fichier ni manifeste."""
+    """Lit l'enveloppe JSON d'une soumission d'ouverture (sans fichier ni manifeste)."""
     blob = _bucket().blob(_prefix(inv_id, batch) + "envelope.json")
     if not blob.exists():
         return None
@@ -220,11 +197,7 @@ def _lire_enveloppe(inv_id: str, batch: str) -> Optional[dict]:
 
 
 def _archiver_enveloppe(inv_id: str, batch: str) -> None:
-    """Déplacer l'enveloppe traitée sous archive/ (cycle de vie 365 j).
-
-    Copie PUIS suppression, dans cet ordre : une panne entre les deux laisse
-    l'enveloppe en place, donc rejouable, plutôt que perdue.
-    """
+    """Déplace l'enveloppe vers archive/ (copie puis suppression pour rester rejouable)."""
     bucket = _bucket()
     source = bucket.blob(_prefix(inv_id, batch) + "envelope.json")
     if not source.exists():
@@ -236,8 +209,7 @@ def _archiver_enveloppe(inv_id: str, batch: str) -> None:
 
 
 def _lire_enveloppe_archive(inv_id: str, batch: str) -> Optional[dict]:
-    """Enveloppe d'une ouverture close : archive/ d'abord, submissions/ en
-    repli — jumeau exact de _lire_manifeste_archive."""
+    """Lit une enveloppe close depuis archive/ ou submissions/ en repli."""
     bucket = _bucket()
     for chemin in (f"archive/{inv_id}/{batch}/envelope.json",
                    _prefix(inv_id, batch) + "envelope.json"):
@@ -255,13 +227,7 @@ def _ecrire_manifeste(inv_id: str, batch: str, manifeste: dict) -> None:
 
 
 def _versable(entree: dict) -> bool:
-    """Précontrôle du versement (vocabulaire documents courant — 11 types
-    depuis 2026-08-13, ≤ 200 Mo depuis 2026-08-12).
-
-    Le verdict final reste celui d'ingest_blob_as_document (sniff des
-    octets) — ce contrôle n'existe que pour l'UI et un message français
-    précis.
-    """
+    """Précontrôle UI/refus avant versement (le verdict final reste ingest_blob_as_document)."""
     nom = entree.get("name") or ""
     ext = "." + nom.rsplit(".", 1)[1].lower() if "." in nom else ""
     taille = int(entree.get("size_gcs") or 0)
@@ -355,7 +321,7 @@ def _dossier_folder_breadcrumb(dossier_id: str, folder: dict) -> str:
     return " › ".join(reversed(parts))
 
 
-# ── Onglet « Rendez-vous » (Bookings L2 §5) ──────────────────────────────
+# ── Onglet « Rendez-vous » ──────────────────────────────────────────────
 
 
 def _enrichir_rdvs_portail(rdvs: list[dict]) -> None:
@@ -490,13 +456,9 @@ def _contexte_rdv() -> dict:
     }
 
 
-# ── Ouvertures (L3 §5) ───────────────────────────────────────────────────
+# ── Ouvertures ───────────────────────────────────────────────────────────
 
-# Table de correspondance formulaire → contact (§5.3). Elle vit ICI, du côté
-# juriste, et non dans le portail : c'est au moment du versement que la
-# décision se prend, et le portail ne connaît pas ``models``. L'ordre est celui
-# du formulaire des contacts, pour que la vue côte à côte se lise comme la
-# fiche.
+# Table de correspondance formulaire → contact (côté juriste uniquement).
 _CORRESPONDANCE = (
     ("prenom", "first_name", "Prénom"),
     ("nom", "last_name", "Nom"),
@@ -513,8 +475,6 @@ _CORRESPONDANCE = (
     ("adresse_province", "address_province", "Province"),
     ("adresse_code_postal", "address_postal_code", "Code postal"),
     ("adresse_pays", "address_country", "Pays"),
-    # Section professionnelle de la fiche (2026-11-05). Le libellé de
-    # l'employeur suit l'occupation : _comparaison le recompose.
     ("occupation", "occupation", "Occupation"),
     ("poste", "job_title", "Poste ou profession"),
     ("employeur", "organization", occupations.ORGANIZATION_LABEL_DEFAULT),
@@ -522,25 +482,12 @@ _CORRESPONDANCE = (
 
 
 def _occupation_versable(valeur: str) -> bool:
-    """Une occupation transmise n'est versée que si le vocabulaire la connaît.
-
-    Le portail refuse toute autre valeur à la saisie ; une enveloppe plus
-    ancienne que le vocabulaire en vigueur peut toutefois en porter une, que
-    le modèle refuserait — et avec elle toute la fiche.
-    """
+    """Vérifie que l'occupation soumise figure dans le vocabulaire courant."""
     return valeur in occupations.OCCUPATIONS
 
 
 def _comparaison(donnees: dict, partie: Optional[dict]) -> list[dict]:
-    """Lignes de la vue côte à côte : valeur actuelle ↔ valeur soumise.
-
-    ``applicable`` n'est vrai que pour les champs qui DIFFÈRENT et dont la
-    valeur soumise n'est pas vide : c'est ce qui pré-coche les cases (§5.3).
-    Un champ soumis vide ne propose jamais d'effacer une valeur au dossier —
-    le silence d'un client n'est pas une rétractation. L'occupation se lit
-    par son libellé (``*_affiche``) ; une occupation que le vocabulaire ne
-    connaît pas est montrée ``non_reconnu`` et jamais proposée.
-    """
+    """Compare valeurs actuelles et soumises sans précocher les champs vides ni occupations inconnues."""
     occupation_soumise = (donnees.get("occupation") or "").strip()
     lignes = []
     for champ, cible, libelle in _CORRESPONDANCE:
@@ -551,11 +498,7 @@ def _comparaison(donnees: dict, partie: Optional[dict]) -> list[dict]:
             if valeur is None:
                 actuel = ""
             elif hasattr(valeur, "strftime"):
-                # birth_date est une DATE SEULE à minuit UTC : str() en ferait
-                # « 1985-03-17 00:00:00+00:00 », qui ne serait jamais égal au
-                # « 1985-03-17 » transmis — le champ paraîtrait toujours
-                # différent, donc toujours pré-coché. strftime, jamais to_mtl
-                # (Montréal reculerait la date d'un jour).
+                # Date seule à minuit UTC : strftime sans to_mtl (Règle 5).
                 actuel = valeur.strftime("%Y-%m-%d")
             else:
                 actuel = str(valeur)
@@ -585,7 +528,7 @@ def _comparaison(donnees: dict, partie: Optional[dict]) -> list[dict]:
 
 
 def _candidats_adverses(adverses: list[dict], parties: list[dict]) -> list[dict]:
-    """Aide VISUELLE au contrôle des conflits (§5.2) — jamais un verdict."""
+    """Aide visuelle au contrôle des conflits (jamais un verdict)."""
     index = [(p["id"], display_name(p)) for p in parties if p.get("id")]
     enrichies = []
     for ligne in adverses:
@@ -604,9 +547,7 @@ def _candidats_adverses(adverses: list[dict], parties: list[dict]) -> list[dict]
 
 
 def _contexte_ouvertures() -> dict:
-    """Onglet « Ouvertures » — même forme que _contexte_rdv : lecture sous
-    try/except → drapeau d'erreur, tri en Python, TOUT précalculé pour que le
-    gabarit reste sans logique."""
+    """Construit le contexte précalculé de l'onglet « Ouvertures » (fail-open)."""
     try:
         toutes = pi.lister_invitations(type_="intake")
     except Exception:
@@ -630,8 +571,6 @@ def _contexte_ouvertures() -> dict:
     if not soumises:
         return contexte
 
-    # Une seule lecture des contacts pour tout l'onglet (jeu de données d'un
-    # cabinet solo — borné, aucun index requis).
     try:
         parties = list_parties()
     except Exception:
@@ -639,8 +578,7 @@ def _contexte_ouvertures() -> dict:
         parties = []
 
     for inv in soumises:
-        # La DERNIÈRE soumission fait foi : la ré-entrée permet de corriger,
-        # et c'est la version corrigée que le juriste doit voir.
+        # Dernière soumission uniquement (ré-entrée pour correction).
         lots = inv.get("soumissions") or []
         if not lots:
             continue
@@ -662,8 +600,6 @@ def _contexte_ouvertures() -> dict:
             "invitation": inv,
             "batch": batch,
             "enveloppe": enveloppe,
-            # Une enveloppe illisible ne disparaît pas en silence : la fiche
-            # s'affiche avec un bandeau et reste actionnable (refus).
             "lisible": bool(donnees),
             "partie": partie,
             "nature": donnees.get("nature") or "physique",
@@ -865,15 +801,13 @@ def index():
     return render_template(
         "reception/index.html",
         dossiers=dossiers,
-        # The versement select is an INPUT: CHOICES, not LABELS.
         category_choices=CATEGORY_CHOICES,
-        # Its pre-selected value — the one D18 counts as « not chosen ».
         versement_default_category=VERSEMENT_DEFAULT_CATEGORY,
         **contexte,
     )
 
 
-# ── Émission d'invitations (§6.2) ────────────────────────────────────────
+# ── Émission d'invitations ───────────────────────────────────────────────
 
 
 def _email_du_dossier(dossier: dict) -> str:
@@ -950,8 +884,6 @@ def inviter_form():
     type_ = request.args.get("type", "documents")
     if type_ not in ("documents", "intake", "rdv"):
         type_ = "documents"
-    # Déclencheur (b) : la fiche partie amène ici avec ?partie_id=, ce qui
-    # préremplit le contact et, à la soumission, l'instantané non sensible.
     partie = get_partie(request.args.get("partie_id", "")) or None
     dossiers = list_dossiers(status_filter="actif")
     dossier_langues = _dossier_languages_map(dossiers)
@@ -1290,9 +1222,6 @@ def invitation_archive(inv_id: str):
         return render_template("reception/_archive_modal.html",
                                invitation=None, lots=[], erreur=True,
                                est_intake=False)
-    # Une ouverture (L3) se conserve et se consulte comme un lot de documents,
-    # à ceci près que l'enveloppe EST la soumission : pas de fichiers, donc pas
-    # d'empreintes — le récapitulatif des réponses tient lieu de contenu.
     est_intake = invitation.get("type") == "intake"
     lots = []
     erreur = False
@@ -1305,8 +1234,6 @@ def invitation_archive(inv_id: str):
                 donnees = enveloppe.get("donnees") or {}
                 lot.update({
                     "lisible": bool(donnees),
-                    # Vue en lecture seule : aucune partie de référence, donc
-                    # « actuel » reste vide et seul le déclaré s'affiche.
                     "lignes": _comparaison(donnees, None),
                     "adverses": [
                         {"nom": (a.get("nom") or "").strip(),
@@ -1357,20 +1284,11 @@ def telecharger(inv_id: str, batch: str, seq: int):
     blob = _bucket().blob(entree.get("objet", ""))
     if not blob.exists():
         return render_template("errors/404.html"), 404
-    # En-tête Content-Disposition : un CR/LF dans le nom (charge falsifiée
-    # à la finalisation — le nom d'origine est conservé VERBATIM dans
-    # l'enveloppe) ferait lever werkzeug. Contrôles retirés AU POINT
-    # D'USAGE seulement — l'enveloppe et le manifeste probants restent
-    # intacts.
+    # Assainit CR/LF uniquement pour Content-Disposition ; l'enveloppe reste intacte.
     nom = "".join(
         c for c in (entree.get("name") or "document") if ord(c) >= 32
     ) or "document"
-    # §7.5 — téléchargement FORCÉ (attachment), content_type DÉCLARÉ, jamais
-    # de rendu en ligne depuis la quarantaine. REDIRECTION vers un URL signé
-    # V4 (15 min) plutôt que send_file : App Engine Standard PLAFONNE toute
-    # réponse à 32 Mo (« Response size was too large » — 2026-08-12, un lot
-    # de 68 et 128 Mo répondait 500), donc les octets vont de GCS au
-    # navigateur sans transiter par l'application.
+    # Téléchargement forcé (attachment) via URL signée (plafond 32 Mo App Engine).
     try:
         url = sign_blob_url(blob, {
             "response-content-disposition": build_attachment_disposition(nom),
@@ -1385,14 +1303,7 @@ def telecharger(inv_id: str, batch: str, seq: int):
 
 
 def _nom_par_defaut(nom_client: str) -> str:
-    """The display name a versed file gets when the lawyer typed none.
-
-    The client's file name, made acceptable to the model rather than
-    refused there (the lawyer never typed it): NO chevron at all — a single
-    ``sanitize`` pass can leave one (« <<a>b> » → « <b> »), which the model
-    would then refuse — and bounded to its ceiling. Control characters are
-    dropped like the storage name's.
-    """
+    """Dérive le nom d'affichage en retirant chevrons (<>) et caractères de contrôle."""
     propre = "".join(
         ch for ch in nom_client if ch not in "<>" and ch.isprintable()
     ).strip()
@@ -1400,11 +1311,7 @@ def _nom_par_defaut(nom_client: str) -> str:
 
 
 def _categorie_choisie(soumise: object) -> bool:
-    """D18 — la catégorie SOUMISE au versement est-elle un choix du juriste ?
-
-    Vrai seulement quand le sélecteur a été déplacé hors de sa valeur
-    présélectionnée (:data:`VERSEMENT_DEFAULT_CATEGORY`) ; un champ absent
-    ou vide n'est le choix de personne."""
+    """Vrai si la catégorie soumise diffère de la valeur présélectionnée par défaut."""
     return (isinstance(soumise, str) and bool(soumise.strip())
             and soumise.strip() != VERSEMENT_DEFAULT_CATEGORY)
 
@@ -1612,7 +1519,7 @@ def refuser(inv_id: str, batch: str, seq: int):
 
 
 def _archiver_un_lot(inv_id: str, batch: str) -> tuple[bool, str]:
-    """Archive one submitted documents lot if every file was decided.
+    """Archive one submitted document batch if every file was decided.
 
     Returns ``(ok, french_message_or_error)``.
     """
@@ -2082,7 +1989,7 @@ def actions_lot():
     return _rediriger(message=f"{ok_count} {label_ok}.", onglet=onglet)
 
 
-# ── Actions « Rendez-vous » (Bookings L2 §5.2-5.4) ───────────────────────
+# ── Actions « Rendez-vous » ──────────────────────────────────────────────
 
 
 def _rdv_ou_erreur(hid: str) -> Optional[dict]:
@@ -2093,10 +2000,6 @@ def _rdv_ou_erreur(hid: str) -> Optional[dict]:
     return hearing
 
 
-# A decision posted from a page older than the stored rendez-vous — the
-# Bookings sync moves the slot of a pending import silently, another tab
-# may have decided already. Said in the rendez-vous' own terms: the model's
-# generic refusal speaks of « modifications » the lawyer never made here.
 _RDV_PERIME = (
     "Ce rendez-vous a changé depuis l'affichage de la page — il a peut-être "
     "été mis à jour depuis un autre onglet ou par le client. Rien n'a été fait, "
@@ -2106,8 +2009,7 @@ _RDV_PERIME = (
 
 
 def _erreur_rdv(errors: list[str]):
-    """A refusal bounced on ``?erreur=`` (a 2xx-bound redirect — htmx never
-    swaps a 4xx). NOTHING happened when the service returns errors."""
+    """Redirige les refus RDV via ?erreur= (2xx requis par HTMX)."""
     if concurrency.is_stale(errors):
         return _rediriger(erreur=_RDV_PERIME, onglet="rdv")
     return _rediriger(erreur=" ".join(errors), onglet="rdv")
@@ -2147,8 +2049,7 @@ def rdv_confirmer(hid: str):
     else:
         confirmer_lang = None
 
-    # The linked contact is matched by the SERVICE on the requester's exact
-    # address; a posted partie_id (pages rendered before lot 1a) is ignored.
+    # Service matches the contact by exact email; ignore any submitted partie_id.
     hearing, errors, rapport = rendez_vous.confirmer(
         hid, lier_partie=lier,
         expected_etag=expected,
@@ -2165,11 +2066,7 @@ def rdv_confirmer(hid: str):
                "synchronise avec vos appareils.")
     if rapport["warning"]:
         message += " " + rapport["warning"]
-    # Déclencheur (a) de la phase L3 : le courriel du rendez-vous ne
-    # correspond à aucune partie → proposer le formulaire d'ouverture. Une
-    # panne d'émission n'annule JAMAIS la confirmation, qui est déjà commise
-    # (CTag bumpé) : bandeau, jamais un échec. Cet envoi reste ICI — le
-    # service ne l'émet jamais (services/rendez_vous.py).
+    # Émission d'ouverture non bloquante : une panne ici n'annule pas la confirmation déjà commise.
     if (
         wants_intake
         and not rapport["partie_liee"]
@@ -2212,11 +2109,7 @@ def rdv_confirmer(hid: str):
 @reception_bp.post("/rdv/<hid>/refuser")
 @login_required
 def rdv_refuser(hid: str):
-    # Decision 2026-07-25 (Calendars.ReadWrite): a refusal CANCELS the
-    # Outlook meeting (notifying the client via Bookings) — see
-    # services.rendez_vous.refuser for the order that makes it safe: the
-    # page's version is checked BEFORE Graph, the write after it is
-    # unconditional.
+    # Check etag before cancelling the Outlook meeting in services.rendez_vous.refuser.
     expected = edit_conflict.submitted_etag()
     lang_submitted = (
         request.form.get("langue_soumise") == "1"
@@ -2290,17 +2183,12 @@ def rdv_divergence(hid: str, action: str):
     if not div.get("motif"):
         return _rediriger(erreur="Aucune divergence à traiter.", onglet="rdv")
 
-    # The slot is content (data); the divergence and the confirmation gate
-    # are server-owned (server) — models.hearing.update_hearing refuses the
-    # other split.
+    # Content vs server-owned split enforced by models.hearing.update_hearing.
     data: dict = {}
     server: dict = {}
     bump = False
     tombstone = False
     if action == "appliquer" and div.get("motif") == "modifié_côté_client":
-        # Apply the client's new slot from the stashed values, then clear. The
-        # event STAYS live (still confirmed) — an update, not a removal, so no
-        # tombstone.
         server["bookings_divergence"] = None
         try:
             if div.get("nouveau_debut"):
@@ -2311,22 +2199,14 @@ def rdv_divergence(hid: str, action: str):
             logger.warning("reception: bad divergence datetime")
         bump = True
     elif action == "annuler" and div.get("motif") == "annulé_côté_client":
-        # A CONFIRMED (already-synced) event LEAVES the DAV live set. A CTag
-        # bump alone does NOT propagate the removal — DavX5 keeps its local
-        # copy unless a tombstone reports the 404 (RFC 6578). Record one, or
-        # the cancelled meeting lingers on the device forever.
+        # Confirmed event leaves DAV live set: tombstone required so DavX5 deletes local copy.
         server["confirmation"] = "annulée_client"
         server["bookings_divergence"] = None
         bump = True
         tombstone = True
     else:
-        # ignorer / conserver → dismiss the alert (vu=True), keep the event.
         server["bookings_divergence"] = {**div, "vu": True}
-        # The event is unchanged on the phone, but update_hearing regenerates
-        # its ETAG — and a confirmed rendez-vous is a live DAV member. Without
-        # the bump the phone keeps the old etag, and its next edit of the
-        # event (If-Match on it) answers 412, the server version then winning
-        # over the phone's edit (finitions, sync-2).
+        # Confirmed RDVs are live DAV members; bump CTag so DavX5 refreshes updated etag.
         bump = (hearing.get("confirmation") or "") == ""
 
     _updated, errors = update_hearing(hid, data, server_fields=server)
@@ -2342,7 +2222,7 @@ def rdv_divergence(hid: str, action: str):
     return _rediriger(message="Divergence traitée.", onglet="rdv")
 
 
-# ── Ouvertures : actions (§5.3) ──────────────────────────────────────────
+# ── Ouvertures : actions ─────────────────────────────────────────────────
 
 
 def _ouverture_ou_erreur(inv_id: str, batch: str):
@@ -2362,13 +2242,7 @@ def _ouverture_ou_erreur(inv_id: str, batch: str):
 
 
 def _valeurs_choisies(donnees: dict) -> dict:
-    """Champs contact issus des seules cases cochées.
-
-    Le formulaire poste ``appliquer=<champ>`` par case ; rien d'autre n'entre.
-    Une case non cochée n'est PAS une instruction d'effacer : elle est
-    simplement absente du dictionnaire, et update_partie fusionne — donc la
-    valeur au dossier survit.
-    """
+    """Extrait uniquement les champs cochés (les décochés restent absents pour préserver l'existant)."""
     choisis = set(request.form.getlist("appliquer"))
     valeurs: dict = {}
     for champ, cible, _libelle in _CORRESPONDANCE:
@@ -2387,11 +2261,7 @@ def _creer_adverses_coches(
     *,
     collect: Optional[list[dict]] = None,
 ) -> int:
-    """Créer les contacts « partie adverse » dont la case reste cochée (D-L3-2).
-
-    Chaque création bumpe le CTag du carnet — le compteur retourné sert au
-    message ; le bump, lui, appartient à l'appelant (un seul par requête).
-    """
+    """Crée les contacts partie adverse cochés (l'appelant bumpe le CTag)."""
     coches = set(request.form.getlist("creer_adverse"))
     crees = 0
     for ligne in adverses:
@@ -2402,8 +2272,6 @@ def _creer_adverses_coches(
             "type": "individual",
             "contact_role": "partie_adverse",
             "last_name": nom,
-            # Provenance dans le champ de notes EXISTANT — aucun champ nouveau,
-            # et le juriste voit d'où vient la fiche.
             "notes": f"Déclaré par le client via le portail, invitation {inv_id}.",
         })
         if erreurs or partie_adv is None:
@@ -2467,16 +2335,7 @@ def _creer_dossier_depuis_ouverture(
 
 
 def _cloturer(invitation: dict, batch: str, statut: str) -> None:
-    """Clore une ouverture : statut + archivage de TOUTES ses enveloppes.
-
-    Toutes, pas seulement celle qui vient d'être traitée : la ré-entrée permet
-    au client de corriger, donc une invitation peut porter plusieurs lots dont
-    seul le dernier a été examiné. Les précédents restaient sous
-    ``submissions/``, que le cycle de vie purge à 90 jours — ce qui aurait fait
-    disparaître, sans trace, ce que le client avait d'abord déclaré. Un
-    formulaire traité ou refusé se conserve intégralement, comme un lot de
-    documents.
-    """
+    """Clôt l'ouverture et archive toutes ses enveloppes (y compris soumissions antérieures)."""
     inv_id = invitation["id"]
     pi.maj_statut(inv_id, statut)
     batches = [
@@ -2489,9 +2348,7 @@ def _cloturer(invitation: dict, batch: str, statut: str) -> None:
         try:
             _archiver_enveloppe(inv_id, b)
         except Exception:
-            # L'archivage rate → le cycle de vie du seau purgera à 90 jours.
-            # Ne jamais faire échouer un versement déjà commis pour un
-            # déplacement d'objet, ni interrompre les lots suivants.
+            # Post-commit best effort : ne jamais faire échouer le versement déjà commis.
             logger.exception("reception: intake envelope archive failed")
 
 
@@ -2516,9 +2373,7 @@ def ouverture_creer(inv_id: str, batch: str):
         "organization" if donnees.get("nature") == "morale" else "individual"
     )
     valeurs["contact_role"] = "client"
-    # Section Conformité INTACTE (§5.3) : la collecte n'est pas une
-    # vérification. create_partie applique déjà « non_vérifié » par défaut —
-    # ne rien écrire ici est donc délibéré, pas un oubli.
+    # Conformité reste à « non_vérifié » par défaut : la collecte client ne vérifie pas.
     valeurs["notes"] = (
         f"Ouverture transmise par le client via le portail, "
         f"invitation {inv_id}."
@@ -2535,10 +2390,7 @@ def ouverture_creer(inv_id: str, batch: str):
     crees = _creer_adverses_coches(
         enveloppe.get("parties_adverses") or [], inv_id, collect=adverses_crees,
     )
-    # ⚠️ Le carnet DavX5 suit la ROUTE, jamais le modèle : une création de
-    # partie qui l'oublie n'atteint JAMAIS le téléphone, en silence. Une
-    # seule porte (services/carnet.py) couvre la fiche cliente et les
-    # parties adverses, toutes au carnet.
+    # Synchronise le carnet DavX5 hors modèle.
     apres_ecriture_contact(partie)
 
     nouveau_dossier = None
@@ -2571,8 +2423,6 @@ def ouverture_creer(inv_id: str, batch: str):
             "dossiers.dossier_detail", dossier_id=nouveau_dossier["id"],
             tab="protocole",
         ))
-    # url_for encode le message ; une concaténation le casserait au premier
-    # « & » ou accent.
     return redirect(url_for("parties.partie_detail",
                             partie_id=partie["id"], message=message))
 
@@ -2645,14 +2495,14 @@ def ouverture_refuser(inv_id: str, batch: str):
     invitation, _enveloppe = _ouverture_ou_erreur(inv_id, batch)
     if invitation is None:
         return _rediriger(erreur="Soumission introuvable.", onglet="ouvertures")
-    # D-L3-3 : aucun courriel au client — le suivi est humain.
+    # Aucun courriel au client sur refus d'ouverture.
     _cloturer(invitation, batch, "refusée")
     log_portail_event("intake_refuse", "refused", invitation_id=inv_id,
                       batch=batch)
     return _rediriger(message="Ouverture refusée.", onglet="ouvertures")
 
 
-# ── Transcriptions & notes Teams post-réunion (Lot 3) ────────────────────
+# ── Transcriptions & notes Teams post-réunion ────────────────────────────
 
 
 @reception_bp.post("/transcriptions/verifier")

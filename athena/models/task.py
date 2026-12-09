@@ -15,10 +15,8 @@ from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 from models import concurrency, db, provenance
 from models.record_ids import is_addressable_id
-# The DAV create path's rule of what a client may choose — the resource name
-# and the UID — is shared with models/partie (CardDAV) and lives in
-# models/dav_ids. Re-exported under the names dav/dossier_collections and
-# the tests import from here.
+# DAV client resource-name and UID rules live in models/dav_ids (shared with
+# models/partie) and are re-exported here for DAV handlers.
 from models.dav_ids import (
     DAV_ID_INVALID,
     DAV_ID_TAKEN,
@@ -97,9 +95,8 @@ PRIORITY_COLORS = {
     "basse": "gray",
 }
 
-# Phase-of-litigation vocabulary (Phase O, axis 1) — lives in utils/phases.py,
-# NOT here. ORTHOGONAL to `category` above (D-11: nature of work ≠ phase of
-# litigation — never overload one with the other).
+# Phase-of-litigation vocabulary lives in utils/phases.py and is orthogonal to
+# `category` (nature of work != litigation phase).
 VALID_PHASES = phases.VALID_PHASES
 VALID_SOUS_PHASES = phases.VALID_SOUS_PHASES
 PHASE_LABELS = phases.PHASE_LABELS
@@ -127,7 +124,7 @@ def _default_doc() -> dict:
         "due_date": None,
         "completed_date": None,
         "category": "autre",
-        # Phase O — "" = non renseignée (legacy docs are never backfilled)
+        # "" = non renseignée (legacy docs are not backfilled)
         "phase": "",
         "sous_phase": "",
         "classification": "",
@@ -141,7 +138,7 @@ def _default_doc() -> dict:
         "dav_href": "",
         # Optional link to a parent note (RELATED-TO)
         "related_note_id": None,
-        # Optional link to a calendar hearing/meeting (Lot B)
+        # Optional link to a calendar hearing/meeting
         "hearing_id": None,
     }
 
@@ -228,7 +225,7 @@ def _validate_hearing_target(
     return hearing_id, []
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
+# CRUD
 
 
 def create_task(
@@ -237,24 +234,12 @@ def create_task(
     dav_id: Optional[str] = None,
     dav_uid: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Validate, generate IDs, write to Firestore. Returns (doc, errors).
+    """Validate, generate IDs, and write to Firestore. Returns ``(doc, errors)``.
 
-    The id and the VTODO UID are minted here — an ``id`` or ``vtodo_uid``
-    inside *data* is DISCARDED, whoever sends it: honouring a forwarded
-    ``id`` would let a caller pick (and, through ``set()``, overwrite) an
-    existing task.
-
-    ``dav_id`` / ``dav_uid`` (keyword-only) serve ONE caller, the DAV PUT
-    create branch. A CalDAV client names the new resource in its URL and
-    carries its own UID; minting fresh ones stored the task under an id the
-    client never learns — every later GET/PUT of its href 404'd and a
-    duplicate with another UID synced down. With ``dav_id`` the document is
-    written with ``create()``, never ``set()``: the DAV layer reaches this
-    branch because its read found nothing, and that read FAILS OPEN (a read
-    error reads as « absent »), so a task already stored under that id is
-    refused (``[DAV_ID_TAKEN]``) instead of silently overwritten. An
-    unusable name returns ``[DAV_ID_INVALID]``. ``dav_uid`` is ignored
-    without ``dav_id``.
+    Server-mints ``id`` and ``vtodo_uid`` (caller values discarded) except for
+    the CalDAV PUT create branch via ``dav_id``/``dav_uid``, which writes with
+    ``create()`` so an existing resource fails as ``DAV_ID_TAKEN`` even when a
+    fail-open DAV read missed it. ``dav_uid`` is ignored without ``dav_id``.
     """
     data = dict(data)
     data.pop("id", None)
@@ -316,7 +301,7 @@ def create_task(
         if dav_id is not None:
             # A phone-chosen name: a document there may be a racing PUT's.
             return None, ["Erreur lors de la sauvegarde. Veuillez réessayer."]
-        # A FRESH id: read it back before answering (robustness-1).
+        # Fresh id: read back to settle uncertain commit outcomes.
         outcome, _stored = concurrency.settle_failed_create(ref)
         if outcome == concurrency.WRITE_UNKNOWN:
             return None, [concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR]
@@ -566,18 +551,9 @@ def _step_link_refusal(
 ) -> Optional[str]:
     """Why this task may not move from *dossier_id* to *new_dossier_id*.
 
-    A task linked from a protocol step stays in that protocol's dossier:
-    moved away, the step no longer finds it where the connector's reports
-    look, while the cascade still drives it — one rule for the web form,
-    the phone (a jtx move) and the connector, so it lives here. The lookup
-    is STRICT: an unreadable store refuses the move rather than assuming
-    « not linked ».
-
-    The one move it allows is the move BACK: a task moved away before the
-    rule existed (the firm-wide fallback of ``find_step_for_task`` still
-    finds its step) may return to its protocol's dossier — refusing that
-    too would strand it for ever, under a message saying it « stays » in
-    a dossier it is not in.
+    A task linked from a protocol step must stay in that protocol's dossier
+    (checked strictly; an unreadable store refuses rather than assuming unlinked),
+    while still allowing a stranded task to move back to its protocol's dossier.
     """
     from models.protocol import find_step_for_task
 
@@ -607,19 +583,9 @@ def reopen_step_refusal(
 ) -> Optional[str]:
     """Why reopening this task would leave its protocol step behind, or ``None``.
 
-    A reopened task sends its step back to « à_venir »
-    (:func:`_sync_protocol_step` → ``protocol.set_step_status``). When that
-    step is « complété » inside a protocol that cannot reopen — suspended,
-    closed on purpose, or auto-closed while another protocol of the dossier
-    is actif — the step refuses AFTER the task has committed, and the task
-    ends open beside a completed step. That is tolerated for the web form
-    and the phone (lot 1a: the refusal is logged, the lawyer sees both
-    pages); a caller that must not create it asks here first
-    (``update_task(require_step_follow=True)``).
-
-    STRICT: an unreadable store refuses (:data:`STEP_LINK_CHECK_FAILED`)
-    rather than assuming « not linked ». Logs ``task_reopen_refused`` (ids
-    and the step's machine reason) when it refuses.
+    Reopening a completed step inside a suspended or manually closed protocol
+    refuses after task commit (unless ``require_step_follow=True`` enforces it
+    beforehand). Fails closed (:data:`STEP_LINK_CHECK_FAILED`) on read error.
     """
     from models.protocol import find_step_for_task, step_reopen_refusal
 
@@ -648,28 +614,15 @@ def update_task(
     expected_etag: Optional[str] = None,
     require_step_follow: bool = False,
 ) -> tuple[Optional[dict], list[str]]:
-    """Update an existing task. Returns (updated_doc, errors).
+    """Update an existing task. Returns ``(updated_doc, errors)``.
 
-    ``expected_etag`` (keyword-only): when given, the write commits only if
-    the stored etag is still that one (``models.concurrency``); a stale one
-    returns ``[STALE_ETAG_ERROR]``, writes nothing, and — since nothing was
-    written — fires no protocol-step sync either. ``None`` (DAV PUT, the
-    protocol cascade, a page rendered before its form carried an etag) is the
-    unchanged single ``set()``.
-
-    A ``dossier_id`` that CHANGES the task's dossier is refused when the
-    task is linked from a protocol step (:func:`_step_link_refusal`, looked
-    up strictly) — the web form, a jtx move and the connector alike. A
-    status change then carries to that step (:func:`_sync_protocol_step`).
-
-    ``require_step_follow`` (keyword-only, default ``False``): when a status
-    change would REOPEN the linked step (the new status is à_faire or
-    en_cours), refuse BEFORE writing if that step cannot follow
-    (:func:`reopen_step_refusal`). The connector's ``reopen_task`` passes
-    it; the web form, the checkbox and the DAV PUT do not — their reopen
-    commits and the step's refusal is logged, as since lot 1a.
+    ``expected_etag`` enables transactional compare-and-set via
+    ``models.concurrency`` (refusing stale writes before syncing any protocol
+    step); ``None`` uses the legacy unguarded ``set()``. Linked tasks refuse
+    moves away from their protocol dossier (:func:`_step_link_refusal`), and
+    ``require_step_follow=True`` refuses reopens whose protocol cannot follow.
     """
-    # STRICT (finitions, sync-3): a failed read is never « introuvable ».
+    # Strict read: a failed read must never be reported as « introuvable ».
     try:
         existing = get_task_strict(task_id)
     except Exception:
@@ -707,11 +660,8 @@ def update_task(
     merged["ical_sequence"] = max(0, int(existing.get("ical_sequence") or 0)) + 1
     phases.apply_sous_phase_default(merged)
 
-    # Phase O coherence repair: a caller that supplies a phase WITHOUT a
-    # sub-code (a DAV client that kept CATEGORIES but stripped the X- props)
-    # means « this phase » — when the stored sub-code now contradicts it, the
-    # sub-code follows the phase (the cascade's own semantics) instead of
-    # 422-ing the phone's PUT, which DavX5 would swallow silently.
+    # Coherence repair: a DAV PUT carrying a phase without a sub-code (X- props
+    # stripped) re-aligns a contradicting stored sub-code rather than 422-ing.
     if "phase" in data and "sous_phase" not in data:
         ph = merged.get("phase", "")
         sp = merged.get("sous_phase", "")
@@ -783,26 +733,19 @@ def update_task(
     return merged, []
 
 
-# The task is not in the store — « already gone » (the phone or another tab
-# deleted it), which the web route answers like a deletion (the refusals
-# lot). Only ever said after a STRICT read: a failed one is
-# ``concurrency.READ_UNAVAILABLE_ERROR``.
+# Returned only after a strict read finds the task absent (a failed read
+# returns ``concurrency.READ_UNAVAILABLE_ERROR``).
 TASK_NOT_FOUND = "Tâche introuvable."
 
 
 def delete_task(
     task_id: str, *, deleted_out: Optional[dict] = None,
 ) -> tuple[bool, str]:
-    """Delete a task. Returns (success, error_message).
+    """Delete a task. Returns ``(success, error_message)``.
 
-    ``deleted_out`` (keyword-only, finitions sync-4): when given, receives
-    the document this call READ and deleted — the version whose
-    ``dossier_id`` names the DAV collection to tombstone. A caller must take
-    the collection from HERE, never from its own earlier read: that read is
-    a separate round trip (a fail-open one in the web routes, whose blip
-    read « no dossier » and tombstoned « Général » instead, the deleted item
-    staying on the phone for good). The read is STRICT: a failure answers
-    ``concurrency.READ_UNAVAILABLE_ERROR``, never « introuvable »."""
+    ``deleted_out`` receives the strictly-read record so callers tombstone the
+    exact DAV collection; read failure returns ``concurrency.READ_UNAVAILABLE_ERROR``.
+    """
     try:
         existing = get_task_strict(task_id)
     except Exception:
@@ -951,7 +894,7 @@ def toggle_task_complete(task_id: str) -> tuple[Optional[dict], list[str]]:
     return update_task(task_id, {"status": new_status})
 
 
-# ── Protocol sync ────────────────────────────────────────────────────────
+# Protocol sync
 
 
 # What a task's new status asks of the protocol step it is linked from.
@@ -967,28 +910,11 @@ _STEP_TARGET_FOR_TASK = {
 def _sync_protocol_step(
     task_id: str, new_task_status: str, *, dossier_id: Optional[str] = None
 ) -> None:
-    """Carry a task's new status to the protocol step it is linked from.
+    """Carry a task's new status to its linked protocol step (post-commit).
 
-    The step is found where the cascade can actually reach it
-    (``protocol.find_step_for_task``: every protocol of the task's dossier,
-    actif first, then the firm's actif protocols), and moved by
-    ``protocol.set_step_status`` — the ONE rule for a step's status, so the
-    task side obeys exactly what the step button obeys:
-
-    * a finished task completes its step (and may close the protocol, with
-      ``closed_by = "auto"``); a reopened one (à_faire / en_cours) reopens
-      a completed step — and, when the CASCADE had closed the protocol,
-      reactivates it, provided no other protocol of the dossier is actif;
-    * a step of a suspended protocol, or of one closed on purpose (or
-      before ``closed_by`` existed), does not follow: the model refuses and
-      logs it (``step_status_refused``). Before lot 1a a reopened task left
-      its step « complété » inside an auto-closed protocol, silently.
-
-    The task write has COMMITTED when this runs: nothing here may raise
-    back into it. A refusal is the model's own log line; an exception is an
-    ``unexpected`` ERROR (ids only). Both halves keep their loop guard
-    (this module's ``_SYNCING`` and the protocol's): the step's own
-    cascade back into this task finds it already in the target state.
+    Runs ``protocol.set_step_status`` guarded by ``_SYNCING`` against circular
+    loops. Post-commit exceptions never propagate back into the committed task
+    write and log IDs only via ``log_unexpected``.
     """
     target = _STEP_TARGET_FOR_TASK.get(new_task_status)
     if target is None or task_id in _SYNCING:
@@ -1003,30 +929,19 @@ def _sync_protocol_step(
         protocol, step = found
         set_step_status(protocol.get("id", ""), step.get("id", ""), target)
     except Exception:
-        # A sync failure must not break the task update (it has committed),
-        # but it used to vanish with no trace at all — while complete_task
-        # tells its caller « la synchronisation du modèle avale ses
-        # erreurs ». Now it is an ERROR through the typed helper (plan
-        # rule 14): ids only, traceback scrubbed by the RedactionFilter.
+        # Task write already committed; log IDs only (traceback scrubbed).
         log_unexpected("protocol cascade: step sync failed",
                        task_id=task_id, task_status=new_task_status)
     finally:
         _SYNCING.discard(task_id)
 
 
-# ── Summary ──────────────────────────────────────────────────────────────
+# Summary
 
 
 def get_task_summary(dossier_id: str, today: Optional[date] = None) -> dict:
-    """Return task counts for a dossier.
-
-    One rule on every surface since 2026-08-02 (the lawyer reversed his
-    earlier « leave the web alone » decision after seeing tomorrow's tasks
-    flagged overdue on a Sunday evening): the Montréal calendar day, with
-    the deadline PROROGUED to the next juridical day first. The historical
-    wall-clock default died here — it flipped a task to overdue at
-    00:00 UTC, i.e. 20:00 the previous evening in Montréal, and no caller
-    was left relying on it.
+    """Return task counts for a dossier using Montréal calendar days (Rule 5)
+    with deadlines prorogated to the next juridical day.
     """
     tasks = list_tasks(dossier_id=dossier_id)
     active = [t for t in tasks if t.get("status") in ("à_faire", "en_cours")]
@@ -1044,7 +959,7 @@ def get_task_summary(dossier_id: str, today: Optional[date] = None) -> dict:
     }
 
 
-# ── RFC-5545 VTODO serialization ─────────────────────────────────────────
+# RFC-5545 VTODO serialization
 
 # What task_to_vtodo puts between the description and the dossier line.
 _DESCRIPTION_SEPARATOR = "\n\n"
@@ -1066,30 +981,11 @@ def dav_description_suffix(task: dict) -> str:
 
 
 def strip_dav_description_suffix(data: dict, existing: dict) -> dict:
-    """Take the serializer's dossier line back off an incoming DESCRIPTION.
+    """Strip the appended dossier line built from *existing* off incoming DESCRIPTION.
 
-    ``vtodo_to_task`` reads DESCRIPTION whole, and the phone sends back the
-    text it was served — dossier line included. Stored as the description,
-    that line came back once more on the next GET, so every edit made on
-    the phone (of ANY field) grew the stored description by one « Dossier:
-    … » block, until the 2000-character ceiling truncated the lawyer's own
-    text.
-
-    Exactly the serializer's output is removed, and nothing else: the line
-    built from *existing* (what the phone was last served), wherever it
-    stands as a WHOLE line, with the blank line that separated it
-    (``utils.dav_text.remove_served_block``). Every occurrence goes, which
-    also heals the blocks legacy edits already accumulated — each one is
-    the serializer's own output. It used to be removed only as the exact
-    TAIL, so text typed after it on the phone stored it inside the
-    description for good (finitions, sync-7). Any other text, a lawyer's
-    edit of the line included, is left untouched. A *data* without a
-    description is returned unchanged (non-effacement: an absent key must
-    stay absent).
-
-    Called by the DAV PUT UPDATE branch, and by the CREATE branch of a jtx
-    move (``dav.dossier_collections._strip_served_task_suffix``). Mutates
-    *data*; returns it.
+    Removes every whole-line occurrence via ``utils.dav_text.remove_served_block``
+    (preserving any surrounding user-authored text). Returns *data* unchanged if
+    no description key is present (non-effacement).
     """
     suffix = dav_description_suffix(existing)
     text = data.get("description")
@@ -1166,10 +1062,7 @@ def task_to_vtodo(task: dict) -> str:
             completed = _to_utc(completed)
         todo.add("completed", completed)
 
-    # CATEGORIES — the category's French label, plus (Phase O, D-7) the
-    # litigation-phase CODE, never its label: the code is ASCII and stable,
-    # so renaming a phase touches no VTODO and jtx Board still gets its
-    # colored tile. One multi-value property (the dossier-VJOURNAL pattern).
+    # CATEGORIES — French category label + stable ASCII phase code for jtx Board.
     categories: list[str] = []
     if task.get("category"):
         categories.append(CATEGORY_LABELS.get(task["category"], task["category"]))
@@ -1334,17 +1227,9 @@ def vtodo_to_task(ical_str: str) -> dict:
             if cat in VALID_CATEGORIES:
                 data["category"] = cat
 
-        # Phase O — NON-EFFACEMENT rule (the hearing CONFERENCE pattern):
-        # OMIT the key when the property is absent from the incoming VTODO,
-        # never return "" — update_task merges {**existing, **data}, so a
-        # present-but-empty key overwrites while an absent key survives, and
-        # a client that drops these on a plain edit must not wipe the stored
-        # phase. An unknown value is IGNORED (key omitted), never propagated.
-        # Fallback (spec §6): without the X- prop, the phase CODE may ride in
-        # CATEGORIES beside the category label — accept only a member of the
-        # phase vocabulary, ignore every other category. The ASCII constraint
-        # (D-3) is what makes that comparison safe across the Android
-        # round-trip (no NFC/NFD guarantee).
+        # Non-effacement: omit keys absent from incoming VTODO and ignore
+        # unknown values so clients stripping X- props do not wipe stored
+        # phases; falls back to ASCII phase codes in CATEGORIES.
         if "X-PALLAS-PHASE" in component:
             ph = str(component.get("x-pallas-phase"))
             if ph in phases.PHASES:

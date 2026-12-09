@@ -18,53 +18,32 @@
   </div>
   {% endif %}
 
-  {# The chosen dossier's clients, for the locked-dossier and error-re-render
-     paths (the picker supplies them via data-clients otherwise). Non-executable
-     JSON data block — never executed, so it needs no CSP nonce (same pattern as
-     the taxonomy cascade in dossiers/form.html). #}
+  {# Non-executable JSON data block (CSP) for locked-dossier / 400 re-render paths. #}
   <script type="application/json" id="trust-clients-data">{{ (dossier.clients if dossier else []) | tojson }}</script>
-  {# D24 (2026-09-29) — the sens each unambiguous objet implies: the MODEL's
-     map (trust.PURPOSE_DIRECTIONS, refused otherwise as
-     « objet_sens_incohérent »), plus the fee payment, always a déboursé.
-     Choosing the objet sets the sens; the hint below says it if the sens is
-     changed back. Same non-executable data-block pattern. #}
+  {# Implied direction per purpose (models/trust.PURPOSE_DIRECTIONS). #}
   <script type="application/json" id="trust-purpose-directions">{{ purpose_directions | tojson }}</script>
-  {# 2026-11-11 — the counterparty field: its label by direction
-     (trust.PAYEE_LABELS), the purposes whose field a NEW entry pre-fills
-     (the chosen client, the account's bank) and those whose dossier may
-     stay empty — the route's lists (_entry_form_extras), in the same
-     non-executable data-block pattern. #}
+  {# Counterparty metadata (_entry_form_extras: payee labels, prefill sets, optional dossier). #}
   <script type="application/json" id="trust-entry-types">{{ entry_types | tojson }}</script>
 
   <form method="post" action="{{ url_for('trust.entry_create') }}"
         x-data="{
-          {# |jsattr on EVERY echoed value: a 400 re-render echoes what the
-             form POSTED, and the attribute is entity-decoded BEFORE Alpine
-             evaluates it — a quote in a raw value ends the JS string (revue
-             lot 0b : dossierId, clientId et purpose l'étaient encore). #}
+          {# |jsattr on every echoed value so quotes cannot break Alpine x-data on 400 re-renders. #}
           dossierId: {{ ((dossier.id if dossier else (entry.dossier_id if entry else '')) or '') | jsattr }},
-          {# |jsattr : un titre avec apostrophe interpolé cru casse le x-data
-             entier (revue 2026-08-13 — le même correctif que le formulaire
-             d'administration ; les formulaires notes/tâches l'avaient déjà). #}
+          {# |jsattr prevents apostrophes in dossier title from breaking x-data. #}
           dossierDisplay: {{ ((dossier.file_number ~ ' — ' ~ dossier.title) if dossier else '') | jsattr }},
           clientId: {{ ((entry.client_id if entry else '') or '') | jsattr }},
           clients: JSON.parse(document.getElementById('trust-clients-data').textContent || '[]'),
           implied: JSON.parse(document.getElementById('trust-purpose-directions').textContent || '{}'),
           purpose: {{ (entry.purpose if entry and entry.purpose else entry_purposes[0]) | jsattr }},
-          {# Sens + mode drive the art. 57/72 cash block below. |jsattr: a
-             re-render echoes what the form POSTED, never raw into JS. #}
+          {# Direction + method drive the art. 57/72 cash block below. #}
           direction: {{ (entry.direction if entry and entry.direction else valid_directions[0]) | jsattr }},
           method: {{ (selected_method if selected_method is defined and selected_method else (entry.method if entry and entry.method else 'virement')) | jsattr }},
-          {# The counterparty (D6, 2026-11-11): the data block above; the
-             account's bank (read at load and on a change of account);
-             lastPrefill, the last value a pre-fill set — a name typed,
-             or arriving with the page, is never replaced. #}
+          {# Counterparty prefill via data block + institution; manual input preserved via lastPrefill. #}
           entryTypes: JSON.parse((document.getElementById('trust-entry-types') || {}).textContent || '{}'),
           institution: '', lastPrefill: null,
           prefillFor: function (p) { let t = this.entryTypes; if ((t.client_prefill || []).includes(p)) { let id = this.clientId; let c = this.clients.find(function (x) { return x.id === id; }); return c ? (c.name || '') : ''; } if ((t.bank_prefill || []).includes(p)) { return this.institution || ''; } return ''; },
           applyPrefill: function () { let f = this.$refs.counterparty; if (!this.entryTypes.prefill_on || !f) { return; } let v = this.prefillFor(this.purpose); if (f.value.trim() === '' || f.value === this.lastPrefill) { f.value = v; this.lastPrefill = v; } },
-          {# The suggestions (lot 6, components/_champ_contrepartie.html):
-             a row picked writes its name, never replaced by a pre-fill. #}
+          {# Suggestion pick clears lastPrefill so prefill never overwrites chosen name. #}
           cpSkip: false, cpEmpty: true, cpStatus: '',
           pickCounterparty: function (b) { let f = this.$refs.counterparty; f.value = b.dataset.counterparty; this.lastPrefill = null; this.cpOpen = false; this.cpSkip = true; f.focus(); },
           dossierOpen: false, dossierEmpty: true, cpOpen: false,
@@ -111,10 +90,7 @@
     <div class="grid grid-cols-2 gap-4">
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1">Objet</label>
-        {# « Correction » and — since D24 — « Virement inter-dossiers » are
-           the model's: a reversal mints the first, the two-leg transfer
-           screen writes the second (routes/trust.ENTRY_FORM_PURPOSES),
-           grouped by family (trust.PURPOSE_FAMILIES, 2026-11-11). #}
+        {# ENTRY_FORM_PURPOSES grouped by PURPOSE_FAMILIES (excludes system Correction/Virement). #}
         <select name="purpose" required x-model="purpose" class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
           {% for family_label, choices in entry_purpose_groups %}
           <optgroup label="{{ family_label }}">
@@ -141,16 +117,12 @@
     <p x-show="implied[purpose] === 'déboursé' && direction !== 'déboursé'" x-cloak class="text-xs text-amber-600">Cet objet est un déboursé : choisissez le sens « Déboursé » — inscrit en recette, la ligne du registre dirait le contraire du mouvement.</p>
     <p class="text-xs text-gray-500">Un virement de fonds d'un dossier à un autre s'inscrit par l'écran <a href="{{ url_for('trust.transfer') }}" class="text-indigo-600 hover:underline">« Virement inter-dossiers »</a>, qui écrit ses deux volets ensemble.</p>
     {% if types_url %}
-    {# « Que fait chaque objet ? » (lot 7) : la page des types, à la carte de
-       l'objet choisi, dans un nouvel onglet. #}
+    {# Opens types reference at the selected purpose card. #}
     <a href="{{ types_url }}" :href="'{{ types_url }}#type-fideicommis-' + purpose" target="_blank" rel="noopener"
        class="inline-flex items-center gap-1 py-3 text-sm text-indigo-600 hover:underline">{{ ms('info', 20) }} Que fait chaque objet ?</a>
     {% endif %}
 
-    {# Art. 57 / 72 (RLRQ c. B-1, r. 5) : aucun retrait en espèces, sauf le
-       remboursement en espèces d'une somme de 7 500 $ ou plus REÇUE en
-       espèces. La règle vit dans le modèle ; ce bloc la dit avant l'envoi et
-       recueille la recette remboursée, par son numéro au registre. #}
+    {# Art. 57 / 72 RLRQ c. B-1, r. 5: cash withdrawal warning + cash receipt sequence input. #}
     <div x-show="direction === 'déboursé' && method === 'comptant'" x-cloak class="p-3 border border-gray-200 rounded-xl space-y-3">
       <p class="text-xs text-amber-600">Un retrait en espèces du compte en fidéicommis est interdit (art. 57), sauf pour rembourser au client, en espèces, une somme de 7 500 $ ou plus reçue en espèces (art. 72) — objet « Remise au client ».</p>
       <div>
@@ -167,11 +139,7 @@
              class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
     </div>
 
-    {# Dossier — @click.outside on the WRAPPER (see the contrepartie note
-       below). Its hint follows the purpose (2026-11-11): only interest and
-       bank fees (trust.NO_DOSSIER_PURPOSES, the route's list) may leave it
-       empty; every other purpose needs it, with its client. The server
-       renders the hint of the purpose shown. #}
+    {# Dossier (@click.outside on wrapper); NO_DOSSIER_PURPOSES allows empty dossier. #}
     <div class="relative" @click.outside="dossierOpen = false"
          @htmx:after-swap="if ($event.detail.target.id === 'dossier-results') { var inp = $el.querySelector('input[name=q]'); if (inp &amp;&amp; !inp.value.trim()) { $event.detail.target.innerHTML = ''; dossierEmpty = true; dossierOpen = false; } else { dossierEmpty = !$event.detail.target.firstElementChild; } }">
       <label class="block text-sm font-medium text-gray-700 mb-1">Dossier{% if not (locked and dossier) %} <span class="text-gray-400 font-normal" x-show="(entryTypes.optional_dossier || []).includes(purpose)"{% if not dossier_optional %} x-cloak{% endif %}>(laisser vide pour intérêts / frais bancaires)</span><span class="text-gray-400 font-normal" x-show="!(entryTypes.optional_dossier || []).includes(purpose)"{% if dossier_optional %} x-cloak{% endif %}>(obligatoire, avec son client)</span>{% endif %}</label>
@@ -179,14 +147,12 @@
       {% if locked and dossier %}
       <input type="text" disabled value="{{ dossier.file_number }} — {{ dossier.title }}" class="w-full px-4 py-2.5 text-sm border border-gray-200 rounded-xl bg-gray-50 text-gray-500">
       {% else %}
-      {# name="q" is load-bearing: hx-include="this" serializes the element by
-         its name, so without it dossier_search never receives a query. #}
+      {# name="q" required by hx-include="this". #}
       <input type="text" name="q" x-model="dossierDisplay" autocomplete="off" placeholder="Rechercher un dossier…"
              @focus="if (!dossierEmpty) { dossierOpen = true; }" @input="dossierOpen = true; dossierId=''; clientId = ''; if (!$el.value.trim()) { document.getElementById('dossier-results').innerHTML = ''; dossierEmpty = true; dossierOpen = false; } $nextTick(function () { document.body.dispatchEvent(new CustomEvent('rafraichir-factures')); })"
              hx-get="{{ url_for('trust.dossier_search') }}" hx-trigger="input changed delay:300ms" hx-target="#dossier-results" hx-include="this"
              class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
-      {# Picking a dossier also loads ITS clients into the select below, straight
-         off the row — no second request, nothing to race. #}
+      {# Picking a dossier row populates its clients list directly without an extra request. #}
       <div id="dossier-results" x-show="dossierOpen &amp;&amp; !dossierEmpty" x-cloak
            @pointerdown.prevent @mousedown.prevent
            @click="let b = $event.target.closest('button[data-dossier-id]'); if (b) { dossierId = b.dataset.dossierId; dossierDisplay = b.dataset.dossierFileNumber + ' — ' + b.dataset.dossierTitle; dossierOpen = false; clientId = ''; clients = JSON.parse(b.dataset.clients || '[]'); $nextTick(function () { document.body.dispatchEvent(new CustomEvent('rafraichir-factures')); }); }"
@@ -194,10 +160,7 @@
       {% endif %}
     </div>
 
-    {# Client (§4.3: funds are held for a client OF THIS DOSSIER — a closed set of
-       one or two people). A native select, deliberately NOT an autocomplete:
-       there is nothing to type and nothing to race, and an unlisted client
-       cannot be submitted. #}
+    {# Native select for dossier clients (closed set; avoids autocomplete races). #}
     <div x-show="dossierId" x-cloak>
       <label class="block text-sm font-medium text-gray-700 mb-1">Client pour qui la somme est reçue / le débours effectué</label>
       <select name="client_id" x-model="clientId"
@@ -212,19 +175,7 @@
       </p>
     </div>
 
-    {# Contrepartie (texte libre, jamais un FK).
-       @click.outside lives on the WRAPPER, not on the results div: the click
-       that focuses the input is outside the results div, so it would close the
-       dropdown in the same click it opened it.
-       D23 (2026-09-29, art. 58) : sur un paiement d'honoraires, ce champ
-       libre est DÉSACTIVÉ (ni soumis ni exigé) et le sélecteur ci-dessous le
-       remplace — un seul des deux champs « counterparty » est soumis ; ce
-       champ libre reste AVANT lui (le choix d'une suggestion et la route
-       prennent le premier). Son libellé suit le sens (trust.PAYEE_LABELS) ;
-       sur une NOUVELLE écriture, il se préremplit du client choisi (avance,
-       dépôt, remise) ou de la banque du compte (intérêts, frais bancaires),
-       seulement s'il est vide ou porte encore le dernier préremplissage (D6,
-       2026-11-11). #}
+    {# Contrepartie libre (@click.outside on wrapper) ; désactivée pour virement_honoraires (art. 58). #}
     {{ champ_contrepartie(url_for('trust.counterparty_suggest'),
                           "[name='purpose'], [name='dossier_id'], [name='client_id'], [name='account_id']",
                           entry.counterparty if entry else '', payee_label,
@@ -232,13 +183,7 @@
                           disabled_bind="purpose === 'virement_honoraires'",
                           show_bind="purpose !== 'virement_honoraires'") }}
 
-    {# D23 (art. 58) — the payee of a fee payment is the lawyer or his firm,
-       as the firm profile names them (models/fee_payment.fee_payees): a
-       choice between those names, never free text. The model refuses any
-       other value; this select only reflects the rule. Preselected: what
-       was posted, else the model's default for the mode shown
-       (fee_payment.default_fee_payee — the LAWYER on a cheque, art. 58
-       drawing a fee cheque « à l'ordre de l'avocat »). #}
+    {# Fee payment payee restricted to lawyer or firm (art. 58, models/fee_payment.fee_payees). #}
     <div x-show="purpose === 'virement_honoraires'" x-cloak>
       <label class="block text-sm font-medium text-gray-700 mb-1">Bénéficiaire du paiement d'honoraires</label>
       {% if fee_payees %}
@@ -259,19 +204,13 @@
       <input type="text" name="reference" value="{{ entry.reference if entry else '' }}" class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
     </div>
 
-    {# Invoice backing — only for a fee transfer. Exactly ONE of the two: a
-       Pallas Athéna invoice (by number, verified against the dossier) OR the
-       number of an invoice that predates Athéna (recorded, not verifiable). #}
+    {# Invoice backing for fee transfer (Athena invoice OR external pre-Athena ref). #}
     <div x-show="purpose === 'virement_honoraires'" x-cloak class="p-3 border border-gray-200 rounded-xl space-y-3">
       <p class="text-xs font-medium text-gray-500">Facture à l'appui du paiement d'honoraires — indiquez l'une ou l'autre.</p>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
           <label class="block text-sm font-medium text-gray-700 mb-1">Facture de Pallas Athéna <span class="text-gray-400 font-normal">(émise)</span></label>
-          {# Sélecteur (2026-08-12 — remplace la transcription à la main du
-             numéro, deux schémas coexistant depuis le retour au YYYY-F###).
-             Rechargé quand le dossier change : le rang cliqué pose dossierId
-             PUIS $nextTick expédie « rafraichir-factures », pour que
-             hx-include lise la valeur déjà écrite dans le champ caché. #}
+          {# Sélecteur rechargé après écriture de dossierId via $nextTick « rafraichir-factures ». #}
           <div id="facture-select"
                hx-get="{{ url_for('trust.factures_du_dossier') }}"
                hx-trigger="rafraichir-factures from:body"
@@ -288,15 +227,7 @@
       <p class="text-xs text-gray-500">La facture de Pallas Athéna doit être adressée au client choisi plus haut : les fonds en fidéicommis d'un client n'acquittent jamais la facture d'un autre client du dossier — ni, dans un dossier qui compte plusieurs clients, une facture qui n'en nomme aucun.</p>
       <p class="text-xs text-gray-500">Mode : chèque à l'ordre de l'avocat ou virement à un compte qui n'est pas en fidéicommis (art. 58).</p>
 
-      {# Recette au compte d'administration (décision 2026-08-13), devenue
-         OBLIGATOIRE le 2026-08-17 : le paiement inscrit l'écriture recette
-         correspondante — et, pour une facture Athéna, son montant encaissé.
-         L'option « Aucune » a disparu parce qu'elle sortait les fonds du
-         fidéicommis sans laisser AUCUNE trace comptable ; c'est par elle que
-         les trois virements de juillet 2026 se sont perdus. Depuis le lot 5a
-         la garde vit dans le MODÈLE (models/fee_payment) et les trois
-         écritures se font en UNE opération : si la recette ne peut pas
-         s'inscrire, rien n'est inscrit. Ce champ ne fait que la refléter. #}
+      {# Recette automatique obligatoire au compte d'administration (transaction unique models/fee_payment). #}
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1">Compte d'administration <span class="text-gray-400 font-normal">(recette automatique)</span></label>
         {% if admin_accounts %}
@@ -308,17 +239,12 @@
         {% elif admin_lisible %}
         <p class="text-xs text-amber-600">Aucun compte d'opérations actif — un paiement d'honoraires doit se déposer quelque part. Ouvrez un compte au <a href="{{ url_for('admin_ledger.account_new') }}" class="text-indigo-600 hover:underline">registre d'administration</a> avant de continuer.</p>
         {% else %}
-        {# Panne de lecture, PAS une absence de compte : surtout aucune
-           invitation à en créer un — ce serait un doublon. #}
+        {# Panne de lecture : ne pas proposer de créer un compte. #}
         <p class="text-xs text-amber-600">Comptes d'administration indisponibles pour le moment. Réessayez dans un instant : un paiement d'honoraires ne peut pas s'inscrire sans son compte.</p>
         {% endif %}
       </div>
 
-      {# D16 (lot 5a) : la recette porte SA date — celle où les honoraires
-         sont arrivés au compte d'opérations. Vide = la date du retrait au
-         fidéicommis. C'est ce qui permet d'inscrire un retrait du 30 août
-         déposé le 2 septembre, même une fois août concilié au compte
-         d'opérations. Réaffiché tel que saisi après un refus. #}
+      {# Date de recette au compte d'administration (défaut = date du retrait ; survit au refus). #}
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1">Date du dépôt au compte d'administration <span class="text-gray-400 font-normal">(facultatif)</span></label>
         <input type="date" name="admin_date" value="{{ entry.admin_date_raw if entry and entry.admin_date_raw else '' }}"

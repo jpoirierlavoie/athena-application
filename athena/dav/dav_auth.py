@@ -1,22 +1,7 @@
-"""HTTP Basic Authentication for DAV endpoints (separate from Firebase Auth).
+"""HTTP Basic Authentication and per-process brute-force throttling for DAV.
 
-Brute-force / CPU-DoS protection
---------------------------------
-bcrypt verification is deliberately slow, so this module throttles it:
-
-1. Fail fast (no bcrypt) on malformed or oversized credentials.
-2. An in-memory failed-attempt tracker keyed by client IP returns 429 after
-   ``_MAX_FAILURES`` failures within ``_FAILURE_WINDOW_SECONDS``.
-3. A short-lived success cache lets DavX5's frequent polling skip bcrypt.
-   Entries are keyed by an HMAC-SHA-256 of the credentials under an
-   ephemeral per-process random key — a leaked cache entry cannot be
-   brute-forced offline without the key, which never leaves process memory
-   and rotates with the cache itself on instance restart. Lookups compare
-   with ``hmac.compare_digest``.
-
-NOTE: both stores live in process memory. App Engine runs at most two
-instances of this app, so the state is per-instance and resets on restart —
-this is a brake on brute force and bcrypt CPU exhaustion, not a guarantee.
+Fail fast on oversized/malformed credentials, rate-limit failures per IP (429),
+and cache bcrypt hits under an ephemeral per-process HMAC key (resets on restart).
 """
 
 import functools
@@ -32,22 +17,17 @@ from flask import Response, request
 
 from config import Config
 
-# ── Throttling parameters ──────────────────────────────────────────────────
 _MAX_CREDENTIAL_LENGTH = 256
 _MAX_FAILURES = 10
 _FAILURE_WINDOW_SECONDS = 15 * 60
 _MAX_TRACKED_IPS = 1000
 _SUCCESS_CACHE_TTL_SECONDS = 5 * 60
 
-# Ephemeral MAC key for the success cache: random per process, never
-# persisted. The cache it protects is also per-process, so losing the key
-# on restart costs nothing beyond one extra bcrypt round-trip.
+# Ephemeral per-process MAC key prevents offline cracking of cached entries.
 _CACHE_HMAC_KEY = secrets.token_bytes(32)
 
 _lock = threading.Lock()
-# Client IP -> list of failure timestamps (time.time()) within the window.
 _failed_attempts: dict[str, list[float]] = {}
-# HMAC-SHA-256 of (username, password) -> cache-entry expiry timestamp.
 _success_cache: dict[bytes, float] = {}
 
 
@@ -60,11 +40,7 @@ def _client_ip() -> str:
 
 
 def _credentials_digest(username: str, password: str) -> bytes:
-    """Return a keyed MAC binding username and password together.
-
-    A keyed MAC rather than a plain hash: cache entries that escape process
-    memory are not crackable offline without ``_CACHE_HMAC_KEY``.
-    """
+    """Return keyed MAC binding username and password (resists offline cracking)."""
     return hmac.new(
         _CACHE_HMAC_KEY,
         f"{username}\x00{password}".encode("utf-8"),
@@ -93,7 +69,6 @@ def _record_failure(ip: str) -> None:
     now = time.time()
     with _lock:
         _failed_attempts.setdefault(ip, []).append(now)
-        # Cap the tracker size: evict the IPs with the oldest latest-failure.
         if len(_failed_attempts) > _MAX_TRACKED_IPS:
             by_recency = sorted(
                 _failed_attempts, key=lambda k: max(_failed_attempts[k])
@@ -176,8 +151,6 @@ def dav_auth_required(f: Callable) -> Callable:
     @functools.wraps(f)
     def decorated(*args, **kwargs):
         auth = request.authorization
-        # Fail fast — malformed/missing header or oversized credentials —
-        # before any bcrypt work.
         if not auth or not auth.username or not auth.password:
             return _unauthorized_response()
         if (
@@ -190,7 +163,6 @@ def dav_auth_required(f: Callable) -> Callable:
         if _is_rate_limited(ip):
             return _too_many_requests_response()
 
-        # Recently bcrypt-verified credentials skip the bcrypt round-trip.
         if _check_success_cache(auth.username, auth.password):
             return f(*args, **kwargs)
 

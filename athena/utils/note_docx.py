@@ -1,16 +1,11 @@
-"""Note → note-print context builder (gabarit kind « note », Phase H.3).
+"""Note -> note-print context builder for ``note`` gabarits.
 
-Pure — no Firestore, no Flask (the caller loads the note and its dossier).
-Mirrors ``utils/invoice_docx.py``: the header namespaces (``dossier.*``,
-``cabinet.*``, ``date.*`` + flat aliases) resolve through the Phase H
-catalog, with a ``note.*`` overlay supplied here. The note's Markdown body
-is the single RICH value — filled by the engine's ``rich_values`` hook
-(markdown → formatted Word content), never as a scalar.
+Pure (no Firestore, no Flask). Resolves header namespaces (``dossier.*``,
+``cabinet.*``, ``date.*`` plus flat aliases) via the template catalog, adds
+``note.*``, and passes the Markdown body via ``rich_values``.
 
-``_CATEGORY_LABELS`` mirrors ``models.note.CATEGORY_LABELS`` locally —
-importing ``models`` constructs the Firestore client at import time, and
-this module must stay importable by the test suite without one (the same
-mirror-with-pinning-test pattern as ``template_fields._ROLE_LABEL``).
+``_CATEGORY_LABELS`` mirrors ``models.note.CATEGORY_LABELS`` locally (pinned by
+tests) so this module stays importable without constructing a Firestore client.
 """
 
 from dataclasses import dataclass, field

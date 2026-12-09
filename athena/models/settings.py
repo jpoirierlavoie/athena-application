@@ -90,11 +90,7 @@ _FIELDS: tuple[str, ...] = (
 
 _BLANK: dict = {key: "" for key in _FIELDS}
 
-# The firm's trade name has never had a setting behind it: it lives as a
-# literal in routes/taches_portail.py (_CABINET_REPLI) and again in
-# app.yaml's GRAPH_SENDER_NAME. This seeds the field so those stop being the
-# live source; tests/test_settings_cabinet.py pins this equal to the
-# taches_portail literal so the pair cannot drift apart again.
+# Seeded equal to the fallback cabinet literal so routes and settings agree.
 ORGANISATION_SEED = "Poirier Lavoie, avocat"
 
 _TEXT_MAX_LENGTH = 2000
@@ -158,19 +154,10 @@ def _seed_from_env() -> dict:
 
 
 def _read_raw() -> Optional[dict]:
-    """The stored document, or ``None`` when there is nothing usable.
+    """Read stored document, returning ``None`` when absent, unreadable, or non-dict.
 
-    ``None`` covers all three "no record" cases so :func:`get_cabinet` has a
-    single fallback branch: the read failed, the document does not exist, or
-    the payload is not a mapping.
-
-    The ``isinstance`` check is load-bearing, not defensive habit.
-    ``tests/test_taches_portail.py`` patches ``google.cloud.firestore.Client``
-    with a ``MagicMock``, whose snapshot has a TRUTHY ``.exists`` and returns
-    a ``MagicMock`` from ``.to_dict()``. Without it, ``<MagicMock ...>``
-    would be interpolated into a client email template and most assertions
-    would still pass — a fake store that accepts what the real one refuses
-    proves nothing.
+    The ``isinstance(..., dict)`` check fails closed against ``MagicMock`` stores
+    in tests whose snapshots report truthy ``.exists`` and return a mock dict.
     """
     try:
         snap = db.collection(COLLECTION).document(DOC_ID).get()
@@ -224,23 +211,13 @@ class CabinetIllisible(Exception):
 
 
 def get_cabinet_strict() -> dict:
-    """The firm profile for a caller that DECIDES on it — FAILS CLOSED.
+    """Firm profile for decision/guard callers — FAILS CLOSED.
 
-    :func:`get_cabinet` is right for what it serves (a letterhead, an email,
-    a PDF: better the deploy-time values than a blank header), and wrong for
-    a GUARD. The fee payment's payee rule (D23, art. 58 —
-    ``models/fee_payment``) accepts the names this profile holds; fed by
-    ``get_cabinet``, a read failure made it judge against the SEED — the
-    ``ORGANISATION_SEED`` literal and ``FIRM_NAME`` — and a name the lawyer
-    had cleared or replaced became an accepted payee again for that one
-    call: rule 1's un-deletion, in a guard (review of D23, concurrency and
-    atomicity, 2026-09-29).
-
-    Same projection as :func:`get_cabinet` otherwise: the stored document
-    is the whole truth, and the seed answers only when NO document exists
-    (a fresh deploy — the seed is then the truth, not a guess). Raises
-    :class:`CabinetIllisible` when the read fails or the payload is not a
-    mapping (the ``MagicMock`` snapshot :func:`_read_raw` also refuses)."""
+    Unlike :func:`get_cabinet`, raises :class:`CabinetIllisible` when the store
+    is unreadable or non-mapping so rules like fee-payment payee validation
+    (Barreau art. 58) never fall back to deploy-time seed names after the lawyer
+    cleared them. Seeds only when no document exists yet.
+    """
     try:
         snap = db.collection(COLLECTION).document(DOC_ID).get()
     except Exception as exc:

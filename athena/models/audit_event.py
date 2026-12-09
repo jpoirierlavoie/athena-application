@@ -1,77 +1,18 @@
-"""Append-only deletion trail — the `audit_events` collection (PA-G06).
+"""Append-only deletion trail — the ``audit_events`` collection.
 
-Why it exists: every entity hard-deletes, and a hard delete left NO trace
-anywhere. The DAV tombstones cannot serve as a deletion log — they carry
-only ``{deleted_at, sync_token}`` under the resource id (no entity type, no
-title, no dossier), they are ALSO minted for live resources (dossier
-close/archive drains, cross-collection moves), they are pruned after 30
-days as a side effect of being read, and reading them therefore WRITES.
-The audit's motivating case: a high-priority task carrying a deadline
-vanished between two daily briefings, and nothing could distinguish a
-deliberate withdrawal from an accidental deletion.
+Hard deletes leave no trace in Firestore, and DAV tombstones cannot serve as a
+log (they carry no type/title/dossier, fire on live drains/moves, and prune on
+read). Documented Rule 7 exception: ``created_at`` only, no ``etag`` or
+``updated_at`` (append-only, never DAV-exposed).
 
-Shape — a documented exception to Architecture Rule 7 (like folders and
-the OAuth collections): ``created_at`` but no ``etag`` (never DAV-exposed,
-never conditionally updated) and no ``updated_at`` (append-only, nothing
-ever updates one):
-
-    audit_events/{eventId}
-    {
-        "id": UUIDv4,
-        "at": UTC datetime,          # the deletion instant
-        "entity_type": str,          # task | hearing | note | document |
-                                     # expense | time_entry | invoice |
-                                     # partie | protocol | protocol_step |
-                                     # folder | doc_template | dossier |
-                                     # admin_transaction | hearing_series |
-                                     # dossier_party | mandataire |
-                                     # piece_identite | register_pair_purge
-                                     # (the last two hidden from the
-                                     # connector: CONNECTOR_HIDDEN_ENTITY_TYPES)
-        "entity_id": str,
-        "dossier_id": str,           # "" when the entity had none
-        "snapshot_min": {            # just enough to answer « what was it » —
-            "title": str,            # NEVER the full document (a deleted
-            "status": str,           # note's body stays deleted)
-        },
-        "created_at": UTC datetime,  # == at
-    }
-
-Write side lives in the CALLERS (the delete routes + DAV DELETE branches),
-mirroring the CTag-bump discipline — models stay single-collection writers.
-ONE documented exception (lot 4a): the two LINK detaches — a party leaving
-a dossier (``dossier_party``) and a mandataire leaving a contact
-(``mandataire``). A link is an entry of an array inside a full-document
-``set()`` that several callers perform (the web forms post the arrays
-whole, the connector edits one entry), so only the model sees every
-detach; ``models.dossier.update_dossier`` / ``models.partie.update_partie``
-journal them after their own commit, best-effort like every caller here.
-Neither is a record deletion: the contact stays — the row says a LINK went.
-
-ONE row per ATOMIC deletion, never one per record it took with it — two
-documented cases. (1) A recurring series deleted in one batch writes ONE
-``hearing_series`` row carrying its occurrence count (see
-``VALID_ENTITY_TYPES``). (2) A dossier deleted with its empty filing
-folders writes ONE ``dossier`` row (2026-09-30): since the default tree
-every dossier holds eighteen folders from its creation, and
-``models.dossier.delete_dossier`` deletes them with the dossier in the SAME
-transaction. ``list_recent`` reads a hard 200-row window and filters in
-Python after the read: a row per folder would evict the firm's deletion
-history, after which ``list_deletions`` would answer « nothing » with a
-false ``truncated: false``. Both are legitimate ONLY because the deletion
-is atomic — a deletion that could succeed in part would owe the detail.
-(``models.folder.delete_folder`` is not atomic across its chunks, and its
-route journals one row per entity it destroyed.)
-
-``record_deletion`` is deliberately try/except-swallowing: it runs AFTER
-the successful delete, and a trail-write blip must never turn a completed
-deletion into a user-facing error (the delete already happened; erroring
-would only invite a retry that re-deletes nothing).
-
-Read side: one bounded fetch ordered by ``at`` DESC (single-field
-auto-index — deliberately NO composite: a (dossier_id, at) pairing would
-exist only for the MCP tool, which the index discipline forbids; filters
-run in Python over the ≤200 window).
+Writers live in callers (delete routes + DAV DELETE) after successful deletes,
+except ``dossier_party`` and ``mandataire`` link detaches recorded best-effort
+by ``update_dossier`` / ``update_partie``. Atomic multi-record deletes
+(``hearing_series``, ``dossier`` with empty folders) emit one row so the
+200-row ``list_recent`` window is not evicted and truncation counts stay honest.
+``record_deletion`` swallows trail failures so a completed delete never turns
+into an error. Read path uses a bounded ``at`` DESC single-field index with
+in-Python filtering.
 """
 
 import logging
@@ -92,43 +33,21 @@ VALID_ENTITY_TYPES = (
     "task", "hearing", "note", "document", "expense", "time_entry",
     "invoice", "partie", "protocol", "protocol_step", "folder",
     "doc_template", "dossier", "admin_transaction",
-    # Une série récurrente supprimée s'inscrit en UNE ligne portant son
-    # nombre d'occurrences, jamais N lignes. list_recent lit une fenêtre dure
-    # de 200 et applique tous ses filtres EN PYTHON après coup : N lignes par
-    # chaîne évinceraient tout l'historique de suppression du cabinet, après
-    # quoi list_deletions(entity_type="invoice") répondrait vide avec
-    # truncated: false — une affirmation de complétude qui serait fausse.
-    # Légitime UNIQUEMENT parce que la suppression d'une chaîne est atomique
-    # (un seul lot) : au-delà, une réussite partielle exigerait le détail.
+    # Atomic recurring series delete writes one row (count in snapshot_min)
+    # so N occurrences do not evict list_recent's 200-row window.
     "hearing_series",
-    # Lot 4a — a LINK removed, never a record: the contact stays. Journaled
-    # by the model itself (see the module docstring's one exception).
-    #   dossier_party: entity_id = the contact, dossier_id = the dossier,
-    #     title = the party's name snapshot, status = the side it left
-    #     (« clients » / « opposing_parties »);
-    #   mandataire: entity_id = the mandataire contact, title = the name of
-    #     the contact it represented, status = the kind of representation.
+    # Link removals (record stays): recorded by the dossier/partie writers.
     "dossier_party",
     "mandataire",
-    # A proof of identity ERASED from a contact's fiche (D6,
-    # models/piece_identite.delete_proof): entity_id = the CONTACT whose
-    # proof it was (the proof's own id names nothing once erased — the
-    # dossier_party precedent), dossier_id = "", title = the NEUTRAL
-    # « Preuve d'identité » (piece_identite.NEUTRAL_NAME) — never the
-    # display name, so nothing the lawyer typed outlives the erase in this
-    # write-once trail —, status = the file type. Hidden from the connector
-    # Hidden from the connector (D7): CONNECTOR_HIDDEN_ENTITY_TYPES below.
+    # Erased contact ID proof: stores contact entity_id and neutral title
+    # (piece_identite.NEUTRAL_NAME) so typed display names do not survive.
     "piece_identite",
-    # One-shot server-side migration purge of an annulled accounting register
-    # pair (one row per purged pair, written inside the pair's atomic
-    # transaction). Hidden from the connector like piece_identite.
+    # Atomic annulled accounting register pair purge; hidden from connector.
     "register_pair_purge",
 )
 
-# Rows the connector never reads (D7): list_deletions filters them, its
-# entity_type enum omits them. A subset of VALID_ENTITY_TYPES; filtered
-# BEFORE list_deletions' date filter and its truncation count, so the
-# connector's « truncated » never counts a row it cannot see.
+# Filtered BEFORE list_recent's date filter and truncation flag so hidden rows
+# never inflate the connector's « truncated » state.
 CONNECTOR_HIDDEN_ENTITY_TYPES = frozenset({"piece_identite", "register_pair_purge"})
 
 _FETCH_CAP = 200

@@ -1,6 +1,4 @@
-{# Fenêtre modale « détail d'une invitation traitée » — swappée dans
-   #reception-modal. Motif du modal gabarit (Alpine : Échap / clic-hors
-   ferme en vidant le mount). Lecture seule ; aucune mutation. #}
+{# Modale lecture seule « détail d'une invitation traitée » (#reception-modal). #}
 <div x-data
      @keydown.escape.window="$el.closest('#reception-modal').innerHTML = ''"
      class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">

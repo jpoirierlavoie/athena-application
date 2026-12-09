@@ -1,6 +1,5 @@
 steps:
-  # Step 1: Fail-fast preflight, install dependencies, run the test gate, and
-  # precompile checked-hash bytecode for App Engine.
+  # Step 1: Fail-fast preflight, run tests, and precompile checked-hash bytecode for App Engine.
   - id: 'test-suite'
     name: 'python:3.13-slim'
     entrypoint: 'bash'
@@ -18,18 +17,11 @@ steps:
         pip install --require-hashes --no-deps -r athena/requirements.txt
         pip install --require-hashes --no-deps -r athena/requirements-dev.txt
         cd athena && python -m pytest tests/ -n auto --dist loadfile -q
-        # The app's own bytecode, once the tests pass — the one exception
-        # to « no deploy-time build » (CLAUDE.md). App Engine's disk is
-        # read-only, so without it every worker recompiled the source at
-        # every start. checked-hash: Python checks each file against its
-        # source's hash before using it, so a stale one never runs, whatever
-        # the upload does to file times. Same Python 3.13 as the runtime.
+        # Precompile checked-hash bytecode after tests pass (App Engine disk is read-only).
         python -m compileall -q -f --invalidation-mode checked-hash -x '/tests/' .
     timeout: '900s'
 
-  # Step 2a: Stage the default service WITH --no-promote so live traffic stays
-  # on the previous version until portail is also built and staged.
-  # (Single-line args format preserved for tests/test_deployment_inventory.py.)
+  # Step 2a: Stage default service with --no-promote (single-line args format pinned by tests).
   - id: 'stage-default'
     name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
     entrypoint: 'gcloud'
@@ -38,9 +30,7 @@ steps:
     waitFor: ['test-suite']
     timeout: '600s'
 
-  # Step 2b: Stage the « portail » service WITH --no-promote in parallel
-  # with stage-default (DEPLOYMENT.md §8 creates the default service first
-  # on a brand-new project).
+  # Step 2b: Stage portail service with --no-promote in parallel with stage-default.
   - id: 'stage-portail'
     name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
     entrypoint: 'gcloud'
@@ -62,8 +52,7 @@ steps:
     waitFor: ['stage-default', 'stage-portail']
     timeout: '120s'
 
-  # Step 2d: Dispatch rules — runs in parallel with cron and cleanup once
-  # both services are live. ⚠ deploy REPLACES the whole table.
+  # Step 2d: Deploy dispatch rules (replaces entire dispatch table).
   - id: 'deploy-dispatch'
     name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
     entrypoint: 'gcloud'
@@ -71,8 +60,7 @@ steps:
     waitFor: ['promote-traffic']
     timeout: '120s'
 
-  # Step 2e: Cron — runs in parallel with dispatch and cleanup.
-  # ⚠ deploy REPLACES every cron job; cron.yaml is the single complete table.
+  # Step 2e: Deploy cron jobs (replaces entire cron table).
   - id: 'deploy-cron'
     name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
     entrypoint: 'gcloud'

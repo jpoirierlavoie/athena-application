@@ -16,10 +16,7 @@
   <p class="mt-2 text-sm text-gray-600">
     {{ t('conf_intake_body') }}
   </p>
-  {# Ré-entrée (décision 2026-07-27) : tant que le juriste n'a pas traité
-     l'ouverture, une correction reste possible. « J'ai écrit la mauvaise
-     adresse » est le cas le plus fréquent, et le lien est à usage unique —
-     sans ce chemin, la seule issue serait un appel téléphonique. #}
+  {# Ré-entrée possible tant que l'ouverture n'a pas été traitée. #}
   {% if invitation.statut not in ('traitée', 'refusée', 'révoquée') %}
   <a href="{{ url_for('portail.page_ouverture') }}"
      class="mt-4 inline-flex items-center justify-center px-4 py-2 text-sm font-medium text-gray-700 bg-gray-100 rounded-lg hover:bg-gray-200">

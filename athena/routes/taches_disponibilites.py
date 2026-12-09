@@ -1,4 +1,4 @@
-"""Portal availability sync cron handler (Lot 2).
+"""Portal availability sync cron handler.
 
 MACHINE blueprint — no @login_required, CSRF-exempt (main.py), reachable only
 by App Engine cron (``X-Appengine-Cron: true`` stripped from external traffic).

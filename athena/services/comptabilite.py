@@ -1,35 +1,8 @@
-"""Comptabilité — the ONE orchestration of the two registers' writes
-(lot 5a, étape 3).
+"""Shared accounting orchestration for trust and administration registers.
 
-The trust register (``models/trust``) and the administration ledger
-(``models/admin_ledger``) keep every RULE; this module keeps what used to be
-spread across the two web routes, so the web and — from lot 5b — the
-connector run the same path:
-
-* the routing a caller must not get wrong: a fee payment is never an
-  ordinary trust entry (``models/fee_payment``, one transaction), a
-  fee-payment reversal carries its administration recettes with it;
-* the strict reads a money decision stands on — an unreadable invoice or
-  entry REFUSES, it never reads as « absent »;
-* one structured REPORT per operation, instead of a French sentence alone:
-  ``{"ok", "errors", "reason", "warnings", …}`` plus what was written — the
-  entries, the invoice before and after (:func:`invoice_payment_block`),
-  the balances. A web route shows ``errors``; a tool handler emits the rest.
-
-What it deliberately does NOT do: decide a guard. Each refusal it names is
-the model's own (repeated here only where a resolution precedes the model —
-an invoice number, an entry's purpose). It writes nothing itself, logs
-nothing the models do not, and never touches ``dav/`` (neither register is
-DAV-exposed).
-
-Since lot 5b the connector's accounting tools (write tools under
-``athena:write`` since 2026-10-05; until then their own scope) are its third
-caller — through the SAME functions, never a copy — and the
-strict reads they decide on (an entry, a lock floor, the administration
-register) live at the end of this module.
-
-Provenance is the writer's context (``models/provenance``), never an
-argument.
+Routes web callers and the MCP connector through the same composite paths,
+strict money-decision reads, structured operation reports, and ``models/provenance``
+context (neither register is DAV-exposed).
 """
 
 from __future__ import annotations
@@ -124,16 +97,7 @@ class ComptabiliteRefus(Exception):
         self.message = message
 
 
-#: The warnings a successful write can carry — machine code → French text.
-#: ``warning_codes`` are the codes, so a web route can carry them across its
-#: POST → redirect and the page they land on can SAY them
-#: (``routes/trust.entry_detail``): a warning the web dropped was a warning
-#: the lawyer never read (lot 5a review). These generic texts are what a
-#: page shows: a URL never carries a client's name. (A fee payment drawing
-#: one client's funds for an invoice addressed to ANOTHER client used to be
-#: a warning here, « facture_autre_client », shown after the commit — the
-#: fees already out. Decision D21, 2026-09-29, made it a REFUSAL of the
-#: model's transaction, web and connector alike, with no override.)
+#: Post-commit warning codes mapped to generic French text (safe for URL query strings).
 WARNING_MESSAGES = {
     "sans_recette_liee": (
         "Aucune recette au compte d'administration n'était liée à ce "
@@ -306,19 +270,7 @@ def enregistrer_paiement_honoraires(
     data: dict, *, admin_account_id: str, admin_date=None,
     allow_external_ref: bool = False,
 ) -> dict:
-    """A fee payment — trust entry, administration recette, invoice payment,
-    ONE transaction (``models/fee_payment.create_fee_payment``).
-
-    The invoice is resolved STRICTLY first when ``data`` names it by
-    ``invoice_number`` (the web form's select, a number Claude cites).
-    ``allow_external_ref`` — accept a paper invoice's number instead: the
-    web form's path (the lawyer's 2026-07-17 decision), never the
-    connector's (D1). Every other rule is the model's, judged inside the
-    payment's transaction — among them D21 (an invoice addressed to another
-    client of the dossier than the one whose funds leave trust is REFUSED,
-    ``facture_autre_client``, and so is one naming NO client in a dossier
-    of several, ``facture_sans_client``) and D23 (the payee is the lawyer
-    or his firm, :func:`beneficiaires_honoraires`)."""
+    """Create a fee payment (trust entry + admin recette + invoice update) in one transaction."""
     data = dict(data or {})
     invoice = None
     number = (data.pop("invoice_number", "") or "").strip()
@@ -357,74 +309,44 @@ def _empty_fee() -> dict:
 
 
 def beneficiaires_honoraires() -> list[str]:
-    """The payees a fee payment may name (D23, art. 58): the firm, then the
-    lawyer, as the firm profile names them — the model's own list
-    (``models/fee_payment.fee_payees``), for the web form's select and the
-    connector's refusal."""
+    """Permitted fee-payment payees from ``settings/cabinet`` (art. 58)."""
     return fee_payment.fee_payees()
 
 
 def nom_avocat() -> str:
-    """The lawyer's name as the firm profile spells it, "" when it names
-    none — never the firm (``models/fee_payment.lawyer_name``): the
-    pre-fill of the lawyer's drawings and contributions on the
-    administration entry form. Display only."""
+    """Lawyer's display name from ``settings/cabinet`` (display only)."""
     return fee_payment.lawyer_name()
 
 
 def recettes_du_paiement(trust_transaction_id: str) -> list[dict]:
-    """The administration recettes a fee payment wrote with it, in its one
-    transaction (``models/fee_payment``) — the trust detail page's link to
-    them (lot 8 of 2026-11-11). STRICT (``admin_ledger
-    .list_by_trust_transaction``): a failed read raises, which the page
-    answers « indisponible », never « none ». Display only: no write
-    decides on it."""
+    """Strict read of administration recettes linked to *trust_transaction_id*."""
     return al.list_by_trust_transaction(trust_transaction_id)
 
 
 def beneficiaire_honoraires_par_defaut(method: str) -> Optional[str]:
-    """The payee a fee payment takes when none is named: the lawyer on a
-    cheque (art. 58 — « chèque tiré à l'ordre de l'avocat »), the firm on a
-    transfer (``models/fee_payment.default_fee_payee``) — the connector's
-    default and the web form's first choice."""
+    """Default fee-payment payee by payment method (art. 58)."""
     return fee_payment.default_fee_payee(method)
 
 
 def beneficiaire_honoraires(value, payees: Optional[list[str]] = None) -> Optional[str]:
-    """The accepted payee *value* names, as the profile spells it — or
-    ``None`` (``models/fee_payment.match_fee_payee``)."""
+    """Canonical accepted payee matching *value*, or ``None``."""
     return fee_payment.match_fee_payee(value, payees)
 
 
 def message_refus_fideicommis(reason: str) -> str:
-    """The trust model's French message for *reason* — for a caller that
-    repeats one of the model's guards before calling it (the connector),
-    so the two can never word the same refusal differently."""
+    """Trust model's French refusal message for *reason*."""
     return trust._abort_message(reason)
 
 
 def message_refus_administration(reason: str) -> str:
-    """The administration model's French message for *reason* — the twin of
-    :func:`message_refus_fideicommis`, for the same caller (lot 3a: the
-    connector's encaissement repeats the model's « facture_radiee »)."""
+    """Administration model's French refusal message for *reason*."""
     return al._ABORT_MESSAGES.get(reason, "Opération refusée.")
 
 
 def contrepasser_ecriture_fideicommis(
     tx_id: str, reason: str, *, expected_etag: Optional[str] = None,
 ) -> dict:
-    """Reverse a trust entry — a fee payment through its composite (the
-    recettes and their invoices follow in the same transaction), any other
-    entry through the register.
-
-    The original is read STRICTLY to choose the path: an absent entry is
-    refused, an UNREADABLE one too — never « not a fee payment », which
-    used to skip the administration side without a word.
-
-    ``expected_etag`` — the version of the entry the caller decided on (the
-    confirmation page's hidden field, the connector's read), checked inside
-    the reversal's transaction: a stale one refuses (``stale: True``),
-    nothing written. ``None`` asserts nothing."""
+    """Reverse a trust entry (cascading fee payments or advance bridges in one transaction)."""
     try:
         original = trust.get_transaction_strict(tx_id)
     except Exception:
@@ -447,10 +369,6 @@ def contrepasser_ecriture_fideicommis(
                             stale=report.get("reason") == STALE_REASON,
                             **_empty_reversal())
         if not result["admin_reversals"]:
-            # Two different facts (lot 5a review): nothing was ever linked (a
-            # legacy fee payment), or every linked recette was already
-            # reversed. Worded as the first, the second told the lawyer the
-            # operations account had never seen the money.
             codes.append("recettes_deja_contre_passees" if result.get("linked_recettes")
                          else "sans_recette_liee")
         cleared_after = result["client_cleared_after"]
@@ -509,11 +427,7 @@ def _empty_reversal() -> dict:
 
 
 def _negative_cleared(cleared_after: Optional[int]) -> list[str]:
-    """A reversal bypasses the overdraft control (spec §4.3): reversing a
-    cleared deposit whose funds were already disbursed drives the client's
-    cleared balance NEGATIVE — a shortfall the lawyer must cover. Said,
-    never refused (the reversal is the correction the register needs).
-    Returns the warning CODE (``WARNING_MESSAGES`` holds its text)."""
+    """Warn (never refuse) if reversing a cleared receipt drives cleared balance negative."""
     if cleared_after is not None and cleared_after < 0:
         return ["solde_compense_negatif"]
     return []
@@ -659,7 +573,6 @@ def enregistrer_paiement_carte(
     return _report(True, entry=legs[0], card_leg=legs[1] if len(legs) > 1 else None)
 
 
-#: The name the lot's plan gives the card payment (step text « record_card_payment »).
 record_card_payment = enregistrer_paiement_carte
 
 
@@ -762,45 +675,20 @@ def contrepasser_virement_avances(
 reverse_advance_transfer = contrepasser_virement_avances
 
 
-# ── Reads the connector's accounting tools stand on (lot 5b) ───────────────
-#
-# The connector's accounting tools (``mcp/handlers``) read the two
-# registers through THIS module, as they
-# write them through it: one door for the web and the connector. Every read
-# here is STRICT — it raises on a store error — because each one feeds a
-# decision (which account, which lock, which entry): an unreadable register
-# must refuse, never read as « empty » or « unlocked ».
+# Strict read helpers and constants shared with the MCP connector.
 
-#: The registers a tool names — ``trust`` (the fidéicommis, RLRQ c. B-1, r. 5)
-#: and ``admin`` (the operations account and the corporate card).
 REGISTERS: tuple[str, ...] = ("trust", "admin")
 
-#: A report's ``reason`` when the write's outcome is UNKNOWN — its
-#: transaction raised after a commit was attempted, or a re-run found its own
-#: landed entry. The three money models share the code; a caller that holds
-#: an idempotency claim must KEEP it (the write may stand), never release it.
+#: Commit outcome unknown: callers holding an idempotency claim must retain it.
 OUTCOME_UNCERTAIN_REASON: str = trust.OUTCOME_UNCERTAIN_REASON
 
-#: French labels the connector shows beside the stored codes.
 ADMIN_KIND_LABELS: dict = dict(al.KIND_LABELS)
 ADMIN_CATEGORY_LABELS: dict = dict(al.ADMIN_CATEGORY_LABELS)
 TRUST_PURPOSE_LABELS: dict = dict(trust.PURPOSE_LABELS)
-#: The direction each unambiguous trust purpose's name implies — the
-#: model's RULE since D24 (``trust.PURPOSE_DIRECTIONS``, refused as
-#: ``objet_sens_incohérent`` for every caller), which the connector repeats
-#: naming its arguments and the integrity script measures on the history.
 TRUST_PURPOSE_DIRECTIONS: dict = dict(trust.PURPOSE_DIRECTIONS)
-#: The administration ledger's rules for its natures outside the results
-#: (``admin_ledger.NON_RESULT_KINDS``), which the connector repeats naming
-#: its own arguments — the model refuses them for every caller: the
-#: passages an edit may make between kinds, and the kinds that never carry
-#: a dossier (``admin_ledger.NO_DOSSIER_KINDS``: the lawyer's own money and
-#: the TPS/TVQ settlements).
 ADMIN_KIND_MOVES: dict = {k: tuple(v) for k, v in al.KIND_MOVES.items()}
 ADMIN_NON_RESULT_KINDS: tuple = tuple(al.NON_RESULT_KINDS)
 ADMIN_NO_DOSSIER_KINDS: tuple = tuple(al.NO_DOSSIER_KINDS)
-#: The kinds that carry a category and a TPS/TVQ split — a dépense and the
-#: refund of one (``admin_ledger.CATEGORY_KINDS``, 2026-11-08).
 ADMIN_CATEGORY_KINDS: tuple = tuple(al.CATEGORY_KINDS)
 
 
@@ -883,24 +771,13 @@ def solde_reporte_administration(account_id: str, date_from) -> tuple[int, bool]
     return al.opening_ledger_balance(account_id, date_from)
 
 
-# ── Pièces justificatives — the connector's door (2026-11-10) ──────────────
-#
-# The lawyer let Claude attach, REPLACE (the replaced file kept) and read an
-# administration entry's pièce justificative. The model keeps every rule
-# (``admin_ledger.attach_uploaded_receipt``, ``get_receipt_bytes``); the
-# connector reaches them HERE, as it reaches the rest of the ledger. The web
-# keeps its own finalizer (``routes/admin_ledger.api_recu`` →
-# ``admin_ledger.attach_receipt``), whose « Remplacer » deletes.
+# Receipt attachment helpers for the MCP connector (web keeps routes/admin_ledger.api_recu).
 
-#: What a receipt may be, and the refusals' French — the model's own.
 RECEIPT_MIME_TYPES: dict = dict(al.RECEIPT_MIME_TYPES)
 RECEIPT_EXTENSIONS: tuple = tuple(al.RECEIPT_EXTENSIONS)
 MAX_RECEIPT_SIZE: int = al.MAX_RECEIPT_SIZE
 RECEIPT_TYPE_REFUSED_FR: str = al.RECEIPT_TYPE_REFUSED_FR
-#: The path segment every object the connector attaches lands under
-#: (``admin_ledger.receipt_object_name``) — a ticket's own, kept on replace.
 RECEIPT_OBJECTS_SEGMENT: str = al.RECEIPT_OBJECTS_SEGMENT
-#: The outcome codes of :func:`joindre_piece_televersee`.
 RECEIPT_ATTACHED: str = al.RECEIPT_ATTACHED
 RECEIPT_ALREADY: str = al.RECEIPT_ALREADY
 RECEIPT_REFUSED: str = al.RECEIPT_REFUSED

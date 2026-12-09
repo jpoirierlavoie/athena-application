@@ -2,14 +2,7 @@
 {% block title %}{{ 'Modifier le dossier' if dossier and dossier.id else 'Nouveau dossier' }} — Pallas Athena{% endblock %}
 
 {% block content %}
-{# The action taxonomy (20 domaines / 162 actions) as a NON-EXECUTABLE data
-   block — the same pattern base.html uses for the App Check config, and safe
-   under the enforced CSP because a type="application/json" block is never
-   executed, so script-src does not apply and it needs no nonce.
-   Embedded rather than fetched: a raw fetch() carries no X-Firebase-AppCheck
-   header (App Check only gates HX-Request traffic), and the cascade must work
-   on the first paint. Alpine is deferred, so this block is in the DOM before
-   any x-data is evaluated. #}
+{# Action taxonomy JSON (non-executable data block for CSP; embedded so cascade works before fetch/App Check). #}
 <script type="application/json" id="taxonomie-data">{{ taxonomie_payload | tojson }}</script>
 <div class="max-w-2xl mx-auto px-4 py-6"
      x-data="{
@@ -261,8 +254,7 @@
         </template>
       </div>
 
-      {# ONE static avocat search input serves every row (htmx does not
-         process Alpine-cloned nodes); avocat_adverse ranked first. #}
+      {# Single static avocat search input shared across rows (HTMX skips Alpine-cloned nodes). #}
       <div class="relative mb-3" x-show="avocatFor.clients" x-cloak>
         <label class="block text-xs text-gray-500 mb-1">
           Avocat pour <span class="font-medium" x-text="(clients.find(p => p.id === avocatFor.clients) || {}).name"></span>
@@ -434,13 +426,7 @@
     <div class="bg-white rounded-xl border border-gray-200 p-5">
       <h2 class="text-sm font-semibold text-gray-900 mb-4">Dossier judiciaire</h2>
 
-      {# Forum droplist (July 2026, replaces the admin/federal checkbox).
-         « Tribunal de droit commun » = parser active; « Tribunal
-         administratif » / « Cour ou tribunal fédéral » = pick the body, the
-         number is stored verbatim; « Préjudiciaire » = nothing filed yet —
-         only the district is entered, and the server forces the file number
-         to « Préjudiciaire » (normalize_forum) until a real number,
-         analysed by the parser, crushes it. #}
+      {# Forum selector: judicial court runs parser; admin/federal store verbatim; « Préjudiciaire » forces normalize_forum. #}
       <div class="mb-4">
         <label for="forum_type" class="block text-sm text-gray-700 mb-1">Forum</label>
         <select id="forum_type" name="forum_type" x-model="forumType"
@@ -479,14 +465,12 @@
           </select>
         </div>
 
-        {# Court file number — hidden for « Préjudiciaire » (the server forces
-           « Préjudiciaire » into the field so gabarits can cite it). #}
+        {# Court file number — hidden for « Préjudiciaire » (server forces « Préjudiciaire »). #}
         <div x-show="forumType !== 'prejudiciaire'">
           <label for="court_file_number" class="block text-sm text-gray-700 mb-1">
             Numéro de dossier judiciaire
           </label>
-          {# One input for all filed branches; the parser fires only for a
-             judicial court (the other branches store the number verbatim). #}
+          {# Single input for filed branches; parser runs only for judicial courts. #}
           <input type="text"
                  id="court_file_number"
                  name="court_file_number"
@@ -516,9 +500,7 @@
           </p>
         </div>
 
-        {# Auto-populated fields — judicial court only, visible after parsing.
-           Disabled outside that branch so the duplicate district input above
-           is the only one submitted in préjudiciaire mode. #}
+        {# Auto-populated parsed fields (judicial court only; disabled elsewhere so district above submits). #}
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3"
              x-show="forumType === 'judiciaire' && (judicialMetadata.district_judiciaire || judicialMetadata.tribunal)"
              x-cloak>
@@ -559,9 +541,7 @@
         </div>
       </div>
 
-      {# Hidden fields for parsed codes (judicial court branch). When « autre »
-         is chosen the server overrides tribunal/competence and clears these,
-         so their stale values never win. #}
+      {# Hidden parsed codes; server overrides and clears these when « autre » is chosen. #}
       <input type="hidden" name="greffe_number" x-model="judicialMetadata.greffe_number">
       <input type="hidden" name="juridiction_number" x-model="judicialMetadata.juridiction_number">
       <input type="hidden" name="is_administrative_tribunal"
@@ -590,8 +570,7 @@
         </div>
       </div>
 
-      {# Closure date — auto-determined at closure, but editable. Shown only
-         while the dossier is closed/archived (mirrors the model logic). #}
+      {# Closure date — auto-set at closure, editable while closed/archived. #}
       <div class="mb-4"
            x-show="dossierStatus === 'fermé' || dossierStatus === 'archivé'"
            x-cloak>
@@ -668,8 +647,7 @@
       <h2 class="text-sm font-semibold text-gray-900 mb-4">Recours et prescription</h2>
 
       <div class="space-y-4">
-        {# Domaine → Action cascade. The domaine narrows the list; the action
-           is the recourse itself, cited as « Libellé [CODE] ». #}
+        {# Domaine → Action cascade (« Libellé [CODE] »). #}
         <div>
           <label class="block text-sm text-gray-700 mb-1">Domaine</label>
           <select name="domaine" x-model="domaine" x-on:change="onDomaineChange()"
@@ -683,10 +661,7 @@
 
         <div x-show="domaine" x-cloak>
           <label class="block text-sm text-gray-700 mb-1">Action</label>
-          {# Options come from x-for, so the Jinja `selected` idiom cannot be
-             used. x-model alone can apply its value before x-for has rendered
-             the options, which would silently blank a saved action on the edit
-             form — the $nextTick re-application closes that window. #}
+          {# Options come from x-for; $nextTick reapplies saved action after x-for mounts. #}
           <select name="action" x-model="action" x-on:change="onActionChange()"
                   x-init="$nextTick(() => { $el.value = action })"
                   class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
@@ -697,13 +672,7 @@
           </select>
         </div>
 
-        {# Guidance: the § 7 standardized tooltip (taxonomie.tooltip_payload,
-           embedded per action in the form payload). This form block is its
-           ONLY rendering — the detail page deliberately shows just the two
-           fondement fields. Fixed order: Délai · Type(s) · Point de départ ·
-           Avis requis · Réf. délai · Fondement · avertissement. Shown WHILE
-           the droit d'action date below is chosen — that date is the whole
-           ball game. #}
+        {# Action guidance tooltip (taxonomie.tooltip_payload), shown once a droit d'action date is set. #}
         <div x-show="tt" x-cloak
              class="p-3 bg-gray-50 border border-gray-200 rounded-xl text-sm text-gray-700">
           <dl class="space-y-1.5">
@@ -782,10 +751,7 @@
           </div>
           <div>
             <label class="block text-sm text-gray-700 mb-1">Prescription</label>
-            {# x-model so choosing an action can SUGGEST a délai. Options are
-               server-rendered, so the Jinja `selected` idiom is dropped —
-               Alpine drives the value from the seeded prescriptionType (the
-               fee_type select is the precedent). #}
+            {# Server-rendered options driven by Alpine x-model (prescriptionType) for action suggestion. #}
             <select name="prescription_type" x-model="prescriptionType"
                     class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
               {% for key, label in prescription_labels.items() %}
@@ -820,8 +786,7 @@
                    value="{{ dossier.date_avis.strftime('%Y-%m-%d') if dossier and dossier.date_avis and dossier.date_avis.strftime is defined else '' }}"
                    class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
             <p class="text-xs text-gray-400 mt-1">Avis préalable confirmé — saisie manuelle, jamais calculée.</p>
-            {# The action's structured avis (délai, point de départ, sanction)
-               are the suggestion the lawyer confirms by filling the field. #}
+            {# Structured avis acts as a suggestion confirmed by filling this field. #}
             <template x-if="currentAction && currentAction.avis && currentAction.avis.length">
               <div class="text-xs text-gray-500 mt-1">
                 <template x-for="v in currentAction.avis" :key="v.libelle">
@@ -835,10 +800,7 @@
           </div>
           <div>
             <label class="block text-sm text-gray-700 mb-1">Prise d'action</label>
-            {# Acte interruptif posé (art. 2892 C.c.Q.). La remplir TAIT
-               l'alerte de prescription — au tableau de bord, dans la liste et
-               sur la carte ; la vider la réveille. Manuelle, jamais calculée :
-               seul le juriste sait ce qui a été fait et quand. #}
+            {# Acte interruptif manuel (art. 2892 C.c.Q.) : seul contrôle manuel qui tait ou réveille l'alerte. #}
             <input type="date" name="prise_action_date"
                    value="{{ dossier.prise_action_date.strftime('%Y-%m-%d') if dossier and dossier.prise_action_date and dossier.prise_action_date.strftime is defined else '' }}"
                    class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
@@ -846,13 +808,7 @@
           </div>
         </div>
 
-        {# ── Événements de prescription (WP13) ─────────────────────
-           Registre manuel des interruptions/suspensions (C.c.Q.). Le
-           prescription_date BRUT n'est jamais recalculé ; la projection
-           dérivée (statut, date effective) vit dans
-           models.dossier.derive_prescription. Données initiales dans un
-           bloc JSON non exécutable (le motif maison), état Alpine,
-           sérialisé dans un champ caché à la soumission. #}
+        {# ── Événements de prescription ── Registre manuel (prescription_date brut inchangé ; dérivation dans models.dossier.derive_prescription). #}
         <script type="application/json" id="prescription-events-initial">[
           {%- for ev in (dossier.prescription_events if dossier and dossier.prescription_events else []) -%}
           {"id": {{ (ev.id or '') | tojson }},
@@ -910,10 +866,7 @@
 
         <p class="text-xs text-gray-400">La « date pour agir » est calculée automatiquement à partir de la prescription et du droit d'action. Elle reste affichée après une prise d'action, comme trace de l'échéance respectée.</p>
 
-        {# ── Significations (WP14) ──────────────────────────────────
-           Une entrée PAR PARTIE signifiée (les délais des art. 145/147
-           courent par partie). Visible en édition seulement : les options
-           viennent des parties ENREGISTRÉES du dossier. #}
+        {# ── Significations ── Une entrée par partie enregistrée (délais art. 145/147 C.p.c.). #}
         {% if dossier and dossier.id and (dossier.clients or dossier.opposing_parties) %}
         <script type="application/json" id="significations-initial">[
           {%- for sig in (dossier.significations or []) -%}

@@ -1,19 +1,11 @@
-"""Capture post-réunion Microsoft Teams (WebVTT + Copilot) et versement au dossier (Lot 3).
+"""Capture post-réunion Microsoft Teams (WebVTT + Copilot) et versement au dossier.
 
-Orchestration uniquement (principe « One door per rule ») :
-1. Sondage ciblé des réunions Teams terminées (``transcript_status == "en_attente"``) :
-   - Zéro appel Graph lorsqu'aucune réunion confirmée n'est terminée ;
-   - Attente configurable (2 h) après l'apparition d'une transcription lorsque Copilot
-     ``aiInsights`` est disponible, contournable manuellement (« Vérifier maintenant ») ;
-   - Passage propre à ``"aucune"`` après 24 h sans transcription ni résumé ;
-   - Stockage du WebVTT brut dans GCS (``staging/{uid}/transcriptions/{hid}/transcript.vtt``)
-     et des métadonnées/notes Markdown dans ``meeting_transcripts/{hid}``.
-2. Versement idempotent en un clic (« Verser ») ou rejet (« Écarter ») depuis la
-   Réception ou le connecteur MCP :
-   - Création d'une Note Athéna (+ bump CTag DavX5) — les synthèses restent
-     strictement dans Notes ;
-   - Génération et classement de la transcription ``.docx`` dans ``Travaux``
-     (répliquée vers SharePoint de façon asynchrone par ``services.miroir_onedrive``).
+1. Sondage ciblé des réunions terminées (``transcript_status == "en_attente"``) :
+   zéro appel Graph sans réunion terminée, attente de 2 h pour Copilot ``aiInsights``
+   (contournable), passage à ``"aucune"`` après 24 h, staging GCS du WebVTT brut.
+2. Versement idempotent (« Verser ») ou rejet (« Écarter ») : création d'une
+   Note Athéna (+ bump CTag DavX5) — les synthèses restent strictement dans Notes —
+   et classement du ``.docx`` dans ``Travaux`` (répliqué par ``miroir_onedrive``).
 """
 
 from __future__ import annotations
@@ -49,10 +41,6 @@ LECTURE_IMPOSSIBLE = "Lecture des transcriptions en attente impossible — rées
 COPILOT_WAIT_HOURS = 2
 NO_TRANSCRIPT_GIVEUP_HOURS = 24
 _NOTE_CATEGORIES_TRANSCRIPTION = ("consultation", "rencontre")
-_CATEGORY_LABELS = {
-    "consultation": "Consultation",
-    "rencontre": "Rencontre",
-}
 
 
 def _utc_now(now: Optional[datetime] = None) -> datetime:
@@ -493,7 +481,7 @@ def verser_transcription(
     working_tr = tr
     staged_vtt_path = str(tr.get("staged_vtt_path") or "")
 
-    # Étape A : Note Athéna + bump CTag DavX5
+    # Note Athéna + bump CTag DavX5
     note_doc: Optional[dict[str, Any]] = None
     note_id = str(progress.get("note_id") or "")
     if note_id:
@@ -539,7 +527,7 @@ def verser_transcription(
         current_etag = concurrency.etag_of(working_tr)
         progress = dict(working_tr.get("versement") or {})
 
-    # Étape B : Transcription .docx dans Interne (Athéna)
+    # Transcription .docx dans Interne
     transcript_doc_id = str(progress.get("transcript_document_id") or "")
     transcript_docx_bytes: Optional[bytes] = None
     transcript_filename = _safe_docx_filename("Transcription", date_iso, cleaned_title)
@@ -618,14 +606,13 @@ def verser_transcription(
                 return working_tr, save_errs or ["Suivi de versement document impossible."], warnings
             working_tr = saved_tr
             current_etag = concurrency.etag_of(working_tr)
-            progress = dict(working_tr.get("versement") or {})
 
     # Synthèses conservées strictement dans Notes (aucun dépôt direct OneDrive/SharePoint).
     od_note_id = ""
     od_tx_id = ""
     onedrive_statut = "retire"
 
-    # Étape C : Clôture atomique & purge du WebVTT temporaire
+    # Clôture atomique & purge du WebVTT temporaire
     final_tr, final_errs = tr_model.save_versement_progress(
         hearing_id,
         expected_etag=current_etag,

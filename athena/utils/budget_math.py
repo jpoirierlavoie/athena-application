@@ -1,13 +1,7 @@
-"""Budget arithmetic — pure (no Firestore, no Flask).
+"""Pure budget arithmetic (no Firestore, no Flask).
 
-Hoisted from ``models/budget.py`` (audit 2026-08-26): these helpers are
-pure dict/list arithmetic over the Phase-O vocabulary, and
-``utils/budget_pdf.py`` importing them from ``models`` was the tree's only
-utils→models import (a lazy one, forced by ``models/__init__``'s
-``firestore.Client()`` at import). The sanctioned direction is the
-opposite — pure logic lives in ``utils`` and the model RE-EXPORTS (the
-``taxonomie``/``phases`` shape), so every existing
-``models.budget.budget_totals`` import path survives.
+``models/budget.py`` re-exports these helpers so domain ordering from
+``utils/phases`` can be shared without creating a ``utils`` -> ``models`` import.
 """
 
 import math

@@ -1,10 +1,4 @@
-{# Les cartes d'en-tête du journal — extraites pour que le partial des rangées
-   puisse les ré-émettre hors bande : elles vivent HORS de #trust-rows, la
-   seule région qu'un changement de filtre HTMX échange, et un changement de
-   COMPTE laisserait sinon les chiffres de l'ancien compte au-dessus du
-   registre du nouveau (la classe de bogue des liens d'export, 2026-08-11 ;
-   miroir du _header_cards.html d'administration, rétroporté 2026-08-15).
-   Args : header. #}
+{# Journal header cards (re-emitted OOB outside #trust-rows on filter/account changes; args: header). #}
 <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
   <div class="bg-white rounded-xl border border-gray-200 p-4">
     <p class="text-xs text-gray-500">Solde aux livres</p>

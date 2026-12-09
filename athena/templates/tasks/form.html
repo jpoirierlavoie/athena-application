@@ -154,7 +154,7 @@
       </div>
     </div>
 
-    {# Phase du litige (Phase O) — cascading picker, shared partial #}
+    {# Phase du litige — cascading picker, shared partial #}
     {% set phase_value = task.phase if task and task.phase else (phase_default or '') %}
     {% set sous_phase_value = task.sous_phase if task and task.sous_phase else (sous_phase_default or '') %}
     {% set is_edit = task and task.id %}

@@ -1,103 +1,41 @@
-"""The firm's financial statements — lot B (the lawyer's decisions of 2026-11-07).
+"""The firm's financial statements — pure computation and presentation.
 
-PURE: no Firestore, no Flask. ``services/financial_statements`` reads one
-consistent snapshot (one read-only transaction) and hands it here; this
-module is the ONE authority for every figure, label and identity of the
-statements page and of its PDF (``present`` builds the labelled sections
-both render).
+No Firestore or Flask imports. ``services/financial_statements`` reads one
+consistent transactional snapshot and passes it here; this module is the
+single authority for every figure, label, and key rendered on the statements
+page and PDF (:func:`present`).
 
-The rules (the plan of 2026-11-07, « The rules (Lot B) »):
-
-* **Billed basis.** Revenue is the invoices whose status is in
-  ``invoice.REVENUE_STATUSES`` (envoyée, en_retard, payée), in the period of
-  their invoice date, before tax: ``subtotal_fees`` (honoraires) and
-  ``subtotal_expenses`` (débours refacturés). A brouillon is not billed; an
-  annulée invoice counts in NO period, whenever it was voided — the
-  statements are « selon l'état actuel des inscriptions ».
-* **Costs** are the administration dépenses, net of TPS/TVQ, classed by
-  ``admin_ledger.cost_class`` (dossier ⇒ direct; ``VARIABLE_COST_CATEGORIES``
-  ⇒ variable; the rest fixed); a supplier's refund
-  (``admin_ledger.REFUND_KINDS``, 2026-11-08) lowers the class and category
-  of the cost it refunds, and gives its CTI/RTI back. Each class prints its
-  categories in the ledger's order, the members of a group
-  (``admin_ledger.EXPENSE_CATEGORY_GROUPS``) beneath their heading, and no
-  category line that sums to zero in the period — a heading prints whenever
-  one of its members does, even at zero (2026-11-08). « Autres produits »
-  are the « autre recette » entries carrying no trust link, printed as ONE
-  total (the lawyer's decision of 2026-11-08); one that may stand for a fee
-  payment drawn from trust (``fee_payment.manual_recette_candidates``) is
-  listed among the points, never moved.
-* **Clients' advances received here** (``admin_ledger.ADVANCE_KINDS``,
-  2026-11-08) are no revenue: until a virement interne marked « avances »
-  moves them to trust they are owed to the clients — a liability, «
-  Avances de clients à verser au fidéicommis » — and neither they nor that
-  transfer move the net assets.
-* **TPS/TVQ is never revenue nor expense**: the tax of billed invoices is a
-  liability, the CTI/RTI of the dépenses reduce it, a remittance pays it, a
-  refund comes back on it.
-* **Corrections** count against their original's kind and links, sign
-  inverted, on their own day (``admin_ledger.resolve_corrections`` over the
-  whole ledger, before any period slicing).
-* **Trust-linked « autre recette »** — a fee payment drawn from trust before
-  the encaissement path existed, or citing an invoice outside Athéna — is
-  ATTRIBUTED to an Athéna invoice when its trust entry names one: by
-  ``invoice_id``, or by an ``invoice_external_ref`` whose key
-  (``invoice.normalize_reference``) matches exactly ONE invoice of the same
-  dossier, by number or ``legacy_ref`` (« rattachement présumé »); it covers
-  that invoice's provision (``retainer_applied``) first. Otherwise it is no
-  revenue and is listed (« facture absente d'Athéna »); a unique match in
-  ANOTHER dossier is listed apart, never attributed.
-* **Hand-set « payée »**: an invoice whose status is payée while its
-  register payments AND what stands written off fall short counts the
-  shortfall as settled, and is listed — a write-off is never also presumed
-  settled, which would count it twice.
-* **Write-offs** (« radiation », lot 3a of « Factures : retard, radiation,
-  intérêts » — the lawyer's decisions D2 and D3 of 2026-11-11): dated
-  events on the invoice (``write_offs``), never register entries, read
-  through ``invoice.write_off_events`` — the one judge of a well-formed
-  array: a malformed one makes every section that needs the invoices
-  « indisponible », never a skipped event nor a 0. ONE predicate,
-  :func:`_event_counts`: an event counts at a day when its invoice counts
-  there (billed, dated on or before it) and the event is dated on or
-  before it; a period takes the events that START counting in it
-  (:func:`_period_write_offs`) — for the income, the TPS/TVQ table and
-  « Redressements » alike. Since lot 3b (the lawyer's decision 8 of
-  2026-11-12: a price reduction documented to the client by a credit note,
-  booked as a BAD DEBT), revenue stays as billed: each event's amount less
-  the TPS/TVQ it claims is an EXPENSE, « Créances irrécouvrables » (row
-  ``creances_irrecouvrables``, printed when not zero; a fraction not claimed
-  stays inside it), among the OPERATING expenses, with the variable
-  costs (:data:`BAD_DEBT_CLASS`), below the gross margin; the net income
-  is lot 3a's to the cent. The
-  receivables lose the amount, the TPS/TVQ payable the claimed parts
-  (« créances irrécouvrables »); a « contre_passation » counts the same
-  figures with the opposite sign, on its own day. « Redressements » lists
-  each event of the period with its TPS and TVQ — the lawyer's list for the
-  tax return. The rollforward takes no term of its own: a write-off moves
-  the net assets by exactly its effect on net income.
-* **The « Journal des radiations et intérêts »** (lot 3c, the lawyer's
-  decision B of 2026-11-11): DERIVED, it stores nothing.
-  :func:`write_off_journal` lists the events of :func:`_period_write_offs`
-  over the span the statements compute, each closed like a journal entry,
-  so its four totals are, by construction, the period's « Créances
-  irrécouvrables », its two TPS/TVQ bad-debt rows and their sum. Lot 4b
-  adds the interest notices there as memo rows, outside those totals.
-* **Days.** A stored date-only value counts on its UTC calendar day; an
-  instant (``voided_at``, ``created_at``, now) on its Montréal day
-  (Architecture Rule 5). A period never starts before ``BOOKS_START``;
-  nothing is carried in: every balance is computed from the whole history.
-
-The equity rollforward closes BY CONSTRUCTION: every row's effect on the
-net assets is either named (net income, the lawyer's apports and
-prélèvements, internal transfers, receipts for invoices absent from Athéna,
-balances presumed settled, provisions applied and received) or measured as
-a defect (a direction that contradicts the kind, an inexact tax split, a
-card payment whose legs fall in different periods, an invoice whose amount
-due contradicts its totals) — so « écart non expliqué » is zero, and a
-non-zero one is a bug of this module, which a seeded property test hunts.
-
-Unbilled work and the trust funds are memos, never in a total. The
-« points à vérifier » count every data condition a figure rests on.
+Core accounting rules:
+* **Billed basis:** revenue counts ``invoice.REVENUE_STATUSES`` by invoice date
+  pre-tax (``subtotal_fees``, ``subtotal_expenses``); voided invoices count in no
+  period regardless of void date.
+* **Costs:** administration ``dépenses`` net of TPS/TVQ classified via
+  ``admin_ledger.cost_class``; supplier refunds (``admin_ledger.REFUND_KINDS``)
+  reduce their refunded cost class/category and CTI/RTI; « Autres produits »
+  sums unlinked « autre recette » rows as one total (possible fee-payment
+  matches via ``fee_payment.manual_recette_candidates`` surface as points).
+* **Client advances received in administration** (``admin_ledger.ADVANCE_KINDS``)
+  sit as a liability until transferred to trust via an advances virement.
+* **TPS/TVQ:** billed tax is a liability reduced by CTI/RTI and write-off
+  claims, settled by remittances and refunds.
+* **Corrections:** resolved over the full ledger via
+  ``admin_ledger.resolve_corrections`` at inverse sign on their own day.
+* **Trust-linked « autre recette »:** attributed by ``invoice_id`` or unique
+  same-dossier ``invoice_external_ref`` match (covering ``retainer_applied``
+  first); unmatched or cross-dossier items surface in points.
+* **Hand-set « payée »:** shortfall beyond register payments and write-offs
+  counts as settled and surfaces as a point.
+* **Write-offs (« radiations ») & interest notices:** invoice arrays validated
+  via ``invoice.write_off_events`` (malformed arrays fail closed as
+  unavailable); :func:`_event_counts` governs all periods/balance sheets.
+  Revenue stays as billed; write-offs net of claimed TPS/TVQ expense as
+  operating variable cost « Créances irrécouvrables » (:data:`BAD_DEBT_CLASS`),
+  while receivables and TPS/TVQ payable adjust accordingly.
+  :func:`write_off_journal` derives the « Journal des radiations et intérêts »
+  directly from the same events.
+* **Days:** date-only values use their UTC calendar day; instants use Montréal
+  days (Rule 5). Everything computes from ``BOOKS_START`` with zero carry-in so
+  the equity rollforward closes by construction.
 """
 
 from __future__ import annotations
@@ -114,8 +52,7 @@ from tz import to_mtl
 from utils import periods
 from utils.format_fr import format_date_fr
 
-#: The day the books start (the lawyer's decision, 2026-11-07): no period
-#: may start earlier, and no opening balance is carried in.
+#: Earliest valid financial-statement period start date (no opening balance carried in).
 BOOKS_START = date(2025, 1, 1)
 
 #: The collections a snapshot holds, in reading order, with their French
@@ -176,11 +113,7 @@ CASH_FLOW_LINE_LABELS = {
     "avances_versees": "Avances versées au fidéicommis",
 }
 
-#: What each administration entry type does in these statements, in one
-#: sentence (« Aux états financiers : … ») — the « Types d'écritures » page
-#: prints it (lot 7 of 2026-11-11), for the lawyer's accountant to review.
-#: Restated from this module's rules (its docstring); one per kind of
-#: ``admin_ledger.VALID_KINDS``, pinned by tests/test_types_ecritures.py.
+#: Accounting impact summary per ``admin_ledger.VALID_KINDS`` for « Types d'écritures ».
 KIND_STATEMENT_SENTENCES = {
     "encaissement_facture": (
         "règle la facture : le revenu a été compté à la date de la facture "
@@ -275,9 +208,6 @@ class Snapshot:
         return value
 
 
-# ── Values and days ─────────────────────────────────────────────────────────
-
-
 def _cents(doc: dict, key: str) -> int:
     """An integer amount in cents: absent or None reads 0 (legacy documents
     lack later keys); anything else but an int — a bool, a float, a string —
@@ -310,9 +240,6 @@ def _mtl_day(value) -> Optional[date]:
 
 def _within(day: Optional[date], start: date, end: date) -> bool:
     return day is not None and start <= day <= end
-
-
-# ── The administration ledger ───────────────────────────────────────────────
 
 
 @dataclass
@@ -393,23 +320,12 @@ def _tax_credits(row: dict) -> tuple:
     return factor * _cents(row, "gst_amount"), factor * _cents(row, "qst_amount")
 
 
-# ── Invoices ────────────────────────────────────────────────────────────────
-
-
-#: How each write-off kind counts — the model's vocabulary
-#: (``invoice.WRITE_OFF_KINDS``: a radiation, then the contre_passation that
-#: cancels one), in its order; pinned by a test.
+#: Signs for write-off and interest-charge event types matching invoice model vocabularies.
 WRITE_OFF_SIGNS = dict(zip(invoice_model.WRITE_OFF_KINDS, (1, -1)))
 INTEREST_SIGNS = dict(zip(invoice_model.INTEREST_EVENT_KINDS, (1, -1)))
 
-#: The cost class (``admin_ledger.COST_CLASSES``) of the bad debts, the
-#: expense « Créances irrécouvrables » (lot 3b): an OPERATING expense, as
-#: conventional reporting presents a bad debt (the lawyer's decision of
-#: 2026-11-12) — a cost of collecting, not of doing the work, so below the
-#: gross margin; among the VARIABLE costs, since it moves with what is
-#: billed (« Frais fixes » are rent and subscriptions). The net income is
-#: what lot 3a computed when it took them off revenue; the gross margin no
-#: longer carries them.
+#: Operating variable cost class for « Créances irrécouvrables » (collection
+#: cost below gross margin, varying with billed volume).
 BAD_DEBT_CLASS = "variable"
 
 
@@ -525,12 +441,10 @@ def _billed_by(inv: Optional[dict], day: date) -> bool:
 
 
 def _event_counts(inv: dict, event: _WriteOff, day: Optional[date]) -> bool:
-    """THE predicate of the write-offs (lot 3a): *event* counts at *day*
-    when its invoice counts there (:func:`_billed_by`) and the event itself
-    is dated on or before *day*; *day* None is all time — the invoice
-    billed, whatever the dates. The positions, the presumed-settled
-    shortfall and every period's slice (:func:`_period_write_offs`) read
-    it, so no figure can count an event another leaves out."""
+    """True when *event* counts at *day* (invoice billed and event dated <= *day*).
+
+    Shared across positions, presumed-settled shortfalls, and period slices.
+    """
     if day is None:
         return _counted(inv)
     return _billed_by(inv, day) and event.day <= day
@@ -591,8 +505,6 @@ def _number(inv: dict) -> str:
     return str(inv.get("invoice_number") or inv.get("id") or "?")
 
 
-# ── Attribution of trust-linked « autre recette » ───────────────────────────
-
 ATTRIBUTED = "rattachee"
 ABSENT = "absente"
 OTHER_DOSSIER = "autre_dossier"
@@ -646,9 +558,6 @@ def _is_attributed(attribution: dict, row: dict) -> bool:
     return attribution.get(row["id"], (ABSENT, None))[0] == ATTRIBUTED
 
 
-# ── Positions at a day ──────────────────────────────────────────────────────
-
-
 @dataclass
 class _Payment:
     invoice_id: Optional[str]
@@ -660,12 +569,7 @@ class _Payment:
 
 @dataclass
 class _World:
-    """Everything a position at a day is computed from.
-
-    ``payments`` is a tuple, indexed once by (invoice, source): a position
-    asks each invoice's receipts, and a scan of every payment per question
-    grew with invoices × payments (2026-11-11). The tuple keeps the index
-    whole — nothing can append a payment it would miss."""
+    """Snapshot index at a day (``payments`` stays a tuple matching the index)."""
 
     admin: _Admin
     invoices: _Invoices
@@ -830,9 +734,6 @@ def _position(world: _World, day: date) -> Position:
                     advances)
 
 
-# ── The statements ──────────────────────────────────────────────────────────
-
-
 @dataclass
 class Statements:
     period: periods.Period
@@ -901,10 +802,7 @@ def _income(admin: _Admin, invoices: _Invoices, start: date, end: date,
             bucket[category] = bucket.get(category, 0) + _cost(r)
     other.sort(key=lambda r: (r["_day"], r.get("id") or ""))
     other_total = sum(_signed(r) for r in other)
-    # The period's bad debts (lot 3a's write-offs, an expense since lot 3b):
-    # each one's amount less the TPS/TVQ it claims — a fraction not claimed
-    # stays in the bad debt; a contre-passation gives it back. Revenue stays
-    # as billed.
+    # Bad debts: write-off amount less claimed TPS/TVQ (revenue stays as billed).
     bad_debts = sum(e.sign * (e.amount - e.gst - e.qst)
                     for _inv, e in _period_write_offs(invoices, start, end))
     interest_charges = sum(e.sign * e.amount
@@ -1003,9 +901,8 @@ def _rollforward(world: _World, start: date, end: date, income: dict,
                 defect_ids["invoice"].append(iid)
     received = closing.provisions - opening.provisions
     total = sum(defects.values())
-    # No term for the write-offs (lot 3a): each moves the receivables by its
-    # amount and the TPS/TVQ payable by its claimed parts — the net assets by
-    # exactly the write-down it takes off the net income.
+    # Write-offs move receivables and TPS/TVQ payable by the net income amount,
+    # leaving no extra rollforward term.
     expected = (opening.net + income["net_income"] + terms["apports"]
                 - terms["prelevements"] + terms["virements"]
                 + terms["factures_absentes"] - settled - applied + received + total)
@@ -1048,8 +945,7 @@ def _taxes(admin: _Admin, invoices: _Invoices, start: date, end: date,
             remitted += _signed(r)
         elif kind == "remboursement_tps_tvq":
             refunded += _signed(r)
-    # The TPS/TVQ the period's write-offs claim (lot 3a) — the relief
-    # _position takes off the payable, on the same predicate.
+    # TPS/TVQ claimed on period write-offs matches the payable relief in _position.
     bad_gst = bad_qst = 0
     for _inv, e in _period_write_offs(invoices, start, end):
         bad_gst += e.sign * e.gst
@@ -1084,8 +980,7 @@ def _adjustments(invoices: _Invoices, start: date, end: date) -> dict:
     return {"voided": sorted(voided, key=order), "late": sorted(late, key=order),
             "late_imported": sorted(late_imported, key=order),
             "undated_voids": undated_voids,
-            # Every write-off event of the period (lot 3a), a contre-passation
-            # on its own row: the lawyer's list for the tax return.
+            # Each write-off/reversal event of the period for tax reporting.
             "write_offs": _period_write_offs(invoices, start, end)}
 
 
@@ -1153,9 +1048,6 @@ def _lock_floors(snapshot: Snapshot) -> dict:
         if day is not None and (current is None or day > current):
             floors[rec["account_id"]] = day
     return floors
-
-
-# ── Points à vérifier ───────────────────────────────────────────────────────
 
 
 def _point(points: list, key: str, label: str, ids: list, *,
@@ -1305,8 +1197,7 @@ def _points(st: Statements, world: Optional[_World], admin: Optional[_Admin],
                "d'un client, à inscrire en « Avance d'honoraires » ?",
                [r["id"] for r in maybe], amount=sum(r["_amount"] for r in maybe),
                refs=[_ref(r) for r in maybe])
-        # « Autres produits » print as one total (2026-11-08): the ones that
-        # may be the recette of a fee payment drawn from trust are named here.
+        # « Autres produits » with trust-linked fee-payment candidates surfaced here.
         income = st.sections.get("resultats")
         if income is not None:
             marks = income["marks"]
@@ -1363,9 +1254,6 @@ def _points(st: Statements, world: Optional[_World], admin: Optional[_Admin],
             _point(points, f"ecart_{key}", label, ids,
                    contribution=roll["defects"][key], refs=refs)
     return points
-
-
-# ── Assembly ────────────────────────────────────────────────────────────────
 
 
 def compute(snapshot: Snapshot, period: periods.Period, *, today: date,
@@ -1459,9 +1347,6 @@ def pdf_refusal(st: Statements) -> str:
     return ""
 
 
-# ── Presentation: the labelled sections the page and the PDF render ─────────
-
-
 def _row(label: str, *values, key: str, level: int = 0, style: str = "line",
          note: str = "") -> dict:
     """One labelled row. *key* is its stable identity within its section —
@@ -1511,8 +1396,7 @@ def _cost_rows(cls: str, costs: dict) -> list:
 
 
 def _present_income(data: dict) -> dict:
-    # « Autres produits » print as one total (the lawyer's decision of
-    # 2026-11-08); the ones that may be a fee payment's recette are a point.
+    # « Autres produits » print as one total (fee-payment matches surface as points).
     rows = [_row("Produits", None, key="produits", style="heading"),
             _row("Honoraires facturés", data["fees"], key="honoraires", level=1),
             _row("Débours refacturés", data["billed_expenses"],
@@ -1524,8 +1408,7 @@ def _present_income(data: dict) -> dict:
     notes = ["Base facturée : factures envoyées, en retard ou payées, à la date de "
              "la facture, avant taxes. Coûts nets de TPS/TVQ."]
     if data["bad_debts"]:
-        # Printed when not zero (lot 3b): a period without a write-off shows
-        # the rows it always showed.
+        # Printed only when non-zero.
         notes.append("Créances irrécouvrables : les soldes radiés (une note de "
                      "crédit chacun) à la date de la radiation, moins la "
                      "TPS/TVQ réclamée — une part non réclamée y reste ; une "
@@ -1656,8 +1539,7 @@ def _present_taxes(data: dict) -> dict:
             _row("CTI — TPS payée sur les dépenses", -data["cti"], key="cti", level=1),
             _row("RTI — TVQ payée sur les dépenses", -data["rti"], key="rti", level=1)]
     if data["bad_debt_gst"] or data["bad_debt_qst"]:
-        # The pair prints when either is not zero (lot 3a): a period whose
-        # write-offs claim nothing shows the rows it always showed.
+        # Printed only when either tax claim is non-zero.
         rows += [_row("TPS des créances irrécouvrables (radiations de la période)",
                       -data["bad_debt_gst"], key="tps_creances_irrecouvrables", level=1),
                  _row("TVQ des créances irrécouvrables (radiations de la période)",
@@ -1691,8 +1573,7 @@ def _present_adjustments(data: dict) -> dict:
                                  _cents(inv, "gst_amount"), _cents(inv, "qst_amount"),
                                  key=f"facture:{inv.get('id')}", level=1))
     if data["write_offs"]:
-        # Lot 3a: each event of the period, with the TPS and the TVQ it
-        # claims; a contre-passation is its own row and gives them back.
+        # Period write-off/reversal events with claimed TPS and TVQ.
         rows.append(_row("Radiations de comptes clients pendant la période — la TPS "
                          "et la TVQ réclamées (en négatif : une radiation annulée)",
                          None, None, key="groupe:radiations", style="heading"))
@@ -1847,7 +1728,7 @@ def present(st: Statements) -> dict:
     }
 
 
-# ── The « Journal des radiations et intérêts » (lot 3c) ─────────────────────
+# Journal des radiations et intérêts
 
 
 #: The journal's columns, in their order — ``(key, label, side)``: the side
@@ -1882,7 +1763,7 @@ JOURNAL_TOTALS_SENTENCE = (
     "Les totaux de la période sont ceux des états financiers : les "
     "« Créances irrécouvrables » de l'état des résultats, et la TPS et la "
     "TVQ des créances irrécouvrables du tableau de la TPS/TVQ.")
-#: How the interest notices are recorded (lot 4a).
+#: Accounting summary sentence for interest notices.
 JOURNAL_INTEREST_SENTENCE = (
     "Les avis d'intérêts (exonérés de TPS et de TVQ) portent le montant au débit "
     "des comptes clients et au crédit des intérêts sur comptes en souffrance ; "
@@ -1908,7 +1789,7 @@ INTEREST_JOURNAL_MONEY_KEYS = tuple(
 
 @dataclass(frozen=True)
 class InterestJournalEntry:
-    """One row of the interest-notices section of the journal (lot 4a)."""
+    """One row of the interest-notices section of the journal."""
 
     invoice_id: str
     invoice_number: str
@@ -1984,25 +1865,13 @@ class WriteOffJournal:
 
 def write_off_journal(snapshot: Snapshot, period: periods.Period, *,
                       today: date) -> WriteOffJournal:
-    """The « Journal des radiations et intérêts » of *period* (lot 3c, the
-    lawyer's decision B of 2026-11-11) — DERIVED from the invoices'
-    write-off events; it stores nothing.
+    """Derive the « Journal des radiations et intérêts » of *period* from invoice events.
 
-    Its rows are :func:`_period_write_offs` over the span :func:`compute`
-    takes — ``period.start`` to ``periods.as_of`` (*today*, Montréal's,
-    while the period is in progress) —, the one slice of the income's
-    « Créances irrécouvrables », the TPS/TVQ table's bad-debt rows and
-    « Redressements ». So its totals are, by construction, the statements'
-    figures of the period: ``bad_debt`` the income's ``bad_debts``, ``gst``
-    and ``qst`` the TPS/TVQ table's ``bad_debt_gst`` and ``bad_debt_qst``,
-    ``receivables`` their sum — what the receivables lose. The invoices are
-    read through :func:`_invoices`, as the statements read them: a failed
-    or truncated read, or one unreadable amount or write-off array, makes
-    the journal ``unavailable``.
-
-    Overdue interest notices (``avis_interets`` / ``contre_passation``) are
-    surfaced in ``interest_entries`` and netted in ``interest_total`` (and in
-    ``results_statement`` / ``receivables``)."""
+    Reads the same :func:`_period_write_offs` slice over ``period.start`` to
+    ``periods.as_of(period, today)`` so totals equal the income/tax statements.
+    Marks the journal ``unavailable`` on failed/truncated/malformed invoice reads.
+    Surfaces overdue interest notices in ``interest_entries`` and ``interest_total``.
+    """
     as_of = periods.as_of(period, today)
     journal = WriteOffJournal(period=period, as_of=as_of,
                               in_progress=periods.in_progress(period, today))

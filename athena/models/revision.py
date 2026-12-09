@@ -1,89 +1,20 @@
 """Write-once revision snapshots: replaced prose is never lost.
 
-Plan rule 4 (« History »). When a write REPLACES a prose value — a note's
-content, a bloc of the théorie de la cause, a full rewrite — the value it
-replaces is first snapshotted into ``{parent_collection}/{parent_id}/
-revisions/{uuid4}``. Nothing in the application could undo a replaced note
-until this module: the full-document ``set()`` models overwrite, and the
-previous text was gone.
+Whenever prose is replaced (a note body or théorie de la cause rewrite/bloc)
+or a « Théorie de la cause » note is deleted, the prior full content is
+snapshotted into ``{parent_collection}/{parent_id}/revisions/{uuid4}``.
+Revisions are retained even when the parent note is deleted (matching
+``documents/{id}/analyses``).
 
-Its callers live in ``models/note.py``: ``update_note``, which snapshots
-the content it replaces on EVERY path — the web form, the DAV PUT from the
-phone, the connector's ``append_to_note``, ``update_note`` and
-``edit_analyse`` (D17, 2026-09-27; until then only the connector's tools
-asked, through ``revision=``, which now merely names the field) — and
-``delete_note``, which snapshots the « Théorie de la cause » before
-deleting it (lot 1a, step L3). The module shipped inert in lot 0a so that
-its doctrine was pinned before its first caller.
-
-A note revision always holds the note's WHOLE previous content, whatever
-``field`` names: ``field`` says what the write replaced (one bloc, the
-whole text), and a restore then needs nothing but the snapshot.
-
-How a revision is written — and why this module writes NOTHING itself
----------------------------------------------------------------------
-:func:`build_revision` returns a ``(reference, data)`` pair and stops. The
-caller stages it inside ITS transaction or batch, next to the replacement
-it records — ``models.concurrency.commit_document(extra_sets=[…])`` is the
-intended path, and on its guarded branch the snapshot and the replacement
-commit together or not at all. A revision written on its own could land
-while the replacement it describes is refused (a stale etag): the history
-would then record a change that never happened. Staying out of the write
-path is what makes that impossible here, and ``tests/test_revision.py``
-pins it by sweeping this module for any write call.
-
-Only the GUARDED branch is atomic: with ``expected_etag=None``,
-``commit_document`` keeps the legacy order and writes its ``extra_sets``
-first, one by one, then the document — a replacement failing there would
-leave its revision behind. So a revision always travels on the guarded
-branch: ``update_note`` guards on the caller's etag, or — for a caller that
-named none (a DAV PUT, a page older than its etag field) — on the etag it
-has just read, re-reading if a write beats it there. ``tests/test_revision.py``
-refuses any caller that builds a revision without committing it through
-``commit_document`` — or, for the snapshot a DELETE leaves,
-``commit_delete`` — with a non-None ``expected_etag``.
-
-The shape — a documented exception to Architecture Rule 7
----------------------------------------------------------
-``created_at`` only: no ``updated_at``, no ``etag``. A revision is
-WRITE-ONCE, like the ``documents/{id}/analyses`` journal it generalizes
-(``models/document.py``): no verb of this module updates or deletes one,
-and a source sweep keeps it that way. Rule 6 holds — the ids are UUIDv4.
-``previous_etag``/``new_etag`` are DATA (the version replaced, the version
-written), not this document's own concurrency token, so the provenance
-sweep (``tests/test_provenance.py``, which matches the literal key
-``etag``) correctly ignores them.
-
-``via``/``tool`` come from ``models.provenance`` — the path writing now and,
-under the connector, the tool — so the history can say that a replacement
-was Claude's without trusting any caller to declare it.
-
-When the NOTE is deleted — the decision lot 1 had to take
----------------------------------------------------------
-Its revisions are KEPT (lot 1a, step L3). Firestore
-does not cascade subcollections, so a revision outlives its parent, and
-nothing in the application removes one — the ``documents/{id}/analyses``
-journal doctrine. The « Théorie de la cause » goes further: its deletion
-itself leaves a snapshot (field :data:`DELETE_FIELD`, ``new_etag`` empty —
-no version follows a delete), committed in the same transaction as the
-delete. A revision carries the full prior text, which is privileged: that
-is the price of « nothing replaced is lost », and it is why the sweep in
-``tests/test_revision.py`` still refuses any other module that reaches
-this subcollection by name, and any blind cascade (``recursive_delete``,
-a ``collections()`` walk) — a purge can only arrive as a new, deliberate
-decision.
-
-Reads
------
-:func:`list_revisions` fails OPEN (it serves a history display, never a
-guard) and orders on ``created_at`` alone — the automatic single-field
-index of the subcollection, no composite index. By default it PROJECTS the
-snapshot text away: a listing shows when, by which path and how long; the
-text of one revision is :func:`get_revision`'s job, which RAISES on a read
-failure, because a restore must work from the truth or not at all.
-:func:`count_revisions` is one ``COUNT`` aggregation (no document read, no
-index) for the note page's « Versions précédentes : N » line, failing open
-to ``None`` — never to a ``0`` that would claim nothing was kept.
+:func:`build_revision` builds ``(reference, data)`` without writing; callers
+must commit it atomically alongside the guarded write via
+``models.concurrency.commit_document`` / ``commit_delete`` with a non-None
+``expected_etag``. Documented Rule 7 exception: ``created_at`` only (append-only,
+no ``etag``/``updated_at``; ``previous_etag``/``new_etag`` are payload data).
+Provenance fields come from ``models.provenance``; :func:`list_revisions` fails
+open (single-field ``created_at`` index, projection omits text), while
+:func:`get_revision` raises on read failure and :func:`count_revisions` fails
+open to ``None``.
 """
 
 from __future__ import annotations
@@ -97,17 +28,10 @@ from utils.logging_setup import log_unexpected
 
 SUBCOLLECTION = "revisions"
 
-# A Firestore document is capped at 1 MiB. At the UTF-8 worst case of four
-# bytes a character, 250 000 characters is 1 000 000 bytes — the rest of
-# the record fits in the remaining ~48 KiB. Note content is capped at
-# 100 000 characters (``models/note.CONTENT_MAX_LENGTH``), so a real note
-# never comes near; the cap exists so an oversized snapshot is REFUSED
-# before it is staged, rather than failing the whole commit it travels in.
+# Ceiling under Firestore's 1 MiB limit so oversized snapshots fail before commit.
 MAX_SNAPSHOT_CHARS = 250_000
 
-# The parents a revision may hang under. Closed on purpose: a typo here
-# would file privileged prose under a collection nothing ever reads. A
-# later lot adds its collection in the same commit as its first caller.
+# Closed parent allowlist so privileged prose is never stored under an unread path.
 VALID_PARENT_COLLECTIONS: tuple[str, ...] = ("notes",)
 
 # What was replaced. ``content`` — a note's whole body; ``content:rewrite``

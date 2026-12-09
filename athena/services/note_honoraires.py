@@ -1,92 +1,11 @@
-"""The note d'honoraires — ONE generation, for the web and the connector.
+"""Note d'honoraires generation shared by web and MCP connector.
 
-Hoisted out of ``routes/invoices.invoice_note_docx`` (lot 3a, step 2) so
-that the « Note d'honoraires (Word) » button and the connector's future
-generation tool (lot 3b) cannot print an invoice two ways. The route became
-a request adapter: it calls :func:`generer_note_honoraires` and turns a
-:class:`NoteRefusee` into its fragment. The pure pieces stay where they
-were — ``utils/invoice_docx.build_invoice_context`` (the invoice → fill
-context), the fill engine — and the save is ``services.gabarits.
-save_generated``, the ONE uploader of every generated .docx.
-
-The pipeline, in order — every refusal raises :class:`NoteRefusee` BEFORE
-anything is written, and logs its ``generation_failed`` line here, so both
-surfaces log identically:
-
-1. the invoice and its line items through the STRICT reader
-   (``get_invoice_with_items_strict``): a read failure refuses
-   (``invoice_unreadable``) — the route used the fail-open reader, whose
-   swallowed line-item failure printed the stored totals over EMPTY tables,
-   a client-facing document that looked complete;
-2. an ``annulée`` invoice is refused (``invoice_voided``);
-3. line items absent under a non-zero subtotal refuse
-   (``line_items_unreadable`` — ``models.invoice.line_items_missing``, the
-   void's own rule: one rule for the web and the connector);
-4. the template the lawyer DESIGNATED (``get_active_template
-   ("note_honoraires")`` — never « the most recent », D11): none designated
-   (``no_note_template``) and an unreadable store (``template_read_failed``)
-   are two different answers;
-5. the fill context — the dossier through the STRICT reader (a read
-   failure refuses, ``dossier_unreadable``: the fail-open ``get_dossier``
-   turned a blip into ``None``, and the note was filed with « [CHAMP
-   MANQUANT : …] » in every dossier field while the call reported success
-   — review of lot 3a, step 2), the client as before (a client gone falls
-   back to the invoice's frozen billing snapshot), the payments when the
-   template PRINTS them (``utils/invoice_docx.prints_payments``, 2026-11-08:
-   the encaissements imputed on the invoice through the STRICT reader
-   ``models/admin_ledger.list_invoice_receipts_strict`` — a read failure
-   refuses, ``payments_unreadable``: « no payment » on a client document
-   must never be a blip —, and the standing ones refused when they do not
-   explain its payment state, ``models.invoice.payments_print_defect``:
-   ``payments_mismatch``, ``paid_by_hand``; since lot 3a, its STANDING
-   write-offs too, ``models.invoice.standing_write_offs`` — one « Note de
-   crédit <n°> » row each since lot 3b, a forgiveness shown to the client
-   (the lawyer's decision D2 of 2026-11-11, refined by his decision 8:
-   a price reduction its credit note documents; never a refusal): the
-   printed balance reaches
-   zero, and a cancelled write-off prints neither row; a template without a
-   payment field reads nothing, and keeps the context and fingerprint it
-   always had), the client's trust balance when the template prints it
-   (``utils/invoice_docx.prints_trust_balance``: the book balance the
-   dossier just read strictly carries for the client whose funds stand
-   against the invoice, ``models.trust.invoice_trust_client`` — refused,
-   ``trust_balance_unavailable``, when none can be named) —, the values,
-   and their FINGERPRINT (:func:`fill_fingerprint` — the template's id and
-   version plus a SHA-256 of everything the fill prints);
-6. unless *regenerate*: a note already generated from THIS invoice with the
-   SAME fingerprint is returned instead of a duplicate (``reused=True``,
-   nothing written, no log line — the connector's own ``mcp_write`` says
-   what its call did). The lookup is strict (``find_generated_for_invoice``
-   raises): « none found » on a transient error would file a duplicate, so
-   it refuses (``generated_lookup_failed``);
-7. the bytes of the file THIS template record names
-   (``template_file_bytes`` — never a re-read that could print version N+1
-   under the name of N), then the fill (``template.fill`` span);
-8. the Storage uid — obtained only now, so nothing is written for a
-   request that could not file the note — through *resolve_uid*
-   (``storage_identity.owner_uid`` by default: a caller with no browser
-   session; the web passes ``request_uid``), and the save into the
-   dossier's « Factures » system folder (« Mandat › Factures », role
-   ``factures`` — created with « Mandat » on first use), by its ROLE, the
-   document carrying ``source_invoice_id`` + ``generation_fingerprint``. A
-   failure to obtain it REFUSES (``factures_unavailable``), never a save at
-   the dossier root. The note keeps its « … Projet … » name and its
-   « correspondance » category: only its folder moved, with the default
-   folder tree (until then it went to « Projets », beside the gabarits).
-   A REUSED note (step 6) stays wherever it is filed — the lookup never
-   looks at folders, so a note filed in « Projets » before the tree is
-   still found, and returned, not refiled.
-
-The web passes ``regenerate=True``: its button has always filed a new note
-on every click, and keeps doing so (the note it files is fingerprinted, so
-the connector finds it). Never reads ``flask.session`` — a sweep pins it.
-
-Declared exception to « every refusal … BEFORE anything is written » (the
-« incertain » lot, 2026-11-06): ``save_uncertain`` — the save of step 8
-RAISED and its record could not be read back, so the note MAY be filed.
-Its sentence (:data:`SAVE_UNCERTAIN`) sends the lawyer to « Mandat ›
-Factures » before another click, the web keeping its every-click rule; the
-connector keeps its idempotency claim and words its own.
+Strict-reads the invoice, line items, dossier, designated active template, and
+(when printed) standing payments/write-offs; computes a content fingerprint for
+reuse when ``regenerate=False``; fills the ``.docx`` and files it in
+``Mandat › Factures`` (role ``factures``, never dossier root). Never reads
+``flask.session``; raises :class:`NoteRefusee` (``save_uncertain`` when the
+write outcome could not be verified on re-read).
 """
 
 from __future__ import annotations
@@ -150,7 +69,6 @@ from utils.tracing_setup import add_attributes, span
 
 NOTE_KIND = "note_honoraires"
 
-# French messages — the route's own wording, kept VERBATIM where it existed.
 INVOICE_NOT_FOUND = "Facture introuvable."
 INVOICE_UNREADABLE = (
     "La facture ou ses lignes n'ont pas pu être lues — lecture impossible. "
@@ -211,17 +129,12 @@ TRUST_BALANCE_UNAVAILABLE = (
 TEMPLATE_INVALID = "Le gabarit est invalide et n'a pas pu être rempli."
 FILL_ERROR = "Erreur lors de la génération. Veuillez réessayer."
 SAVE_FAILED = "Erreur lors de l'enregistrement."
-# Where the note is filed, as the browser shows it (« Mandat › Factures »),
-# from the folder registry — never a name written here.
 _FACTURES_PATH = " › ".join(
     SYSTEM_FOLDER_NAMES[role]
     for role in (SYSTEM_FOLDER_PARENTS[SYSTEM_ROLE_FACTURES],
                  SYSTEM_ROLE_FACTURES)
     if role
 )
-# ``save_uncertain`` — the one refusal that does NOT say nothing was
-# written: the note MAY be filed (module docstring). The web button files a
-# new note on every click, so the sentence sends the lawyer to look first.
 SAVE_UNCERTAIN = (
     "L'enregistrement de la note d'honoraires n'a pas pu être confirmé : "
     "elle a peut-être été versée au dossier. Vérifiez « "
@@ -231,14 +144,7 @@ SAVE_UNCERTAIN = (
 
 
 class NoteRefusee(Exception):
-    """A note d'honoraires — or, since lot 3d, a credit note
-    (``services.note_credit``) — that must not be generated: nothing was
-    written, except under ``save_uncertain``, whose note MAY be filed
-    (module docstring: its sentence never invites a blind retry).
-
-    ``reason`` is machine-stable (the ``generation_failed`` vocabulary of
-    OBSERVABILITY.md); ``message`` is French and never quotes a value.
-    """
+    """Refusal raised before generation (or ``save_uncertain`` when outcome is unknown)."""
 
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
@@ -248,34 +154,23 @@ class NoteRefusee(Exception):
 
 @dataclass
 class NoteGeneree:
-    """A note d'honoraires — or a credit note (lot 3d,
-    ``services.note_credit``) — the call produced, or found already filed."""
+    """Generated (or reused) note d'honoraires or credit note result."""
 
     document: dict
     template: dict
     fingerprint: str
     reused: bool = False
     counts: dict = field(default_factory=dict)
-    #: The invoice printed, as read (lot 3b: the connector names it).
     invoice: dict = field(default_factory=dict)
-    #: The folder the note landed in — « Mandat › Factures » (role
-    #: ``factures``) — or ``None`` when it was REUSED (the caller reads the
-    #: filed document's own ``folder_id``: a note filed before the default
-    #: tree stays in « Projets »).
+    #: ``None`` when reused (caller reads the document's existing ``folder_id``).
     folder: Optional[dict] = None
-    #: A credit note's radiation, as the model validated it (lot 3d); empty
-    #: for a note d'honoraires.
     write_off: dict = field(default_factory=dict)
 
 
 def assemble_note_values(
     template: dict, ctx, *, lang: str = "fr"
 ) -> dict[str, str]:
-    """One value per template placeholder: ctx (facture.* + resolved header
-    fields) → auto fallback → manual default. Row-scoped (h./d.) and
-    passthrough names are omitted (rows fill the former; the latter stay
-    literal). Moved verbatim from ``routes/invoices._assemble_note_values``.
-    """
+    """Resolve non-row template placeholders (ctx → auto fallback → manual default)."""
     norm_lang = normalize_lang(lang)
     placeholders = template_placeholders_for(template, norm_lang)
     classification = classify_placeholders(placeholders)
@@ -286,10 +181,7 @@ def assemble_note_values(
         elif name in classification.auto:
             values[name] = fallback_value(name, is_auto=True, lang=norm_lang)
         elif name in classification.manual:
-            # manual_value(), never MANUAL_FIELDS[name]: manual names match
-            # case-insensitively since Sept. 2026, so a {{PRIVILÈGE}} in a note
-            # template would KeyError on the bare index — on a path that never
-            # prompts, so nothing would hint at the cause.
+            # manual_value() handles case-insensitive manual placeholders without KeyError.
             values[name] = manual_value(name, lang=norm_lang)
         # else: passthrough / row-scoped → omit
     return values
@@ -303,21 +195,10 @@ def fill_fingerprint(
     subject: Optional[dict] = None,
     lang: str = "fr",
 ) -> str:
-    """The SHA-256 of what a note prints: the template's id, language and
-    version, and every value, row and condition the fill receives.
+    """Deterministic SHA-256 of rendered template id/version/lang, values, rows, and conditions.
 
-    Two generations with the same fingerprint produce the same document:
-    the same bytes of the same template (a replaced file is a new version),
-    filled with the same values. What the invoice's ``updated_at`` would
-    miss (a replaced letterhead, an edited client address) and what it
-    would over-report (a status change the note does not print) are both
-    decided by the CONTENT here.
-
-    *subject* (lot 3d) — what a document of another kind is OF, beyond what
-    it prints. For FR (the historical default), ``lang`` is omitted so every
-    existing fingerprint matches byte-for-byte; ``lang="en"`` always adds
-    ``"lang": "en"`` and reads ``en_version``, preventing FR/EN reuse
-    collisions.
+    Omits ``lang`` for FR to preserve existing fingerprints; includes ``"lang": "en"``
+    and ``en_version`` for English to prevent FR/EN reuse collisions.
     """
     norm_lang = normalize_lang(lang)
     version = (
@@ -355,18 +236,7 @@ def generer_note_honoraires(
     generated_by: str = "",
     lang: str = "fr",
 ) -> NoteGeneree:
-    """Generate *invoice_id*'s note d'honoraires into « Mandat › Factures ».
-
-    Raises :class:`NoteRefusee` (nothing written). See the module
-    docstring for the order of the checks. *regenerate* files a new note
-    even when an identical one exists; *resolve_uid* — how the Storage uid
-    is obtained, called once the note is filled (step 8) — defaults to
-    ``storage_identity.owner_uid``; *today* defaults to Montréal's.
-    *generated_by* — who asked, appended to the document's provenance
-    (``genere_depuis``): the connector passes « par Claude (connecteur) »,
-    the phrase its INSTRUCTIONS promise every document it generates
-    carries; the web passes nothing (lot 3b).
-    """
+    """Generate (or reuse) *invoice_id*'s note d'honoraires into « Mandat › Factures »."""
     lang_clean = str(lang or "fr").strip().lower()
     if lang_clean not in VALID_LANGUAGES:
         raise _refuse("invalid_lang", "Langue de document non valide.")
@@ -385,10 +255,7 @@ def generer_note_honoraires(
         raise _refuse("line_items_unreadable", LINE_ITEMS_UNREADABLE,
                       invoice_id=invoice_id)
 
-    # The DESIGNATED template (D11, lot 2A T3) — never « the most recent »:
-    # an edit of another template can no longer switch the letterhead of
-    # every client's note. None designated and an unreadable store are two
-    # different answers: the first names the fix, the second says retry.
+    # Designated active template only (never fall back to latest).
     try:
         template = get_active_template(NOTE_KIND)
     except TemplateReadError:
@@ -405,9 +272,6 @@ def generer_note_honoraires(
         )
 
     dossier_id = invoice.get("dossier_id", "")
-    # STRICT: this read decides what a client-facing document prints, and
-    # the note is filed on its answer. « None » stays « no such dossier »
-    # (the save then refuses: « Factures » has no dossier to live in).
     try:
         dossier = get_dossier_strict(dossier_id) if dossier_id else None
     except Exception:
@@ -419,13 +283,7 @@ def generer_note_honoraires(
     client = get_partie(client_id) if client_id else None
     day = today or today_mtl()
 
-    # The payments — only for a template that PRINTS them. STRICT: the note
-    # is filed on this answer, and « no payment » on a read failure would
-    # print a blip as an unpaid invoice. The standing rows must explain the
-    # invoice's payment state, or the printed rows would not lead to the
-    # printed balance (models.invoice.payments_print_defect). The standing
-    # write-offs print beside them (lot 3a, D2): balance_of subtracts the
-    # very events these rows print.
+    # Read standing receipts and write-offs strictly when template prints payments.
     placeholders = template_placeholders_for(template, lang_clean)
     payments = None
     if prints_payments(placeholders):
@@ -445,11 +303,6 @@ def generer_note_honoraires(
                                    balance_cents=balance_of(invoice),
                                    write_offs=standing_write_offs(invoice))
 
-    # The client's trust balance — only for a template that PRINTS it: the
-    # book balance the dossier read above carries (no second read), for the
-    # client whose funds a fee payment on this invoice draws. With no
-    # dossier the save below refuses anyway (« Factures » has none to live
-    # in).
     trust_balance = None
     if dossier is not None and prints_trust_balance(placeholders):
         trust_client = invoice_trust_client(invoice, dossier)
@@ -510,8 +363,7 @@ def generer_note_honoraires(
 
     save_fields = {"template_id": template_id, "dossier_id": dossier_id,
                    "invoice_id": invoice_id}
-    # The uid first, then « Factures »: nothing is written — not even the
-    # folder — for a request that could not file the note anyway.
+    # Resolve uid before touching the system folder.
     try:
         uid = (resolve_uid or storage_identity.owner_uid)()
     except storage_identity.StorageIdentityUnavailable as exc:
@@ -523,9 +375,6 @@ def generer_note_honoraires(
     display, out_name = projet_names(
         dossier, f"{tmpl_base} {invoice_number}{lang_suffix}".strip(), day)
     try:
-        # « Mandat › Factures », found by its ROLE at its deterministic id
-        # (the default folder tree): a failure REFUSES
-        # (``factures_unavailable``), never a save at the dossier root.
         doc, landed = save_generated(
             dossier={"id": dossier_id,
                      "file_number": invoice.get("dossier_file_number", "")},

@@ -49,10 +49,7 @@
 
   <form method="post" action="{{ url_for('trust.entry_reverse', tx_id=entry.id) }}" class="bg-white rounded-xl border border-gray-200 p-4 md:p-6 space-y-4">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-    {# La version que cette page décrit : son texte (annulée, ou en
-       circulation) suit le statut stocké, que le connecteur peut changer en
-       compensant l'écriture. Une confirmation faite sur un statut dépassé
-       est refusée par le modèle, rien n'est écrit. #}
+    {# Garde etag contre une modification concurrente (ex. compensation MCP). #}
     {{ etag_field(entry) }}
     <div>
       <label class="block text-sm font-medium text-gray-700 mb-1">Motif de la contre-passation</label>

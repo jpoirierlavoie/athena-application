@@ -345,7 +345,7 @@ def creer_reunion_teams(
             )
             options_appliquees = True
     except GraphError:
-        # Step 1 already committed the Outlook/Teams invite; return cleanly with
+        # The Outlook/Teams invite already committed; return cleanly with
         # options_appliquees=False so the caller informs the lawyer honestly.
         pass
 

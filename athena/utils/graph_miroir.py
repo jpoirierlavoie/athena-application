@@ -236,8 +236,7 @@ def champs_observes(ev: dict) -> dict:
 
 def doit_corriger(h: dict, ev: dict) -> bool:
     """PATCH requis ? Etag stampé en retard (l'audience a changé dans Athéna)
-    OU champ visible divergent (édition faite dans Outlook — Athéna écrase,
-    décision utilisateur 2026-07-29)."""
+    OU champ visible divergent (édition faite dans Outlook — Athéna écrase)."""
     _hid, etag_stampe = lire_marqueur(ev)
     if etag_stampe != (h.get("etag") or ""):
         return True

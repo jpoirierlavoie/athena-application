@@ -9,10 +9,7 @@
     <h1 class="text-xl font-semibold text-gray-900">{% if mode == 'edit' %}Modifier l'écriture n<sup>o</sup> {{ entry.sequence }}{% else %}Nouvelle écriture d'administration{% endif %}</h1>
   </div>
 
-  {# D9 (lot 5a) : le formulaire de modification porte l'etag de la version
-     qu'il affiche ; une sauvegarde sur une version dépassée revient avec le
-     bandeau ambre (routes/edit_conflict). Import DANS le bloc, la règle du
-     composant. #}
+  {# Concurrence optimiste via etag_field/conflict_banner (import dans le bloc pour les tests de fragment). #}
   {% from "components/_edit_conflict.html" import etag_field, conflict_banner %}
   {% from "components/_champ_contrepartie.html" import champ_contrepartie %}
   {{ conflict_banner(conflict) }}
@@ -25,45 +22,26 @@
   </div>
   {% endif %}
 
-  {# La ventilation d'origine ne se réaffiche que si l'écriture a été
-     RÉELLEMENT ventilée — la forme par défaut (net == montant, taxes 0)
-     s'affiche vide, pour que la resoumission re-déduise du nouveau montant. #}
+  {# N'affiche la ventilation que si elle diffère du défaut (net == montant, taxes 0). #}
   {% set ventile = entry and (entry.gst_amount or entry.qst_amount or (entry.net_amount and entry.net_amount != entry.amount)) %}
 
-  {# Le profil du champ de contrepartie de chaque type, servi par la
-     route (admin_ledger.ENTRY_TYPES, décisions de l'avocat du
-     2026-11-11) : son libellé, son exemple et, sur une NOUVELLE écriture
-     seulement, son préremplissage (D6). Un bloc de données JSON, jamais
-     exécuté — sans nonce, comme ceux du formulaire du fidéicommis. #}
+  {# Profils de contrepartie par type (admin_ledger.ENTRY_TYPES) — bloc JSON non exécuté. #}
   <script type="application/json" id="admin-entry-types">{{ entry_types | tojson }}</script>
 
   <form method="post"
         action="{% if mode == 'edit' %}{{ url_for('admin_ledger.entry_edit', tx_id=entry.id) }}{% else %}{{ url_for('admin_ledger.entry_create') }}{% endif %}"
         x-data="{
-          {# |jsattr est OBLIGATOIRE : un titre avec apostrophe (« L'Heureux »)
-             interpolé cru casserait tout le x-data (l'attribut HTML décode
-             &#39; AVANT qu'Alpine n'évalue) — et sous 'unsafe-eval', c'est
-             une injection d'expression. Le motif des formulaires frères.
-             Le type, le sens et le dossier d'un POST refusé reviennent ici :
-             une valeur forgée y voyagerait crue. La route calcule le type et
-             le sens du formulaire (_form_context : « Virement interne » +
-             son sens pour les deux types stockés). #}
+          {# |jsattr obligatoire pour échapper apostrophes/guillemets avant décodage HTML par Alpine. #}
           kind: {{ form_kind_value | jsattr }},
           sens: {{ form_sens_value | jsattr }},
-          {# Les listes du MODÈLE, jamais recopiées ici : les natures sans
-             dossier (admin_ledger.NO_DOSSIER_KINDS) et les deux natures de
-             TPS/TVQ (SALES_TAX_KINDS), en une chaîne jsattr découpée par
-             Alpine — aucun code ne porte de virgule. #}
+          {# Listes dérivées du modèle (admin_ledger). #}
           noDossierKinds: {{ no_dossier_kinds | join(',') | jsattr }}.split(','),
           salesTaxKinds: {{ sales_tax_kinds | join(',') | jsattr }}.split(','),
-          {# Les natures qui portent une catégorie et une ventilation
-             (CATEGORY_KINDS : la dépense et son remboursement), le
-             remboursement seul (REFUND_KINDS) et l'avance (ADVANCE_KINDS). #}
+          {# Sous-ensembles de natures pilotant les champs conditionnels. #}
           categoryKinds: {{ category_kinds | join(',') | jsattr }}.split(','),
           refundKinds: {{ refund_kinds | join(',') | jsattr }}.split(','),
           advanceKinds: {{ advance_kinds | join(',') | jsattr }}.split(','),
-          {# Les types qui portent le n° de facture du fournisseur
-             (admin_ledger.SUPPLIER_REF_KINDS). #}
+          {# Natures avec n° de facture fournisseur (admin_ledger.SUPPLIER_REF_KINDS). #}
           supplierRefKinds: {{ supplier_ref_kinds | join(',') | jsattr }}.split(','),
           accountType: 'opérations',
           method: {{ selected_method | jsattr }},
@@ -77,21 +55,14 @@
           receiptBusy: false,
           receiptError: '',
           stageReceipt: function (f) { return window._athenaStageReceipt(this, '{{ url_for('admin_ledger.api_televersement') }}', f); },
-          {# Le champ de contrepartie (D6) : le profil de chaque type, lu
-             du bloc de données ci-dessus ; lastPrefill, la dernière valeur
-             qu'un préremplissage a posée — un nom saisi, ou arrivé avec la
-             page, n'est jamais remplacé. Aucune comparaison de code de type
-             ici : le profil dit tout. #}
+          {# Préremplissage de contrepartie tant qu'aucune valeur utilisateur n'est figée. #}
           entryTypes: JSON.parse((document.getElementById('admin-entry-types') || {}).textContent || '{}'),
           lastPrefill: null,
           profile: function (k) { return (this.entryTypes.kinds || {})[k] || {}; },
           invoiceClient: function () { let s = this.$refs.invoice; let o = s ? s.selectedOptions[0] : null; return (o &amp;&amp; o.dataset.client) || ''; },
           prefillFor: function (k) { let p = this.profile(k); return p.from_invoice ? this.invoiceClient() : (p.prefill || ''); },
           applyPrefill: function (value) { let f = this.$refs.counterparty; if (!this.entryTypes.prefill_on || !f) { return; } if (f.value.trim() === '' || f.value === this.lastPrefill) { f.value = value; this.lastPrefill = value; } },
-          {# Les suggestions (lot 6, components/_champ_contrepartie.html) : un
-             rang choisi inscrit son nom — plus jamais remplacé par un
-             préremplissage — et, sur une dépense ou son remboursement, la
-             catégorie habituelle du fournisseur si la catégorie est vide. #}
+          {# Suggestions de contrepartie (components/_champ_contrepartie.html). #}
           cpOpen: false, cpSkip: false, cpEmpty: true, cpStatus: '',
           pickCounterparty: function (b) { let f = this.$refs.counterparty; f.value = b.dataset.counterparty; this.lastPrefill = null; let c = this.$refs.category; if (b.dataset.category &amp;&amp; c &amp;&amp; !c.value &amp;&amp; this.categoryKinds.includes(this.kind)) { c.value = b.dataset.category; } this.cpOpen = false; this.cpSkip = true; f.focus(); }
         }"
@@ -118,23 +89,9 @@
 
     <div class="grid grid-cols-2 gap-4">
       <div>
-        {# Le Sens est IMPLIQUÉ par le type (models/admin_ledger._KIND_DIRECTION,
-           la seule source du sens de chaque type). Seul « Virement interne »
-           demande son sens
-           (sens_virement, ci-dessous), qui choisit l'un des DEUX types
-           stockés — sortant ou entrant — et le modèle en dérive le signe
-           comme pour tout autre type. Aucun champ « direction » : la route
-           n'en lit jamais. Les options viennent de la route (_kind_choices :
-           FORM_KINDS à la création, les passages de KIND_MOVES en
-           modification), groupées par famille (admin_ledger.KIND_FAMILIES). #}
+        {# Sens dérivé du type (admin_ledger._KIND_DIRECTION), sauf « Virement interne » (sens_virement). #}
         <label class="block text-sm font-medium text-gray-700 mb-1">Type</label>
-        {# Le passage à « encaissement » vide le dossier choisi : sur un
-           encaissement, la FACTURE détermine le dossier (le modèle l'impose
-           aussi — ceinture et bretelles). Une nature sans dossier
-           (prélèvement, apport, remise ou remboursement de TPS/TVQ) ne le
-           vide PAS : le champ caché est désactivé (jamais envoyé) et la
-           route l'écarte, de sorte qu'un retour au type précédent rend le
-           dossier intact au lieu de l'effacer en silence. #}
+        {# Encaissement vide le dossier (déterminé par la facture) ; les natures sans dossier le désactivent sans le vider. #}
         <select name="kind" required x-model="kind"
                 @change="if (kind === 'encaissement_facture') { dossierId = ''; dossierDisplay = ''; }"
                 class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
@@ -154,23 +111,17 @@
                class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
       </div>
     </div>
-    {# Pleine largeur, hors de la grille Type / Montant : dans sa demi-colonne,
-       à 375 px, la phrase courait sur huit lignes (revue du lot A). #}
+    {# Pleine largeur sous la grille Type / Montant (lisibilité mobile 375 px). #}
     <p x-show="salesTaxKinds.includes(kind)" x-cloak class="text-xs text-gray-500">Ce que le cabinet verse à l'administration fiscale au titre de la TPS/TVQ, ou en reçoit : ni une dépense, ni un revenu. Des intérêts ou des pénalités payés s'inscrivent à part, en dépense ; des intérêts reçus, à part, en autre recette.</p>
     <p x-show="advanceKinds.includes(kind)" x-cloak class="text-xs text-gray-500">L'avance d'un client reçue à ce compte plutôt qu'au fidéicommis : l'argent du client, jamais un revenu. Virez-la au fidéicommis par un virement interne sortant dont l'objet est « Avances à verser au fidéicommis ».</p>
     <p x-show="refundKinds.includes(kind)" x-cloak class="text-xs text-gray-500">Ce qu'un fournisseur rembourse d'une dépense : il réduit la catégorie de cette dépense, jamais un revenu. La ventilation est la TPS/TVQ remboursée.</p>
     {% if types_url %}
-    {# « Que fait chaque type ? » (lot 7) : la page des types, à la carte du
-       type choisi, dans un nouvel onglet. #}
+    {# Lien direct vers la carte du type choisi. #}
     <a href="{{ types_url }}" :href="'{{ types_url }}#type-' + kind" target="_blank" rel="noopener"
        class="inline-flex items-center gap-1 py-3 text-sm text-indigo-600 hover:underline">{{ ms('info', 20) }} Que fait chaque type ?</a>
     {% endif %}
 
-    {# ── Sens d'un virement interne — désactivé (donc non soumis) pour tout
-       autre type. Sans sens valide, la route refuse (400) et n'écrit rien.
-       En modification, seuls les sens que permettent les passages du type
-       enregistré sont offerts (le sens d'un mouvement bancaire est un fait,
-       seule sa nature change). #}
+    {# Sens d'un virement interne : désactivé pour tout autre type. #}
     {% if sens_choices %}
     <div x-show="kind === 'virement_interne'" x-cloak>
       <label for="sens-virement" class="block text-sm font-medium text-gray-700 mb-1">Sens du virement</label>
@@ -186,10 +137,7 @@
     </div>
     {% endif %}
 
-    {# ── Objet d'un virement interne SORTANT (admin_ledger.TRANSFER_PURPOSES)
-       — désactivé (donc non soumis) pour tout autre type ou sens ; la route
-       le neutralise aussi. « Avances » : les avances de clients reçues à ce
-       compte, versées au fidéicommis — les états les soldent avec lui. #}
+    {# Objet d'un virement sortant (admin_ledger.TRANSFER_PURPOSES) : désactivé autrement. #}
     <div x-show="kind === 'virement_interne' &amp;&amp; sens === 'sortant'" x-cloak>
       <label for="objet-virement" class="block text-sm font-medium text-gray-700 mb-1">Objet du virement</label>
       <select id="objet-virement" name="transfer_purpose"
@@ -212,18 +160,14 @@
         </select>
       </div>
       <div>
-        {# Date économique LIBRE dans le passé (l'antidatage est la raison
-           d'être du module) — le futur et une période conciliée sont refusés
-           par le modèle. #}
+        {# Date économique libre dans le passé ; futur et périodes conciliées refusés par le modèle. #}
         <label class="block text-sm font-medium text-gray-700 mb-1">Date</label>
         <input type="date" name="date" required max="{{ today }}" value="{{ (entry.date.strftime('%Y-%m-%d') if entry and entry.date else today) }}"
                class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
       </div>
     </div>
 
-    {# ── Facture Athéna (encaissement) — sélecteur GLOBAL des factures
-       impayées : une recette peut encaisser la facture de n'importe quel
-       dossier, c'est la facture qui détermine le dossier. #}
+    {# Sélecteur global des factures impayées (encaissement). #}
     {% if mode != 'edit' %}
     <div x-show="kind === 'encaissement_facture'" x-cloak class="p-3 border border-gray-200 rounded-xl space-y-2">
       <label class="block text-sm font-medium text-gray-700">Facture encaissée</label>
@@ -236,9 +180,7 @@
         <option value="{{ f.id }}" data-solde="{{ f.solde_cents }}" data-client="{{ f.client }}" {% if entry and entry.invoice_id == f.id %}selected{% endif %}>{{ f.invoice_number }} — {{ f.dossier }} — solde dû {{ f.solde_fmt }}</option>
         {% endfor %}
       </select>
-      {# La contrepartie ne suit la facture que là où le préremplissage
-         s'applique (D6) : jamais sur une soumission refusée, qui garde le nom
-         soumis — la phrase ne le promet donc qu'alors. #}
+      {# Le texte suit prefill_on pour ne pas promettre un écrasement sur re-rendu d'erreur. #}
       <p class="text-xs text-gray-500">Le montant se préremplit avec le solde dû (modifiable — un encaissement partiel est permis){% if entry_types.prefill_on %}, et la contrepartie avec le client de la facture{% endif %}. La facture sera mise à jour automatiquement.</p>
       {% else %}
       <p class="text-sm text-gray-500">Aucune facture émise avec un solde dû.</p>
@@ -246,17 +188,12 @@
     </div>
     {% endif %}
 
-    {# ── Dossier (facultatif — un huissier se rattache à un dossier, le loyer
-       non). Pour un encaissement, le dossier vient de la facture. Les
-       natures sans dossier (noDossierKinds : l'argent de l'avocat, la
-       TPS/TVQ du cabinet) n'en portent aucun : le bloc est masqué et son
-       champ désactivé. Un virement interne peut en porter un. #}
+    {# Dossier facultatif ; masqué et désactivé pour encaissement et noDossierKinds. #}
     <div x-show="kind !== 'encaissement_facture' &amp;&amp; !noDossierKinds.includes(kind)" x-cloak class="relative" @click.outside="dossierOpen = false"
          @htmx:after-swap="if ($event.detail.target.id === 'dossier-results') { var inp = $el.querySelector('input[name=q]'); if (inp &amp;&amp; !inp.value.trim()) { $event.detail.target.innerHTML = ''; dossierEmpty = true; dossierOpen = false; } else { dossierEmpty = !$event.detail.target.firstElementChild; } }">
       <label class="block text-sm font-medium text-gray-700 mb-1">Dossier <span class="text-gray-400 font-normal">(facultatif)</span></label>
       <input type="hidden" name="dossier_id" :value="dossierId" :disabled="noDossierKinds.includes(kind)">
-      {# name="q" is load-bearing : hx-include="this" sérialise l'élément par
-         son nom — sans lui, dossier_search ne reçoit aucune requête. #}
+      {# name="q" requis par hx-include="this" pour dossier_search. #}
       <input type="text" name="q" x-model="dossierDisplay" autocomplete="off" placeholder="Rechercher un dossier…"
              @focus="if (!dossierEmpty) { dossierOpen = true; }" @input="dossierId = ''; if ($el.value.trim().length === 0) { document.getElementById('dossier-results').innerHTML = ''; dossierEmpty = true; dossierOpen = false; } else { dossierOpen = true; }"
              hx-get="{{ url_for('admin_ledger.dossier_search') }}" hx-trigger="input changed delay:300ms" hx-target="#dossier-results" hx-include="this"
@@ -268,17 +205,7 @@
       <p class="text-xs text-gray-400 mt-1">Un déboursé refacturable au client s'inscrit aussi dans Dépenses (/temps) — ce registre ne crée pas la dépense au dossier.</p>
     </div>
 
-    {# Le champ de contrepartie suit le TYPE (admin_ledger.ENTRY_TYPES,
-       décisions de l'avocat du 2026-11-11) : son libellé et son exemple —
-       un virement interne nomme le COMPTE de l'autre côté, hors de ce
-       registre (le fidéicommis, un compte d'épargne), jamais un
-       fournisseur. Le texte rendu suit le type initial ; Alpine le suit
-       ensuite. Sur une NOUVELLE écriture, le champ se préremplit selon le
-       type (D6) — le nom de l'avocat, l'administration fiscale, le client
-       de la facture choisie —, seulement s'il est vide ou porte encore le
-       dernier préremplissage : jamais un nom saisi ni arrivé avec la page.
-       Ses suggestions (lot 6) suivent le type, le dossier et la facture
-       choisis (components/_champ_contrepartie.html). #}
+    {# Champ contrepartie + suggestions (admin_ledger.ENTRY_TYPES, components/_champ_contrepartie.html). #}
     {{ champ_contrepartie(url_for('admin_ledger.counterparty_suggest'),
                           "[name='kind'], [name='dossier_id'], [name='invoice_id']",
                           entry.counterparty if entry else '', counterparty_label,
@@ -286,21 +213,13 @@
                           placeholder=counterparty_placeholder,
                           placeholder_bind="profile(kind).placeholder || ''") }}
 
-    {# ── N° de facture du fournisseur : une dépense, son remboursement et
-       une autre recette (supplierRefKinds, admin_ledger.SUPPLIER_REF_KINDS)
-       — DÉSACTIVÉ pour tout autre type, donc non soumis. La route ne
-       l'envoie que pour ces types, et seulement s'il est soumis : une
-       écriture d'un autre type n'en reçoit aucun, et une modification qui
-       change le type garde le numéro enregistré (fusion par présence). #}
+    {# N° facture fournisseur (supplierRefKinds) : désactivé autrement (fusion par présence). #}
     <div x-show="supplierRefKinds.includes(kind)" x-cloak>
       <label class="block text-sm font-medium text-gray-700 mb-1">N° facture fournisseur <span class="text-gray-400 font-normal">(facultatif)</span></label>
       <input type="text" name="supplier_invoice_ref" :disabled="!supplierRefKinds.includes(kind)" value="{{ entry.supplier_invoice_ref if entry else '' }}" class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white">
     </div>
 
-    {# ── Champs propres à une dépense et à son remboursement
-       (categoryKinds) — DÉSACTIVÉS pour tout autre type : non soumis, ils
-       ne peuvent rien porter de périmé vers un autre type (la route les
-       neutralise aussi pour les natures hors résultats). #}
+    {# Catégorie et ventilation (categoryKinds) : désactivées pour tout autre type. #}
     <div x-show="categoryKinds.includes(kind)" x-cloak class="space-y-4">
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1">Catégorie</label>

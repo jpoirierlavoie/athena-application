@@ -20,8 +20,7 @@
     <div class="flex-1 min-w-0">
       <div class="flex items-center gap-2 mb-0.5">
         <span class="text-sm font-medium text-gray-900 truncate">{{ c._display_name }}</span>
-        {# Open identity indicator — route-computed (`_kyc_open`): a
-           presumed Claude inscription is still open (D7). #}
+        {# Open identity indicator computed route-side (_kyc_open). #}
         {% if c._kyc_open %}
         {% set kyc_dot = 'Identité inscrite par Claude — à confirmer' if c._kyc_presumed else 'Identité à faire' %}
         <span class="w-2 h-2 rounded-full bg-orange-400 flex-shrink-0" role="img" aria-label="{{ kyc_dot }}" title="{{ kyc_dot }}"></span>
@@ -33,8 +32,7 @@
           {{ role_labels.get(c.contact_role, 'Autre') }}
         </span>
       </div>
-      {# Contact info line — the coordinates the route chose
-         (template_fields: personal first for a natural person). #}
+      {# Route-selected coordinates (template_fields: personal first for natural person). #}
       {% set list_email = c._courriel %}
       {% set list_phone = c._telephone %}
       {% if list_email or list_phone %}

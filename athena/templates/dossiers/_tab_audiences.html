@@ -38,8 +38,7 @@
       {# Date badge #}
       <div class="w-10 h-10 rounded-lg bg-gray-50 flex flex-col items-center justify-center flex-shrink-0">
         {% if h.start_datetime and h.start_datetime.strftime is defined %}
-        {# The civil day: an all-day hearing is stored at midnight UTC, which
-           to_mtl reads as the evening BEFORE (models.hearing.occurrence_day). #}
+        {# All-day hearings sit at UTC midnight (to_mtl shifts backward; use occurrence_day). #}
         {% set hday = h.start_datetime if h.all_day else (h.start_datetime|to_mtl) %}
         <span class="text-[10px] text-gray-500 leading-none">
           {% set month_short = ['', 'janv', 'févr', 'mars', 'avr', 'mai', 'juin', 'juil', 'août', 'sept', 'oct', 'nov', 'déc'] %}

@@ -1,43 +1,10 @@
-"""Web-form optimistic concurrency — the browser half of D9 (plan rule 11).
+"""Web-form optimistic concurrency helpers (Architecture Rule 7).
 
-An edit form carries the ``etag`` of the version it was rendered from, in a
-hidden ``expected_etag`` input (``templates/components/_edit_conflict.html``).
-The route hands that value to the model, which commits only if the stored
-etag is STILL that one — checked inside a transaction (``models.concurrency``).
-Without it, every save was a full-document ``set()`` of what the page showed
-when it opened: a tab left open over lunch silently erased what the phone,
-a second tab or the connector had written since (a block appended to a note
-by Claude, a task Claude closed, an analysis Claude recorded on a document).
-
-What the three helpers here decide, so that eight routes decide it the same
-way:
-
-* :func:`submitted_etag` — ``None`` when the form carries NO such field: a
-  page rendered before this deploy. No check runs and the save behaves
-  exactly as before, so a rollout never breaks a tab already open. A field
-  present but malformed is a hand-made POST: a French 400, nothing written.
-  ``''`` is legitimate — the etag of a legacy record written before Rule 7.
-* :func:`split_stale` — separates the model's concurrency refusal from its
-  ordinary validation errors, because the two re-render differently:
-  a STALE save re-renders with the amber banner and the CURRENT etag (the
-  next save is then a deliberate overwrite, made after reading the
-  banner), while a validation error re-renders with the SUBMITTED etag
-  (the original version keeps protecting the retry).
-* :func:`conflict_context` — what the banner shows: the current etag, the
-  time of the last write, and a link to compare. The time is formatted
-  HERE, in Montréal, never in the template: templates do not handle
-  datetimes, and a macro using a custom filter would not even compile in
-  the bare Jinja environments some tests render forms with.
-
-The banner names WHEN the record changed, never WHO changed it. Every model
-stamps ``updated_via`` with the etag it regenerates, but a maintenance
-script under ``scripts/`` regenerates an etag without stamping it, so the
-recorded writer can be the PREVIOUS one — a false attribution on a
-lawyer-facing screen. The connector's own refusal makes the same choice
-(``mcp.handlers._stale_message``).
-
-A stale re-render answers **200**, like every validation re-render of these
-forms: they are full-page forms, and htmx only swaps a 2xx.
+Edit forms submit ``expected_etag``. Absent fields stay on the legacy
+unchecked path; malformed values abort 400. Stale refusals re-read the
+current record, replace ``etag`` with the current one for intentional
+overwrite, and show timestamp only (never writer attribution, since maintenance
+scripts can rotate etags without stamping ``updated_via``).
 """
 
 from __future__ import annotations
@@ -54,8 +21,6 @@ from utils.logging_setup import log_unexpected
 
 FIELD = "expected_etag"
 
-# An etag is a UUIDv4 string (or '' for a legacy record). Anything else in
-# the field did not come from a form this application rendered.
 _ETAG_SHAPE = re.compile(r"[0-9A-Za-z-]{0,64}")
 
 MALFORMED_MESSAGE = (
@@ -66,13 +31,7 @@ MALFORMED_MESSAGE = (
 
 
 def submitted_etag(field: str = FIELD) -> Optional[str]:
-    """The etag the submitted form was rendered from, or ``None``.
-
-    ``None`` — the field is absent (a page rendered before the field
-    existed): the caller passes it through and the model takes its legacy,
-    unchecked path. A present but malformed value aborts the request with a
-    French 400; nothing downstream runs.
-    """
+    """Return submitted ``expected_etag`` (``None`` if absent), or abort 400 if malformed."""
     raw = request.form.get(field)
     if raw is None:
         return None
@@ -90,12 +49,7 @@ NOTHING_SAVED = (
 
 
 def split_stale(errors: Optional[list[str]]) -> tuple[bool, list[str]]:
-    """``(stale, other_errors)`` — the concurrency refusal pulled out.
-
-    The refusal is a sentence meant for a caller with no banner (the model
-    returns it to DAV and the connector too); on a web form the banner says
-    it better, so it is dropped from the error list the page prints.
-    """
+    """Separate concurrency refusal from validation errors."""
     from models import concurrency
 
     errors = list(errors or [])
@@ -112,17 +66,7 @@ def resolve_refusal(
     note: str = "",
     outcome: str = NOTHING_SAVED,
 ) -> tuple[list[str], Optional[dict], Optional[str]]:
-    """``(errors_to_print, conflict_or_None, etag_for_the_re_render)``.
-
-    The one decision every edit route makes on a refused save. A STALE
-    refusal re-reads the record (*reread*) and hands back the banner and the
-    CURRENT etag; any other refusal hands back *submitted* — the etag the
-    re-rendered form now stands for. That is the etag the form was sent
-    with, ``None`` for a page that carried none (its re-render then carries
-    none either and stays on the legacy, unchecked path), or — for a form
-    that writes in two steps and saved the first — the etag that first
-    write produced.
-    """
+    """Return ``(errors_to_print, conflict_context, etag_for_re_render)`` on refusal."""
     stale, others = split_stale(errors)
     if not stale:
         return others, None, submitted
@@ -138,7 +82,6 @@ def resolve_refusal(
 
 
 def _when(value: object) -> str:
-    """« 25 septembre 2026 à 14 h 05 », Montréal time; '' when unknown."""
     if not isinstance(value, datetime):
         return ""
     local = to_mtl(value)
@@ -152,17 +95,7 @@ def conflict_context(
     note: str = "",
     outcome: str = NOTHING_SAVED,
 ) -> dict:
-    """What the banner needs, fully computed — the template formats nothing.
-
-    *current* is the record as it is stored NOW (re-read after the refusal);
-    ``None`` when that re-read failed, in which case the banner still
-    appears, without a time, and the etag handed back is ``''`` — the next
-    save is then refused again rather than blessed. *compare_url* opens the
-    current version in a new tab. *note* is one extra sentence a form may
-    need (the dossier's: a trust entry also counts as a change). *outcome*
-    says what happened to the submission — « nothing was saved » unless a
-    form that writes in two steps saved its first one (the document form).
-    """
+    """Build conflict banner dict preformatted in Montréal time; empty etag forces re-refusal if unreadable."""
     from models import concurrency
 
     current = current or {}

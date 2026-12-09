@@ -1,14 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Journal des radiations et intérêts — Pallas Athena{% endblock %}
 {% block content %}
-{#- Le journal des radiations et intérêts (lot 3c, décision B de l'avocat du
-    2026-11-11) : DÉRIVÉ des factures, rien n'y est inscrit. Chaque chiffre
-    et chaque colonne viennent de models/financial_statements
-    (write_off_journal, JOURNAL_COLUMNS), chaque drapeau de la route : ce
-    gabarit ne calcule ni ne compare aucune date. La période se choisit par
-    un formulaire GET et des liens, en pages entières, comme aux états
-    financiers ; seule la barre de pagination passe par htmx, sa période
-    épinglée (routes/journal_radiations.py). -#}
+{#- Journal des radiations et intérêts dérivé des factures (models/financial_statements) ; navigation GET pleine page sauf pagination HTMX. -#}
 <div class="max-w-5xl mx-auto px-4 py-6">
   <div class="flex flex-wrap items-center justify-between gap-2 mb-6">
     <div class="flex items-center gap-2">

@@ -40,8 +40,7 @@
 
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <input type="hidden" name="return_to" value="{{ return_to or '' }}">
-    {# ONE etag for the whole form: the metadata and the analysis below are
-       checked as a unit (routes/documents.document_update). #}
+    {# Single etag guards both metadata and analysis updates atomically. #}
     {{ etag_field(document) }}
 
     <div>

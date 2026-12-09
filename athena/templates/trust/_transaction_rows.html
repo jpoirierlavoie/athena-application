@@ -55,19 +55,12 @@
 {% endif %}
 {% endif %}
 
-{# OOB swap of the export links — the period the register covers.
-   The links live OUTSIDE #trust-rows, the only region an HTMX filter change
-   swaps, so without this they keep the period of the initial page load and
-   the exported register silently covers everything. OUTSIDE the rows/no-rows
-   branches on purpose: a period with no entries must refresh them too.
-   Guarded on HX-Request so a full-page render does not emit the id twice. #}
+{# OOB export links outside #trust-rows (outside rows/no-rows branches so empty periods refresh; HX-Request only). #}
 {% if request.headers.get('HX-Request') == 'true' %}
 <div id="trust-export" class="ml-auto flex gap-2" hx-swap-oob="true">
   {% include "trust/_export_links.html" %}
 </div>
-{# L'en-tête aussi : il vit hors de #trust-rows, et un changement de COMPTE
-   laisserait sinon les soldes de l'ancien compte au-dessus du registre du
-   nouveau — des chiffres d'argent faux à côté d'un livre de compte. #}
+{# OOB header cards so account switch refreshes balances. #}
 <div id="trust-header" hx-swap-oob="true">
   {% include "trust/_header_cards.html" %}
 </div>

@@ -1,50 +1,7 @@
-"""What the connector says it can write, and what it says it never can.
+"""Single source of truth for MCP write families (``FAMILIES``) and non-capabilities (``NEVERS``).
 
-The ONE place the write families and the « never » statements live (plan
-rule 10). Two texts are DERIVED from it, and nothing else may restate them:
-
-* ``INSTRUCTIONS`` (``mcp/endpoint.py``) — what the client model reads at
-  ``initialize``, via :func:`build_instructions`;
-* the consent screen (``templates/mcp/consent.html``) — the ONLY
-  human-readable description of what a token can do, via
-  :func:`consent_context`.
-
-Before this registry the families were restated by hand in four places (the
-two texts, the handlers' docstring, CLAUDE.md), and three of the restatements
-had already drifted into false claims: the consent promised « chaque écriture
-signée Claude » (only created notes, tasks and events carry a mention), both
-texts said voiding an import « frees the number » (it stays attached to the
-voided invoice), and two tool descriptions said an entry « can never be
-edited » beside the tools that edit it.
-
-**FAMILIES partition** :data:`mcp.tools.WRITE_TOOLS` — which is DERIVED from
-them (:func:`write_tools`), so a write tool cannot ship without a family, and
-the family is what puts it in the texts. Each family names its scope (checked
-against every member's declared scope), its ONE line of the consent screen (a
-bold ``title_fr`` and a short ``consent_fr`` — since 2026-11-10, when the
-lawyer had the screen cut short: no per-family partial, no checkbox summary
-restating it), and its ONE-LINE entry in the INSTRUCTIONS index (which must
-name every member literally). The rules of each tool live in its DESCRIPTION, never here
-(finitions, contracts-1): INSTRUCTIONS ride every ``initialize``, and a real
-client cuts them at ~2 048 characters.
-
-**NEVERS** are the promises. The ``in_core`` ones are stated by the SAFETY
-CORE that opens INSTRUCTIONS (their ``en`` is a clause of its « NEVER » list);
-the others follow the family index, one sentence each. Each one carries the
-CALLS it forbids — names
-(full-match patterns over identifiers) and modules — which
-``tests/test_mcp_disclosure.py`` sweeps over the connector's syntax tree
-(calls, attributes, names, imports, ``getattr`` constants — never string
-literals, so this file, which names them only as strings, cannot trip it).
-A never that no call can express (the stored compliance fields are a
-PAYLOAD) is backed by the input properties no write tool may declare and by
-a named behavioural test that must exist. A later lot that falsifies a never DELETES it here —
-the texts, the sweep and the consent follow — and appends its family.
-
-Pure on purpose: it imports the scope constants and :mod:`markupsafe`,
-nothing else — no model, no service, no ``mcp.tools`` at all (which
-derives ``WRITE_TOOLS`` from it). Callers pass the tool registry into
-:func:`build_instructions` directly.
+``INSTRUCTIONS`` (``mcp/endpoint.py``) and the consent screen context (``templates/mcp/consent.html``) both derive from this registry.
+Pure module (scope constants + :mod:`markupsafe` only; no model, service, or ``mcp.tools`` imports).
 """
 
 from __future__ import annotations
@@ -61,27 +18,19 @@ from mcp import SCOPE_WRITE
 class Family:
     """One write family: who may call it, and how it is described."""
 
-    #: Stable identifier (lowercase), unique.
+    #: Stable lowercase identifier, unique across families.
     key: str
-    #: The heading INSTRUCTIONS use (« CREATE: … »).
+    #: Heading label used in ``INSTRUCTIONS``.
     label: str
-    #: The scope every member declares — ``athena:write`` for every family
-    #: since 2026-10-05, when the lawyer removed ``athena:comptabilite``.
+    #: Scope required by every member tool (``athena:write``).
     scope: str
-    #: The member tools, in the order the texts name them.
+    #: Member tool names in display order.
     tools: tuple[str, ...]
-    #: Its bold French title on the consent screen (« Créer », « Facturer »).
+    #: Bold French title on the consent screen.
     title_fr: str
-    #: Its ONE line on the consent screen, after the title: what the box
-    #: grants, in the fewest words (static markup, no trailing punctuation;
-    #: the lawyer, 2026-11-10: « cut to the chase »). The rules of each tool
-    #: are in its DESCRIPTION, which Claude reads.
+    #: Concise French consent line (static markup, no trailing punctuation).
     consent_fr: str
-    #: The INSTRUCTIONS index line after « LABEL: » — every member named,
-    #: and the one rule a caller must know before opening the tools; the
-    #: rest is in each tool's description. May carry the fields of
-    #: :data:`INDEX_FIELDS` (``{phase_bulk_max}``, ``{entry_bulk_max}``),
-    #: filled from the registry at build time.
+    #: Single-line INSTRUCTIONS index entry; supports :data:`INDEX_FIELDS` placeholders.
     instructions_en: str
 
 
@@ -90,48 +39,26 @@ class Never:
     """One promise, with the mechanism that keeps it true."""
 
     key: str
-    #: The consent screen's SHORT « jamais » clause (static markup, no
-    #: trailing punctuation) — the promise in a few words; ``en`` and the
-    #: tools' descriptions carry its detail.
+    #: Short French « jamais » clause for the consent screen (static markup, no trailing punctuation).
     fr: str
-    #: The INSTRUCTIONS sentence — or, with ``in_core``, the CLAUSE the
-    #: SAFETY CORE's « NEVER, whatever the tool: … » list carries (no
-    #: subject, no trailing punctuation).
+    #: INSTRUCTIONS promise text (or clause inside SAFETY CORE when ``in_core`` is True).
     en: str
-    #: Identifier patterns (``re.fullmatch``) no connector module may
-    #: reference — as a call, an attribute, a name, an import or a
-    #: ``getattr`` constant.
+    #: Identifier patterns (``re.fullmatch``) forbidden across all connector modules.
     forbidden: tuple[str, ...] = ()
-    #: Modules no connector module may import.
+    #: Module names forbidden to import in connector modules.
     forbidden_modules: tuple[str, ...] = ()
-    #: Identifier patterns forbidden in the TOOL code only (the handlers),
-    #: where the protocol layer has a legitimate use elsewhere — the OAuth
-    #: store and the idempotency claim ``delete()`` bookkeeping documents.
+    #: Identifier patterns forbidden in handler/tool modules (protocol store may call ``delete()`` on bookkeeping docs).
     forbidden_in_tool_code: tuple[str, ...] = ()
-    #: ``(call, keyword)``: every call to *call* in the connector must pass
-    #: *keyword* — the shape of a promise about HOW a function is called.
+    #: ``(call, keyword)`` pairs required on every connector call to *call*.
     required_keywords: tuple[tuple[str, str], ...] = ()
-    #: ``(tool, property)``: the input property the tool may not declare
-    #: (``*`` = any write tool) — for a promise that is a payload.
+    #: ``(tool, property)`` input properties forbidden on write tools (``*`` = any write tool).
     forbidden_inputs: tuple[tuple[str, str], ...] = ()
-    #: ``path::test_name`` of the behavioural test backing a promise no
-    #: sweep can express. The disclosure test checks that it exists.
+    #: ``path::test_name`` pinning behavioural promises that cannot be AST-swept.
     behavioural_test: str = ""
-    #: Stated in the SAFETY CORE, within the first 2 048 characters of
-    #: INSTRUCTIONS (``HEAD_LIMIT``; finitions, contracts-1): the promises
-    #: a client that cuts the field must still read.
+    #: Included in SAFETY CORE within the first :data:`HEAD_LIMIT` characters of INSTRUCTIONS.
     in_core: bool = False
-    # (Until 2026-10-05 a promise could also be ``accounting_only`` — shown
-    # beside the separate accounting box and told only to a token holding
-    # ``athena:comptabilite`` — and carry ``fr_comptabilite`` /
-    # ``summary_fr_comptabilite`` variants for the screen that offered that
-    # box. The lawyer removed the scope: every promise is now told to every
-    # token, in one list. Until 2026-11-10 a promise also carried a
-    # ``summary_fr`` for the checkbox's summary, which restated the screen:
-    # the screen was cut short that day, and its list is said once.)
 
 
-# ── The write families ──────────────────────────────────────────────────
 
 FAMILIES: tuple[Family, ...] = (
     Family(
@@ -314,10 +241,7 @@ FAMILIES: tuple[Family, ...] = (
             "enregistrer et corriger des gabarits&nbsp;; relisez tout "
             "document <strong>transformé en gabarit</strong>"
         ),
-        # No brace in an index line: build_instructions runs str.format over
-        # it (for {phase_bulk_max}). The {{field}} syntax is create_template's
-        # own description, which is never formatted (tests/test_mcp_generation
-        # pins both).
+        # Index lines are formatted with str.format(); literal braces belong only in tool descriptions.
         instructions_en=(
             "`create_template`, `update_template` enregistrent ou corrigent "
             "un gabarit, version précédente conservée (`substitutions` : "
@@ -357,9 +281,6 @@ FAMILIES: tuple[Family, ...] = (
             "l'avocat ne l'a pas confirmée."
         ),
     ),
-    # Lot 5b — ACCOUNTING (plan D1, D2, D14, D16). Under its own scope,
-    # athena:comptabilite, and its own consent box until 2026-10-05, when
-    # the lawyer removed both: a write family like the others since.
     Family(
         key="accounting",
         label="ACCOUNTING",
@@ -373,9 +294,7 @@ FAMILIES: tuple[Family, ...] = (
             "inscrire, corriger, compenser et contre-passer des écritures au "
             "fidéicommis et au registre d'administration"
         ),
-        # The writers' own rule, verbatim (review of E3): the index line once
-        # read « what the bank shows », which excludes a cheque just written
-        # — recorded en_circulation, on no statement until it clears.
+        # Covers pending/unclearable entries only (en_circulation), not just bank-statement rows.
         instructions_en=(
             "`record_trust_entry`, `record_admin_entry`, "
             "`update_admin_entry`, `clear_register_entries`, "
@@ -405,49 +324,21 @@ FAMILIES: tuple[Family, ...] = (
 )
 
 
-# ── The promises ────────────────────────────────────────────────────────
 
-# The connector modules a « never » sweep reads: every ``mcp/*.py`` but this
-# registry (which names the forbidden calls, as strings, in order to forbid
-# them). The TOOL code — where a handler could reach a model — is the subset
-# :attr:`Never.forbidden_in_tool_code` applies to; the protocol layer
-# (OAuth store, idempotency claims) legitimately deletes its own bookkeeping.
+# Modules excluded from global AST sweeps; forbidden_in_tool_code applies to handlers only.
 SWEEP_EXCLUDED: frozenset[str] = frozenset({"mcp/disclosure.py"})
 TOOL_CODE_MODULES: frozenset[str] = frozenset({
     "mcp/handlers.py", "mcp/coverage.py", "mcp/import_audit.py",
 })
 
-# The register writers NO tool may reach, whatever its scope (lot 5b): the
-# reconciliations, the accounts and the inter-dossier transfer stay the
-# lawyer's, in the application. (Until 2026-11-10 the list also held
-# attach_receipt, and the promise said the connector never attached a
-# receipt; the lawyer then let Claude attach and replace one, through the
-# model's own door attach_uploaded_receipt — finalize_upload, purpose
-# piece_justificative —, which KEEPS a replaced file, so the « delete »
-# promise holds. That only finalize_upload reaches it, and that no tool
-# reaches the web's attach_receipt, is a derived reach test:
-# tests/test_mcp_accounting.py::
-# test_only_the_accounting_tools_reach_a_register_writer.) Named here rather
-# than by module:
-# the connector reads and writes the registers through
-# services/comptabilite, so importing the models is legitimate; calling one
-# of these is not. (Until lot 5b the list also held the entry writers —
-# create/update/clear/reverse, the card payment — and backed a promise that
-# NO tool touched the registers; the ACCOUNTING family reaches those now,
-# and what keeps them away from every other tool is a derived reach test,
-# tests/test_mcp_accounting.py::
-# test_only_the_accounting_tools_reach_a_register_writer.) Lot 5, step 5 split the one list
-# three ways — deleting an entry, the reconciliations and accounts, the
-# inter-dossier transfer —, each the forbidden calls of its OWN promise, so
-# the screen states each impossibility where its sweep backs it.
+# Register, reconciliation, account, and inter-dossier transfer writers forbidden across connector tools.
 _REGISTER_DELETERS: tuple[str, ...] = (
     "delete_transaction", "delete_card_payment",
 )
 _REGISTER_SETUP_WRITERS: tuple[str, ...] = (
     "create_reconciliation", "complete_reconciliation",
     "delete_reconciliation", "create_account", "update_account",
-    # 2026-11-10 — a reconciliation's bank statement (art. 32,
-    # models/releve_conciliation): the lawyer's, in the application only.
+    # Reconciliation bank statements (art. 32) remain web-only.
     "open_statement_upload", "file_staged_statement", "remove_statement",
     "erase_statement_object",
 )
@@ -458,15 +349,6 @@ _REGISTER_TRANSFER_WRITERS: tuple[str, ...] = (
 NEVERS: tuple[Never, ...] = (
     Never(
         key="delete",
-        # Lot 1b made cancelling a CAPABILITY (a task, an event, a Bookings
-        # request): the promise is about Athéna's records, which a
-        # cancellation keeps — the Outlook side of a cancelled event or of a
-        # refused request is disclosed by its family, beside the capability.
-        # Lot 4b: detaching a party from a dossier erases an array ENTRY —
-        # a LINK, never a record: the contact stays, and the model journals
-        # the detach in audit_events (dossier_party), which list_deletions
-        # reads. The screen says it beside the capability (the DOSSIERS
-        # line: « le contact reste »).
         fr="<strong>supprimer</strong> quoi que ce soit",
         en=(
             "rien SUPPRIMER (un élément annulé est conservé ; détacher une "
@@ -474,46 +356,24 @@ NEVERS: tuple[Never, ...] = (
         ),
         in_core=True,
         forbidden=(r"delete_\w+", r"record_deletion"),
-        # The protocol layer deletes its own bookkeeping (an expired OAuth
-        # client, a released idempotency claim) — never a user record. The
-        # tool code may not call a bare `.delete()` at all.
+        # Protocol layer deletes OAuth/idempotency bookkeeping only; handlers cannot call .delete().
         forbidden_in_tool_code=("delete",),
     ),
     Never(
         key="payment",
-        # A payment exists as exactly TWO register entries — an encaissement
-        # at administration, a fee payment from trust, each writing the
-        # payment onto its invoice: the register tools' descriptions name
-        # them; the screen's clause says where a payment lives (2026-11-10).
         fr=(
             "inscrire un <strong>paiement</strong> hors des registres "
             "comptables"
         ),
-        # A SAFETY CORE clause since contracts-1, part 2: only a register
-        # entry records a payment — written by the REGISTER, in the entry's
-        # own transaction; record_trust_entry and record_admin_entry name
-        # which.
         en=(
             "inscrire un paiement hors des registres comptables"
         ),
         in_core=True,
-        # Lot 5a (step 2): the ledger now STAGES the payment itself, through
-        # the pure payment_updates — swept too, so a handler cannot build a
-        # payment write of its own around the ledger's back. The two retired
-        # projection helpers and their deleted module stay listed: a helper
-        # reborn under the same name would be the same trap. Lot 5b's
-        # accounting tools reach a payment ONLY through the registers'
-        # models (services/comptabilite → models/admin_ledger,
-        # models/fee_payment), so the sweep stays global — and green.
+        # Sweeps direct payment helpers so payments stay atomic inside register transactions.
         forbidden=("record_payment", "payment_updates", "projeter_paiement",
                    "reduire_paiement"),
         forbidden_modules=("services.encaissements",),
     ),
-    # Lot 3b (BILL) falsified two promises and DELETED them: « it never
-    # changes an invoice's status — voiding included » (update_invoice sets
-    # envoyée / en_retard and voids) and « it never allocates an invoice
-    # number » (create_invoice draws the year's next one). What stays true
-    # is narrower, and each piece is its own promise below.
     Never(
         key="invoice_send",
         fr="<strong>envoyer</strong> une facture",
@@ -521,9 +381,7 @@ NEVERS: tuple[Never, ...] = (
             "ENVOYER une facture (marquer envoyée n'envoie rien)"
         ),
         in_core=True,
-        # Sending an invoice is an email: the connector never imports the
-        # email module (the client_message promise forbids it too — both
-        # stay, each for the claim it backs).
+        # Forbids email module alongside client_message to back both claims.
         forbidden_modules=("utils.courriel",),
     ),
     Never(
@@ -535,17 +393,12 @@ NEVERS: tuple[Never, ...] = (
             "marquer payée une facture par changement de statut"
         ),
         in_core=True,
-        # A payload promise: update_invoice's status enum has no « payée »,
-        # and the model's transitions never offer it (only record_payment's
-        # automatic flip writes it — forbidden by « payment »).
+        # update_invoice excludes « payée »; only atomic register payments set it.
         behavioural_test=(
-            "tests/test_mcp_billing_writes.py::"
+            "tests/mcp/test_mcp_billing_writes.py::"
             "test_update_invoice_can_never_mark_an_invoice_paid"
         ),
-        # Lot 3a: a write-off settles an invoice « payée » with no payment
-        # at all, and its cancellation reopens one — both the lawyer's, in
-        # the application. Swept, so no connector module can reach either
-        # door; the promise's text does not change.
+        # Sweeps write-off entrypoints (lawyer-only).
         forbidden=("write_off_remainder", "reverse_write_off"),
     ),
     Never(
@@ -555,43 +408,17 @@ NEVERS: tuple[Never, ...] = (
             "Ne jamais écarter en silence une entrée nommée sur une "
             "facture : une source inutilisable fait refuser toute la facture."
         ),
-        # create_invoice SKIPS an unusable source in silence unless told
-        # otherwise — so every connector call must say so.
+        # Requires explicit handling flag because create_invoice otherwise skips unusable sources.
         required_keywords=(("create_invoice", "require_all_sources"),),
         behavioural_test=(
-            "tests/test_mcp_billing_writes.py::"
+            "tests/mcp/test_mcp_billing_writes.py::"
             "test_every_connector_invoice_creation_requires_all_sources"
         ),
     ),
-    # Lot 4b DELETED « a dossier's status is set at CREATION and can never be
-    # changed here »: set_dossier_status changes it, through the same drain
-    # service (services/dossier_dav) the application's form uses. What stays
-    # true — update_dossier and complete_dossier never write a status, so no
-    # status reaches the model without its drain — is pinned by
-    # tests/test_mcp_import.py (the tripwire) and tests/test_mcp_dossier_
-    # writes.py.
-    # Lot 4b split « trust_identity »: record_kyc_status INSCRIBES a
-    # compliance check (update_kyc_status, source « mcp »), which falsified
-    # « never touches identity verification or conflict checks ». The trust
-    # half stays whole; what stays true of the compliance half is its own
-    # promise below (« kyc »).
-    # 2026-10-05 DELETED « trust » — « without the separate
-    # athena:comptabilite grant it never writes to trust accounting »: the
-    # lawyer removed that grant, and the ACCOUNTING family is a write family
-    # like the others. What the register tools still never do is the precise
-    # list below (« register_delete » … « account_number »), told to every
-    # token now.
+    # update_dossier/complete_dossier never accept status so set_dossier_status stays the sole DAV-drain door.
     Never(
         key="kyc",
-        # D7: a check the connector inscribes is PRESUMED — the model stamps
-        # its source « mcp », the fiche shows « à confirmer », the coverage
-        # report keeps it open — and the ONE way out is the lawyer's
-        # « Confirmer » (models/partie.confirm_kyc_status, which refuses the
-        # connector as a writer). A check the lawyer decided or confirmed is
-        # refused to an « mcp » write by the model (utils/kyc
-        # .apply_status_transition, update_kyc_status) — the behaviour is
-        # pinned; every connector call names its source (required keyword),
-        # and no write tool takes the stored compliance fields as input.
+        # Connector KYC writes stay presumed (« mcp ») until confirmed in UI; decided checks reject connector writes.
         fr=(
             "<strong>confirmer</strong> une vérification d'identité ou de "
             "conflits, ni changer la vôtre"
@@ -615,7 +442,7 @@ NEVERS: tuple[Never, ...] = (
             )
         ),
         behavioural_test=(
-            "tests/test_mcp_contact_writes.py::"
+            "tests/mcp/test_mcp_contact_writes.py::"
             "test_record_kyc_status_never_changes_or_confirms_the_lawyer_s_attestation"
         ),
     ),
@@ -626,60 +453,32 @@ NEVERS: tuple[Never, ...] = (
             "Ne jamais défaire silencieusement une annulation : rouvrir une "
             "tâche annulée exige `reopen_cancelled` à true."
         ),
-        # A four-state toggle: it sends annulée AND terminée back to
-        # à_faire, silently un-cancelling a cancelled task. Lot 1b's
-        # reopen_task replaced the promise « never reopens a closed task »
-        # (now false) with this narrower one, which stays true.
+        # Reopen toggle resets annulée/terminée back to à_faire; reopened tasks use reopen_task.
         forbidden=("toggle_task_complete",),
         behavioural_test=(
-            "tests/test_mcp_agenda_writes.py::"
+            "tests/mcp/test_mcp_agenda_writes.py::"
             "test_reopen_task_never_uncancels_without_the_explicit_flag"
         ),
     ),
     Never(
         key="client_message",
-        # « Tiers », never « extérieur » (review of L8): an event's copy in
-        # the lawyer's OWN Outlook calendar follows a reschedule or a
-        # cancellation (the mirror cron) — an effect outside Athéna that
-        # reaches nobody else. What this promise confines is what reaches
-        # ANOTHER person; the one thing that does is the BOOKINGS line's
-        # refusal, whose text is fixed.
+        # Confines outbound third-party contact to fixed-text Bookings refusal; Outlook mirror updates lawyer's calendar only.
         fr="<strong>écrire</strong> à un client ou à un tiers",
         en=(
             "rédiger un message vers un tiers hors du cabinet"
         ),
         in_core=True,
-        # The Graph verbs that send or rewrite something in a mailbox or a
-        # calendar, and the email module: no connector module and no
-        # service a tool reaches may name them. The one outbound call the
-        # connector reaches is services/rendez_vous → graph_calendrier
-        # .annuler_reservation(gid, REFUS_MOTIF), whose text no argument
-        # can carry — the behavioural test proves it.
+        # Sweeps Graph mail/calendar mutators; only fixed-text Bookings cancellation is reachable.
         forbidden=("envoyer", "graph_post", "graph_patch", "graph_delete"),
         forbidden_modules=("utils.courriel",),
         behavioural_test=(
-            "tests/test_mcp_hearing_writes.py::"
+            "tests/mcp/test_mcp_hearing_writes.py::"
             "test_a_refusal_sends_only_the_fixed_cancellation_text"
         ),
     ),
     Never(
         key="document",
-        # Lot 2A (T7) lifted a document's name, date, tags, folder and a
-        # PRESUMED category; T8 (fill_gabarit, create_document) lifted
-        # « never adds a new file to a dossier » — a generation or a copy
-        # is a NEW document. What stays forbidden is changing the FILE of a
-        # document that exists: the connector writes no byte itself (these
-        # GCS verbs appear in no connector module nor any service it
-        # reaches), and the two creators it reaches mint a fresh record and
-        # write a NEW object, create-only (ingest's if_generation_match=0).
-        # T9 (finalize_upload) files an upload the same way: a NEW document
-        # under the id its ticket reserved, never an existing one. T10
-        # (create_template, update_template) only READS a stored document:
-        # its bytes are copied into a TEMPLATE object, the document's own
-        # record and object untouched (tests/test_mcp_template_writes.py).
-        # Lot 2B (create_template's `substitutions`) templatizes an
-        # in-memory COPY of those bytes into the template object; the
-        # source stays byte-identical (tests/test_mcp_templatize.py).
+        # Connector can create new documents/templates but never overwrite bytes of an existing stored document.
         fr="modifier le <strong>fichier</strong> d'un document",
         en=(
             "Ne jamais modifier le FICHIER d'un document existant : un projet "
@@ -690,39 +489,26 @@ NEVERS: tuple[Never, ...] = (
             "rewrite", "compose",
         ),
         behavioural_test=(
-            "tests/test_mcp_generation.py::"
+            "tests/mcp/test_mcp_generation.py::"
             "test_no_generation_ever_touches_an_existing_document_file"
         ),
     ),
     Never(
         key="template_version",
-        # Lot 2A (T11): the TEMPLATES family replaces a template's FILE
-        # (update_template, finalize_upload in replace mode) — never in
-        # place. The model writes each version to its own v{N} object,
-        # create-only, and records a write-once versions/{N} entry; the one
-        # in force before stays stored and restorable (web « Rétablir »).
-        # No connector call can express an overwrite (the GCS byte verbs are
-        # the « document » promise's), so the behaviour is pinned instead.
+        # Template updates append write-once versions/{N} records and new v{N} objects; never overwrite in place.
         fr="perdre une version d'un <strong>gabarit</strong>",
         en=(
             "Ne jamais remplacer le fichier d'un gabarit sans conserver le "
             "précédent, rétablissable dans l'application."
         ),
         behavioural_test=(
-            "tests/test_mcp_template_writes.py::"
+            "tests/mcp/test_mcp_template_writes.py::"
             "test_a_new_file_is_installed_as_a_new_version_the_old_one_kept"
         ),
     ),
     Never(
         key="link",
-        # The documented exception to « no signed URL in tool output »
-        # (plan D4, lot 2A T9): begin_upload's upload_url, a WRITE-only
-        # resumable-session URI for ONE neutral staging object — the only
-        # capability any result carries (tests/test_mcp_framework_guards
-        # ._OUTPUT_NAME_EXEMPTIONS names it; tests/test_mcp_output_schemas
-        # scans every real payload's VALUES with that single pair allowed).
-        # The signers of the model layer are named so that no connector
-        # module or reached service can ever mint a READ link.
+        # Only begin_upload's write-only staging upload_url may appear in tool outputs; read signers remain swept.
         fr="obtenir un <strong>lien de lecture</strong> d'un fichier",
         en=(
             "Ne jamais remettre de lien pour lire ou télécharger un fichier "
@@ -733,24 +519,17 @@ NEVERS: tuple[Never, ...] = (
         forbidden=(
             "get_signed_url", "sign_blob_url", "generate_signed_url",
             "get_version_signed_url", "build_folder_zip_url",
-            # 2026-11-10 — the model signers that mint a 15-minute READ link
-            # of a stored file: a reconciliation's bank statement
-            # (models/releve_conciliation, reachable as an attribute of
-            # models.trust and models.admin_ledger) and a proof of identity.
+            # Model read-link signers for reconciliation statements and identity proofs stay swept.
             "consult_url",
         ),
         behavioural_test=(
-            "tests/test_mcp_framework_guards.py::"
+            "tests/mcp/test_mcp_framework_guards.py::"
             "test_no_output_at_all_declares_a_url_or_a_storage_path"
         ),
     ),
     Never(
         key="confirm",
-        # Split from « document » by lot 2A (T7): a category Claude sets is
-        # PRESUMED (D15), exactly like an analysis, and the ONE way out of
-        # « présumée » is the lawyer's own gesture — confirmer_categorie,
-        # confirmer_analyse, or his edit of the analysis (update_analyse:
-        # « éditer, c'est confirmer »).
+        # Connector categories/analyses stay presumed until confirmed or edited in UI.
         fr="<strong>confirmer</strong> une catégorie ou une analyse présumées",
         en=(
             "confirmer une catégorie ou une analyse présumées"
@@ -759,32 +538,14 @@ NEVERS: tuple[Never, ...] = (
         forbidden=(
             "confirmer_categorie", "confirmer_analyse", "update_analyse",
         ),
-        # Review of D25 (2026-09-29): the sweep above forbids the three
-        # gestures by NAME, and the first version of D25 breached the
-        # promise without naming any — the connector's own
-        # record_document_analysis KEPT `confirme: true` on a run the lawyer
-        # never read. The behaviour is pinned too.
         behavioural_test=(
-            "tests/test_document_analyse_d25.py::"
+            "tests/documents/test_document_analyse_precedence.py::"
             "test_no_connector_write_confirms_an_analysis_or_a_presumed_category"
         ),
     ),
     Never(
         key="active_template",
-        # Lot 2A (T9, decision D11): the first connector tools that write a
-        # template (finalize_upload creates one or installs a new version
-        # of one). The designation of THE note-d'honoraires and THE
-        # note-print template — printed on every client's invoice note —
-        # stays the lawyer's gesture in the application: a special kind is
-        # created NOT active, and a replacement never moves the
-        # designation (update_template writes only what changed). T10's
-        # create_template / update_template tools keep both rules: the
-        # model's metadata whitelist has no designation key, and a kind
-        # change on the designated template is refused.
-        # Fixups of lot 2A: the lawyer can now also WITHDRAW a designation
-        # (web « Retirer la désignation », clear_active_template) — forbidden
-        # to the connector alike: undesignating the note-d'honoraires
-        # template makes every invoice note refuse.
+        # Active invoice/note template designation and clear_active_template stay UI-only.
         fr="<strong>désigner un gabarit actif</strong>",
         en=(
             "Ne jamais désigner ni retirer le gabarit ACTIF de note "
@@ -792,22 +553,6 @@ NEVERS: tuple[Never, ...] = (
         ),
         forbidden=("set_active_template", "clear_active_template"),
     ),
-    # ── Lot 5 — what the ACCOUNTING tools never do ───────────────────────
-    # Until 2026-10-05 shown only beside the separate accounting box and
-    # told only to a token holding athena:comptabilite (``accounting_only``);
-    # the lawyer removed that scope, so every token is told them now. Swept
-    # over every connector module and reached service, as ever.
-    #
-    # Step 5 made this the FINAL set, the precise list that replaced
-    # « toucher au fidéicommis » (plan D1, D14): no entry deleted — the
-    # correction each register allows, said —, no reconciliation and no
-    # account, no transfer between dossiers, no cash withdrawal, no fee
-    # payment on a paper, unsent or provision-imputing invoice, no bank
-    # number shown. The lawyer's decisions of 2026-09-29 added two: no fee
-    # payment on another client's invoice (D21, in « fee_invoice ») and
-    # none to a payee other than the lawyer or his firm (D23, « fee_payee »). Lot 5b had two broader bullets (« register_setup »
-    # carried the deletion and the transfer; « trust_withdrawal » the
-    # invoice rules) and no word of the UNSENT invoice the model refuses.
     Never(
         key="register_delete",
         fr="<strong>supprimer</strong> une écriture comptable",
@@ -818,17 +563,12 @@ NEVERS: tuple[Never, ...] = (
             "`update_admin_entry` tant qu'elle est modifiable, sinon par "
             "contre-passation."
         ),
-        # The registers' deleters, named beside the « delete » promise's
-        # pattern (which matches them too): a promise about ENTRIES keeps
-        # its own sweep.
+        # Swept separately to back the register-entry promise independently of general delete.
         forbidden=_REGISTER_DELETERS,
     ),
     Never(
         key="register_setup",
-        # 2026-11-10: a reconciliation's bank statement (art. 32) is the
-        # lawyer's too — attached, replaced or removed in the application
-        # only (models/releve_conciliation); named on the screen in three
-        # words, since the connector now attaches an entry's RECEIPT.
+        # Reconciliation bank statements (art. 32) remain web-only.
         fr=(
             "<strong>concilier</strong> (relevé bancaire compris), créer ou "
             "modifier un compte"
@@ -848,12 +588,10 @@ NEVERS: tuple[Never, ...] = (
             "contre-passer une jambe d'un tel virement : seul l'avocat le "
             "fait dans l'application."
         ),
-        # The writer is swept; the reversal of a leg is refused by the
-        # handler before the model (a leg's reversal moves one client's
-        # funds back to another) — pinned by its behavioural test.
+        # Reversing a transfer leg moves funds between clients and is refused by the handler.
         forbidden=_REGISTER_TRANSFER_WRITERS,
         behavioural_test=(
-            "tests/test_mcp_accounting.py::"
+            "tests/mcp/test_mcp_accounting.py::"
             "test_a_transfer_between_dossiers_is_never_reversed_here"
         ),
     ),
@@ -864,11 +602,10 @@ NEVERS: tuple[Never, ...] = (
             "Ne jamais retirer du fidéicommis en espèces (art. 57 — le "
             "remboursement en espèces art. 72 s'inscrit dans l'application)."
         ),
-        # The model refuses a cash withdrawal unless it cites the art. 72
-        # cash receipt — so no tool may even DECLARE that input.
+        # Model requires art. 72 cash-receipt number on cash withdrawals; input stays undeclared.
         forbidden_inputs=(("*", "cash_receipt_id"),),
         behavioural_test=(
-            "tests/test_mcp_accounting.py::"
+            "tests/mcp/test_mcp_accounting.py::"
             "test_record_trust_entry_never_withdraws_cash_nor_pays_a_paper_or_provision_invoice"
         ),
     ),
@@ -884,26 +621,14 @@ NEVERS: tuple[Never, ...] = (
             "celui dont les fonds sortent du fidéicommis (ou sans client "
             "nommé dans un dossier à plusieurs clients)."
         ),
-        # The model refuses an unsent invoice (facture_non_émise), a
-        # provision (facture_avec_provision) and — decision D21, 2026-09-29 —
-        # another client's invoice (facture_autre_client) — or one naming
-        # no client in a dossier of several (facture_sans_client) — on
-        # every path, and
-        # the external-invoice path unless its caller turns it on — the web
-        # form does, the connector never (allow_external_ref=False): no
-        # tool may even DECLARE the paper-invoice input. The same test pins
-        # all five refusals.
+        # Unsent, provision, other-client, unattributed-multi-client, and external paper invoices are refused.
         forbidden_inputs=(("*", "invoice_external_ref"),),
         behavioural_test=(
-            "tests/test_mcp_accounting.py::"
+            "tests/mcp/test_mcp_accounting.py::"
             "test_record_trust_entry_never_withdraws_cash_nor_pays_a_paper_or_provision_invoice"
         ),
     ),
-    # Decision D23 (2026-09-29, art. 58 — « chèque tiré à l'ordre de
-    # l'avocat »): the payee of a fee payment is the lawyer or his firm, as
-    # the firm profile names them — the MODEL refuses any other
-    # (models/fee_payment, web included), and the connector's handler
-    # repeats it naming `counterparty`.
+    # Art. 58 restricts fee-payment payee to the lawyer or firm (checked in model and handler).
     Never(
         key="fee_payee",
         fr=(
@@ -915,7 +640,7 @@ NEVERS: tuple[Never, ...] = (
             "l'avocat ou son cabinet tels qu'inscrits au profil (art. 58)."
         ),
         behavioural_test=(
-            "tests/test_mcp_accounting.py::"
+            "tests/mcp/test_mcp_accounting.py::"
             "test_d23_the_payee_is_the_lawyer_or_his_firm"
         ),
     ),
@@ -924,19 +649,14 @@ NEVERS: tuple[Never, ...] = (
         fr="afficher un <strong>numéro de compte</strong>",
         en="Ne jamais afficher de numéro de transit ou de compte bancaire.",
         behavioural_test=(
-            "tests/test_mcp_accounting.py::"
+            "tests/mcp/test_mcp_accounting.py::"
             "test_no_accounting_payload_ever_carries_a_transit_or_account_number"
         ),
     ),
 )
 
 
-# ── Derivations ─────────────────────────────────────────────────────────
-
-#: The ``str.format`` fields an index line (``Family.instructions_en``) may
-#: carry, each filled by :func:`build_instructions` from the registry — the
-#: reclassifiers' and the bulk creators' batch ceilings. No other brace may
-#: stand in an index line (tests/test_mcp_generation pins it).
+#: Format fields substituted into ``Family.instructions_en``; no other braces allowed.
 INDEX_FIELDS: tuple[str, ...] = ("phase_bulk_max", "entry_bulk_max")
 
 
@@ -951,7 +671,6 @@ def families_for(scope: str) -> tuple[Family, ...]:
 
 
 def _never_fr(never: Never) -> Markup:
-    # Static constants of this module, never request data: safe to mark.
     return Markup(never.fr)  # nosec B704 — module constant, no user input
 
 
@@ -964,63 +683,33 @@ class ConsentLine(NamedTuple):
 
 
 def _consent_line(family: Family) -> ConsentLine:
-    # Static constants of this module, never request data: safe to mark.
     return ConsentLine(family.key, family.title_fr,
                        Markup(family.consent_fr))  # nosec B704 — module constant
 
 
 def consent_context() -> dict:
-    """What ``templates/mcp/consent.html`` renders from the registry:
-    ``write_families`` — one :class:`ConsentLine` each, in order, the
-    ACCOUNTING family's among them since 2026-10-05 —, and ``nevers``, every
-    promise's short clause, in order, in one « jamais » list. Nothing is said
-    twice (2026-11-10: the per-family partials and the checkbox's summary,
-    which restated them, are gone)."""
+    """Build consent-screen context (``write_families`` and ``nevers``) from the registry."""
     return {
         "write_families": [_consent_line(f) for f in families_for(SCOPE_WRITE)],
         "nevers": [_never_fr(n) for n in NEVERS],
     }
 
 
-# ── INSTRUCTIONS (finitions, contracts-1; the 2 048-character head) ───────
-#
-# A real client CUTS the field: Claude Code truncates the server
-# instructions — and each tool description — at 2 048 characters
-# (CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH), and this connector's production
-# text reached a session cut after its 2 048th character while it had grown
-# to 22-26 KB of family prose with the protocol rules last. Part 2 of
-# contracts-1 moved a SAFETY CORE to the front; the CONVENTIONS (money,
-# dates, ids, provenance) still came LAST, after ~4 KB of index, so every
-# truncating client lost them. The text now opens on a HEAD — the SAFETY
-# CORE (what can never happen, the one outbound effect, confirm-before-
-# writing, the idempotency and etag discipline, re-read before retrying)
-# then the CONVENTIONS — complete within the first 2 048 characters
-# (HEAD_LIMIT); then the index (one line per family naming its tools),
-# READ-CONTENT, the scope sentence and the remaining promises. The detailed
-# rules live in each tool's DESCRIPTION, which a model reads before it calls
-# the tool. tests/test_mcp_descriptor_budget.py pins the head's position and
-# completeness, and the total size (INSTRUCTIONS_CAP) of every variant.
-
-#: What a client cutting the field must still have read: the SAFETY CORE
-#: and the CONVENTIONS, whole, within this many characters (Claude Code's
-#: default cut — measured in characters, as the client counts).
+# INSTRUCTIONS open with SAFETY CORE + CONVENTIONS inside HEAD_LIMIT chars so truncating clients never lose them.
+#: Maximum char/byte budget for SAFETY CORE + CONVENTIONS at the start of INSTRUCTIONS.
 HEAD_LIMIT = 2_048
 
-# The opening of the core — the product, then what the core is for.
 _CORE_LEAD_EN = (
     "Pallas Athena (pratique de litige civil québécois, utilisateur unique). "
     "NOYAU DE SÉCURITÉ — lire avant TOUTE écriture."
 )
 
-# The one effect reaching outside the practice, stated with the promises.
 _CORE_OUTBOUND_EN = (
     "UN SEUL effet joint un tiers hors du cabinet (`decide_rendez_vous`) : "
     "confirmer portail envoie l'invitation Teams ; refuser Bookings annule la "
     "réunion Outlook du client et l'en avise."
 )
 
-# The write protocol: confirm, idempotency (in flight / uncertain /
-# interrupted / committed), the etag, and re-read before any retry.
 _CORE_PROTOCOL_EN = (
     "Écritures permanentes (synchro téléphone possible) : lire d'abord ; "
     "confirmer avec l'utilisateur sauf instruction permanente. "
@@ -1033,8 +722,7 @@ _CORE_PROTOCOL_EN = (
     "Lire la description de l'outil d'abord."
 )
 
-# The conventions a caller needs to READ any result and to WRITE any
-# argument — merged and kept within HEAD_LIMIT characters and UTF-8 bytes.
+# Combined conventions kept within HEAD_LIMIT characters and UTF-8 bytes.
 _CONVENTIONS_EN = (
     "CONVENTIONS : Données en français ; notes Markdown, HTML brut refusé. "
     "Montants : `*_cents` entier + `*_display` (CAD). Horodatages ISO 8601 "
@@ -1078,9 +766,7 @@ def conventions_en() -> str:
 
 
 def instructions_head_en() -> str:
-    """The HEAD of INSTRUCTIONS: the SAFETY CORE, then the CONVENTIONS —
-    identical in every variant, and complete within :data:`HEAD_LIMIT`
-    characters and UTF-8 bytes (tests/test_mcp_descriptor_budget.py)."""
+    """SAFETY CORE + CONVENTIONS header kept within :data:`HEAD_LIMIT` characters and UTF-8 bytes."""
     return f"{safety_core_en()} {conventions_en()}"
 
 

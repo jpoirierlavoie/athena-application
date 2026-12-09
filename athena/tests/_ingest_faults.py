@@ -1,20 +1,10 @@
-"""Fault injection for the « incertain » lot (2026-11-06): a document
-record whose commit ANSWER is lost, and a store that then cannot read it.
-
-Shared by the tests of every caller of the document ingestion — the model,
-the upload page, Réception, the receipt copy, the generations and the
-connector — so each plays the SAME failure on the shared fake Firestore
-(``tests/_fake_firestore.py``). The fake sits below the GAPIC retry
-wrapper, so the client's own retry of a lost commit is played here,
-verbatim (``retry_answers_exists``).
-"""
+"""Shared Firestore fault-injection helpers simulating lost document commit responses
+and subsequent read outages on tests/_fake_firestore.py."""
 
 from google.api_core.exceptions import AlreadyExists
 
 
 def _record_id(server, write) -> str:
-    """The id of a top-level ``documents/{id}`` record *write* creates or
-    updates, else ``""`` (a subcollection entry, another collection)."""
     rel = server.rel(server._write_name(getattr(write, "_pb", write)))
     parts = rel.split("/")
     if len(parts) == 2 and parts[0] == "documents":
@@ -24,13 +14,7 @@ def _record_id(server, write) -> str:
 
 def lose_answer_then_unreadable(fake, monkeypatch, *, land=True, skip_ids=(),
                                 retry_answers_exists=False) -> dict:
-    """The first commit writing a ``documents/{id}`` record (``id`` not in
-    *skip_ids*) LANDS — or not, with ``land=False`` — then RAISES, as a
-    connection reset after (or before) the server's commit would; with
-    *retry_answers_exists* it lands and the client's retry of it is
-    answered ``AlreadyExists``. From then on every read of that record
-    fails, until the test sets ``state["dead"] = None``: the store answers
-    again. Returns that state (``dead`` — the record's id once armed)."""
+    """Simulate a commit write whose response is lost (optionally landing) followed by read failures."""
     server = fake._fake_server
     real_commit, real_get = server.commit, server.batch_get_documents
     state = {"armed": True, "dead": None}
@@ -62,9 +46,7 @@ def lose_answer_then_unreadable(fake, monkeypatch, *, land=True, skip_ids=(),
 
 
 def unreadable_after_commit(fake, monkeypatch, record_id: str) -> dict:
-    """``documents/{record_id}`` commits normally; from that commit on,
-    every read of it fails (until ``state["dead"] = None``) — the store
-    going dark right after ANOTHER call filed the record."""
+    """Fail all subsequent reads of record_id after its commit until state['dead'] is cleared."""
     server = fake._fake_server
     real_commit, real_get = server.commit, server.batch_get_documents
     state = {"dead": None}
@@ -89,9 +71,7 @@ def unreadable_after_commit(fake, monkeypatch, record_id: str) -> dict:
 
 
 def unreadable_documents(fake, monkeypatch, *paths: str) -> dict:
-    """Every read naming one of *paths* (``"dossiers/d1"``…) fails, until
-    the test empties ``state["paths"]`` (the store answers again).
-    ``state["refused"]`` lists the paths whose read was refused, in order."""
+    """Fail reads on paths until state['paths'] is cleared, recording refused paths."""
     server = fake._fake_server
     real_get = server.batch_get_documents
     state = {"paths": set(paths), "refused": []}

@@ -1,31 +1,10 @@
-"""« Paramètres » — profil du cabinet, affichage + sécurité du compte.
+"""« Paramètres » — profil du cabinet, affichage, intégrations et sécurité.
 
-Le profil est un formulaire ordinaire : POST puis redirection, jamais htmx.
-Ce n'est pas une préférence de style — htmx 2.0.4 n'échange QUE les réponses
-2xx, donc un fragment d'erreur rendu en 4xx ne paraît jamais à l'écran, et
-un formulaire de validation est par nature une surface de messages d'erreur.
-La forme POST + redirection supprime le piège au lieu de le contourner : une
-erreur se rend en re-rendant la page en **200**, un succès redirige.
-
-La section « Sécurité » a son PROPRE URL, et pas un onglet du même document.
-Deux raisons, deux modes de panne : cette page charge 139 Ko de SDK d'auth et
-instancie un widget reCAPTCHA vivant, qu'une page ouverte pour corriger un
-numéro de télécopieur n'a pas à porter ; et sur un document unique, un clic
-sur « Enregistrer » au milieu d'un envoi de code détruirait le
-`verificationId` en cours, brûlant un SMS payé et consommant le jeton
-reCAPTCHA. Le fil entre les deux est un `<a href>` ordinaire.
-
-Le blueprint est le SIEN, et il n'est JAMAIS ajouté à un `csrf.exempt` :
-c'est un POST de navigateur. `/parametres` ne tombe sous aucun préfixe
-exempté (`/_ah/`, `UPLOAD_PATHS`, `_is_template_upload_path`, les préfixes
-exempts d'App Check) — contrairement à `/auth/`, ce qui est précisément
-pourquoi la page de sécurité ne porte aucun attribut `hx-*`.
-
-L'onglet « Affichage » suit la même forme (POST puis redirection, jamais
-htmx), mais ce qu'il enregistre n'est PAS dans Firestore : c'est un témoin
-par appareil (`utils/theme.py` dit pourquoi), le seul que l'application pose
-hors de `session`, écrit par ce seul POST et jamais journalisé — un réglage
-d'apparence d'un appareil n'a rien à faire dans un journal.
+Les formulaires utilisent POST + redirection (jamais htmx) car ``/parametres``
+n'est exempté ni du CSRF ni d'App Check, et une validation refusée re-rend
+en 200. La page « Sécurité » vit sur sa propre URL pour isoler le SDK Auth,
+reCAPTCHA et le témoin SMS. « Affichage » écrit uniquement un témoin local
+(non stocké dans Firestore et non journalisé).
 """
 
 import re
@@ -104,10 +83,7 @@ from utils.theme import (
 
 settings_bp = Blueprint("settings", __name__, url_prefix="/parametres")
 
-# Ce que le formulaire soumet, dans l'ordre où il l'affiche. Le formulaire
-# poste TOUJOURS le bloc entier : c'est ce qui rend l'effacement d'un champ
-# possible (une clé présente et vide efface) et ce qui rend inoffensif le
-# complètement d'adresse de `apply_address_defaults`.
+# Poste le bloc entier pour permettre l'effacement (clé présente et vide).
 _FORM_FIELDS: tuple[str, ...] = (
     "nom",
     "organisation",
@@ -127,12 +103,7 @@ _FORM_FIELDS: tuple[str, ...] = (
 
 
 def _prefill(cab: dict) -> dict:
-    """Le profil stocké, préparé pour le formulaire.
-
-    Les téléphones sont stockés en E.164 et affichés en forme locale — la
-    même que celle qu'imprime chaque document. `normalize_phone` accepte les
-    deux, donc l'aller-retour du formulaire est sûr.
-    """
+    """Format stored E.164 phone numbers to local display format for editing."""
     form = {key: cab.get(key, "") or "" for key in _FORM_FIELDS}
     form["telephone"] = display_phone(cab.get("telephone", "") or "")
     form["telecopieur"] = display_phone(cab.get("telecopieur", "") or "")
@@ -161,9 +132,6 @@ def cabinet_update():
     doc, errors = update_cabinet(data)
     if errors:
         log_settings_event("cabinet_refused", error_count=len(errors))
-        # 200, pas 4xx : c'est un message destiné à être LU. On réaffiche ce
-        # qui a été soumis plutôt que le stocké, sinon la correction se fait
-        # à l'aveugle.
         return render_template(
             "settings/index.html",
             onglet="profil",
@@ -180,10 +148,7 @@ def cabinet_update():
 
 
 def _affichage_page(erreur: str = "", enregistre: bool = False) -> str:
-    # Le choix courant vient du TÉMOIN, jamais de la valeur postée : une
-    # valeur refusée ne doit ni s'afficher comme choisie ni teinter la page.
-    # D'où aussi le nom `actuel`, et jamais `ui_theme` — une valeur passée à
-    # render_template sous ce nom l'emporterait sur le processeur de contexte.
+    # Utiliser `actuel` (issu du témoin) plutôt que `ui_theme` pour éviter d'écraser le contexte.
     return render_template(
         "settings/affichage.html",
         onglet="affichage",
@@ -206,8 +171,7 @@ def affichage() -> str:
 @settings_bp.route("/affichage/enregistrer", methods=["POST"])
 @login_required
 def affichage_update():
-    # La chaîne EXACTE — jamais sanitize() ni strip() d'abord : une valeur
-    # qu'il faudrait nettoyer est refusée, pas réparée.
+    # Valider la chaîne exacte avant toute normalisation.
     theme = parse_theme(request.form.get("theme"))
     if theme is None:
         choix = ", ".join(THEME_LABELS[v] for v in VALID_THEMES[:-1])
@@ -219,11 +183,7 @@ def affichage_update():
         )
 
     resp = redirect(url_for("settings.affichage", ok="1"))
-    # Hôte seul (aucun Domain) : le portail, sur un autre hôte, ne le reçoit
-    # jamais. Secure TOUJOURS, jamais lu de la configuration ni de
-    # request.is_secure (TLS se termine avant gunicorn) : la production est
-    # HTTPS de bout en bout, et Chrome comme Firefox acceptent un témoin
-    # Secure sur localhost en développement.
+    # Témoin hôte-seul Secure (même derrière terminaison TLS en amont).
     resp.set_cookie(
         THEME_COOKIE,
         theme,
@@ -236,10 +196,6 @@ def affichage_update():
     return resp
 
 
-# Les quatre valeurs fixées au déploiement, avec l'autre moitié de
-# l'opération NOMMÉE. Le motif est écrit dans utils/integrations_defaults ; ce
-# qui vit ici est sa formulation à l'écran, parce qu'une ligne en lecture
-# seule qui ne dit pas POURQUOI se lit comme un oubli.
 _DEPLOY_ONLY_FR: dict[str, tuple[str, str]] = {
     "graph_tenant_id": (
         "Identifiant de locataire Entra",
@@ -354,12 +310,7 @@ def _integrations_context(rec: dict, provenance: str, **over) -> dict:
 @settings_bp.route("/integrations")
 @login_required
 def integrations() -> str:
-    """« Paramètres → Intégrations » — les neuf réglages modifiables.
-
-    POST + redirection, jamais htmx : `/parametres` n'est sous aucun préfixe
-    exempté d'App Check, et un fragment d'erreur en 4xx ne paraîtrait jamais
-    (htmx n'échange que les 2xx). Un refus se re-rend donc à 200.
-    """
+    """« Paramètres → Intégrations »."""
     rec, provenance = get_integrations_state()
     return render_template(
         "settings/integrations.html",
@@ -429,9 +380,7 @@ def integrations_update():
         "bookings_type_defaut": sanitize(
             f.get("bookings_type_defaut", ""), max_length=120
         ),
-        # Une case non cochée n'est PAS soumise : l'absence est un faux, pas
-        # une clé manquante. Le contrat de présence de `_normalize` rendrait
-        # sinon impossible de DÉCOCHER la case.
+        # Checkbox absente signifie False (sinon la normalisation par présence conserverait True).
         "bookings_debug_payload": f.get("bookings_debug_payload") == "on",
         "graph_sender_name": sanitize(
             f.get("graph_sender_name", ""), max_length=200
@@ -444,8 +393,6 @@ def integrations_update():
     doc, errors = update_integrations(data)
     if errors:
         log_settings_event("integrations_refused", error_count=len(errors))
-        # 200, et on réaffiche CE QUI A ÉTÉ SOUMIS — sinon la correction se
-        # fait à l'aveugle.
         soumis = {**_integrations_form(before), **{
             k: f.get(k, "") for k in (
                 "bookings_subject_keywords", "bookings_type_par_mot_cle",
@@ -628,20 +575,7 @@ def rendez_vous_tester() -> str:
 @settings_bp.route("/securite")
 @login_required
 def securite() -> str:
-    """La section sécurité — mot de passe et second facteur.
-
-    Tout se joue dans le navigateur, contre Google : `firebase-admin` 7.4.0
-    n'a AUCUNE surface MFA (ni inscription, ni désinscription, ni même un
-    décompte), donc le serveur ne peut pas connaître l'état des facteurs et
-    ne rend ici qu'un cadre.
-
-    `user_uid` est la garde d'identité : l'état Firebase de ce navigateur
-    vit dans son propre IndexedDB, indépendamment du témoin Flask, si bien
-    qu'une session valide peut coexister avec une identité Firebase absente
-    ou DIFFÉRENTE. Sans cette valeur, la page ne pourrait pas distinguer les
-    deux et présenterait « aucun facteur » — ce que fait l'écran actuel, et
-    qui est un mensonge aux conséquences de verrouillage.
-    """
+    """« Paramètres → Sécurité » (géré côté navigateur car ``firebase-admin`` n'expose pas MFA)."""
     return render_template(
         "settings/securite.html",
         onglet="securite",
@@ -651,11 +585,7 @@ def securite() -> str:
     )
 
 
-# Vocabulaire FERMÉ du journal de sécurité. Tout le reste est refusé et
-# RIEN n'est journalisé — une valeur libre venue du navigateur ne doit
-# jamais atteindre un journal.
-# La FORME d'un code d'erreur Firebase — bornée, jamais une liste fermée :
-# voir la note au point d'usage dans `securite_journal`.
+# Format borné des codes d'erreur Firebase acceptés en journalisation.
 _CODE_ERREUR_RE = re.compile(r"^auth/[a-z0-9-]{1,48}$")
 
 _EVENEMENTS_JOURNAL: frozenset = frozenset({
@@ -667,33 +597,12 @@ _EVENEMENTS_JOURNAL: frozenset = frozenset({
     "reauth_failed",
 })
 
-# Le nom qui ATTEINT le journal est la valeur de cette table — la constante
-# du serveur —, jamais la chaîne postée, qui ne sert que de CLÉ (2026-09-30,
-# CodeQL py/log-injection). Le test d'appartenance suffisait déjà à fermer le
-# vocabulaire ; la table fait en sorte que ce qui est écrit ne vienne pas du
-# navigateur du tout.
+# Valeurs issues d'une table serveur plutôt que de la requête (CodeQL py/log-injection).
 _JOURNAL_EVENTS: dict[str, str] = {nom: nom for nom in _EVENEMENTS_JOURNAL}
 
 
-# Les quatre sections du rapport, dans l'ordre d'affichage, avec leur
-# en-tête FRANÇAIS et ce que la section veut dire. Le module de contrôle rend
-# des identifiants de section en anglais (il est développeur-facing et ses
-# messages le sont aussi) ; la présentation vit ici.
 def _ligne_rendue(row) -> dict:
-    """Une ligne du rapport — plus, si c'est une ligne de Secret Manager,
-    la recette qui la répare.
-
-    La recherche passe par `secret_by_id`, c'est-à-dire par une TABLE FERMÉE,
-    et elle vit ICI plutôt que dans le gabarit. `detail["secret_id"]` vient
-    d'un rapport ; une ligne qui en porterait un jour une chaîne arbitraire
-    ne doit pas pouvoir devenir une ligne de shell sur une page dont le
-    métier entier est « copiez ceci et exécutez-le ». Un identifiant inconnu
-    rend une liste vide, donc aucun bloc ne paraît du tout.
-
-    Le projet est passé explicitement : une commande à `--project=` vide vise
-    le projet ACTIF de `gcloud`, ce qui est exactement comment on écrit dans
-    le projet de quelqu'un d'autre. Vide, `gcloud_recipe` rend `$PROJECT`.
-    """
+    """Associe chaque ligne de rapport à sa recette Secret Manager via la table fermée ``secret_by_id``."""
     secret = secret_by_id(str(row.detail.get("secret_id", "")))
     return {
         "level": row.level,
@@ -744,29 +653,7 @@ _SECTIONS_FR: tuple[tuple[str, str, str], ...] = (
 @settings_bp.route("/configuration")
 @login_required
 def configuration() -> str:
-    """« Paramètres → Configuration » — l'état du déploiement, en lecture.
-
-    LECTURE SEULE, et GET seulement : un test épingle l'inventaire des
-    méthodes de la route. Aucun JavaScript, aucun attribut `hx-*`.
-
-    Elle rend le MÊME rapport que `python -m scripts.check_config`, par les
-    mêmes tables et les mêmes prédicats (`utils/config_checks`). C'est le
-    point : ce script existait déjà, savait déjà repérer un
-    `cf-origin-secret` absent — et rien ne l'exécutait, ce qui est
-    exactement comment le contrôle d'origine est resté éteint des mois sans
-    que rien ne le signale.
-
-    Aucun cache : une page de diagnostic qui montre un état périmé est pire
-    qu'aucune page. En production cela coûte six lectures Secret Manager par
-    affichage, ce qui est sans conséquence sur une page qu'on ouvre pour
-    diagnostiquer.
-
-    LE BADGE IGNORE L'HYGIÈNE DE FORK, à dessein. Sur le déploiement
-    d'origine cette section porte ~25 avertissements parfaitement normaux ;
-    les compter dans l'en-tête apprendrait à ignorer la page, et c'est
-    précisément l'attention qu'un secret manquant réclame. Elle garde donc
-    son propre compte, séparé et étiqueté.
-    """
+    """« Paramètres → Configuration » — rapport en direct sans cache (badge hors hygiène de fork)."""
     rapport = config_checks.run_all()
     par_section = dict(rapport.sections())
 
@@ -804,22 +691,7 @@ def configuration() -> str:
 @login_required
 @limiter.limit("30 per hour")
 def securite_journal() -> tuple[Response, int]:
-    """Journal des changements de sécurité. 204, jamais bloquant.
-
-    Le mot de passe et les facteurs changent DANS LE NAVIGATEUR, contre
-    Google : `firebase-admin` 7.4.0 n'expose aucune surface MFA, donc le
-    serveur ne peut ni les lire ni les écrire. Sans cette route, un
-    changement de second facteur survenu six semaines plus tôt n'aurait
-    aucune trace nulle part.
-
-    Son propre seau de débit — JAMAIS `RATE_LIMIT_LOGIN`, dont les 5 par
-    minute contraignent déjà le rafraîchissement de session qui suit un
-    changement de mot de passe.
-
-    Un 4xx est correct ici : l'appelant est un `fetch` machine, aucun htmx
-    n'est en jeu, donc la règle « une erreur à lire voyage en 2xx » ne
-    s'applique pas. Rien ne LIT ce journal pour décider quoi que ce soit.
-    """
+    """Journal d'audit des changements sécurité navigateur (seau dédié, 204/400)."""
     evenement = _JOURNAL_EVENTS.get((request.form.get("event") or "").strip())
     if evenement is None:
         return jsonify({"ok": False}), 400
@@ -828,26 +700,14 @@ def securite_journal() -> tuple[Response, int]:
     brut = (request.form.get("factor_count") or "").strip()
     if brut:
         try:
-            # Borné : c'est le seul nombre qui dise, après coup, si le
-            # compte était exposé au verrouillage. La provenance est
-            # nommée dans la clé — elle vient du client.
             fields["factor_count_client"] = max(0, min(10, int(brut)))
         except ValueError:
-            # Un nombre illisible est écarté, jamais deviné : l'événement
-            # lui-même reste bon à consigner.
             pass
 
-    # Le code Firebase d'un échec. Il vient du NAVIGATEUR, donc il est
-    # borné par sa FORME plutôt que par une liste : les codes évoluent avec
-    # le SDK, et une liste fermée ici ferait taire précisément le code
-    # inattendu qu'on veut apprendre. `auth/` + minuscules, tirets et
-    # chiffres, 48 caractères au plus — assez pour tout code réel, trop peu
-    # pour y glisser autre chose. La provenance est nommée dans la clé.
     code = (request.form.get("error_code") or "").strip()
     if code and len(code) <= 64 and _CODE_ERREUR_RE.match(code):
         fields["error_code_client"] = code
 
-    # Aucun autre champ libre : les clés inconnues sont ignorées ENTIÈREMENT.
     resultat = "failure" if evenement.endswith("_failed") else "success"
     log_auth_event(evenement, resultat, **fields)
     return Response(status=204), 204

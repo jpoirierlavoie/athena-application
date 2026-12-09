@@ -1,13 +1,4 @@
-"""The « Types d'écritures » page's cards (lot 7 of 2026-11-11).
-
-What each entry type of the two registers does, derived from the model —
-the declared tables (``admin_ledger.ENTRY_TYPES``, ``trust.PURPOSE_TYPES``),
-the rule sets they restate, the cash-flow lines and the statements'
-sentences (``models/financial_statements``) — never written by hand: a
-type changing its rules changes its card.
-
-PURE: no Firestore read, no Flask. The route renders what this returns.
-"""
+"""Pure derivation of « Types d'écritures » cards from ``admin_ledger`` and ``trust`` tables."""
 
 from models import admin_ledger as al
 from models import financial_statements as fs
@@ -110,12 +101,10 @@ def _trust_card(purpose: str, purpose_type) -> dict:
 
 
 def administration() -> list[tuple[str, list[dict]]]:
-    """``[(family label, [card])]``: every administration type, family by
-    family (``admin_ledger.KIND_FAMILIES``), each once."""
+    """Return ``[(family_label, [card])]`` for all administration entry types."""
     groups = [(label, [_admin_card(kind, al.ENTRY_TYPES[kind]) for kind in kinds])
               for label, kinds in al.kinds_by_family(al.VALID_KINDS)]
-    # The form's « Virement interne » is no stored kind: its link opens the
-    # first of the two virement cards.
+    # Attach virtual form alias (« Virement interne ») to its first matching card.
     seen: set = set()
     for _label, cards in groups:
         for card in cards:

@@ -1,28 +1,13 @@
-"""« Journal des honoraires » — the Barreau's fee-journal sheet.
+"""« Journal des honoraires » PDF renderer (legal landscape).
 
-Modelled on the Barreau du Québec's own template: legal paper, landscape,
-one row per invoice, thirteen columns. Two deliberate departures from that
-sheet, per the practitioner (2026-08-10): its top grouping band
-(Facturation / Détail de la facture / Paiement) is dropped as noise, and its
-historical rate footnotes are not reproduced — they describe the pre-2013
-QST regimes this application never issued under, and each invoice carries
-the rate it was actually issued at. A third since lot 3a of « Factures :
-retard, radiation, intérêts » (2026-11-12): a fourteenth column, « Radié »,
-before « Solde » — what stands written off the invoice, taxes included
-(``models.invoice.written_off_of``), which the balance subtracts beside
-« Sommes reçues ». The money columns gave up a little width for it, and the
-widest value each holds still fits (a test measures that).
+Fourteen-column layout based on the Barreau du Québec fee-journal model (without
+the top grouping band or pre-2013 QST footnotes, adding « Radié » before « Solde »).
+Uses plain single-line clipped strings with fr-CA formatting instead of
+``utils.export_pdf`` Paragraphs so rows never wrap onto multiple lines.
 
-A dedicated builder rather than ``utils.export_pdf``: that one wraps cells
-in Paragraphs (rows that fold onto themselves — precisely what a journal
-must not do), formats money as « 1150.00 $ », and only knows LETTER. Here
-every cell is a plain string clipped to its column, so a row can neither
-wrap nor overflow into its neighbour, and money is fr-CA throughout.
-
-Font trap (documented in export_pdf.py): importing utils.export_pdf is what
-registers NotoSerif; SimpleDocTemplate needs ``initialFontName``, and the
-page callbacks must call ``canvas.setFont`` explicitly or the deploy gate's
-« no Helvetica » assertion fires.
+Font trap (see ``export_pdf.py``): importing ``utils.export_pdf`` registers
+NotoSerif; ``SimpleDocTemplate`` needs ``initialFontName`` and page callbacks
+must call ``canvas.setFont`` explicitly to avoid Helvetica fallback.
 """
 
 import io
@@ -55,24 +40,8 @@ class Column(NamedTuple):
     clip: bool = False    # may be ellipsised to fit — see below
 
 
-# The sheet, in reading order — Date · Client · N/Réf · N° de note, which is
-# the Barreau model's own (« Date de la facture | Nom du client | No Dossier
-# Références | # Facture »). The ratios spend the whole legal-landscape width,
-# which is what keeps every row on a single line.
-#
-# ORDER LIVES HERE ALONE: every consumer reads ``key``, so re-ordering is a
-# permutation of this table and cannot silently shift a column's content the
-# way a parallel positional list would.
-#
-# CLIENT IS THE ONLY CLIPPABLE COLUMN. Everything else on this sheet either
-# identifies the entry (date, file number, note number) or states an amount,
-# and a truncated identifier or figure is a FALSE one — worse in a book of
-# account than an untidy one. Their widths are therefore budgeted past the
-# widest value they can realistically hold (a « 2026-F001 (ann.) » note
-# number — the canonical shape again since 2026-08-12 — a seven-figure
-# amount), and a test measures that. Lot 3a's « Radié » took its width from
-# the money columns (0.070 → 0.066 each) and the client column (0.178 →
-# 0.148): an eight-figure amount and the « Sommes reçues » header still fit.
+# Column order lives here alone (consumers index by ``key``).
+# Only Client may clip; dates, file numbers, note numbers, and amounts never truncate.
 COLUMNS: tuple[Column, ...] = (
     Column("Date", 0.055, False, "date"),
     Column("Client", 0.148, False, "client", clip=True),
@@ -107,16 +76,7 @@ _RULE = colors.HexColor("#D1D5DB")
 
 
 def _fit(text: str, width: float) -> str:
-    """Clip *text* to *width*, ellipsised — never wrapped, never overflowing.
-
-    « Les lignes ne devraient pas plier sur elles-mêmes » (practitioner,
-    2026-08-10): plain-string cells do not wrap, but a long client name would
-    otherwise run under the next column.
-
-    Applied to the CLIENT column alone (``Column.clip``). Every other column
-    identifies the entry or states an amount, and a truncated identifier or
-    figure is a false one — see the COLUMNS note.
-    """
+    """Clip *text* to *width*, ellipsised — never wrapped (``Column.clip`` / Client only)."""
     text = str(text or "")
     usable = width - 2 * _PAD
     if pdfmetrics.stringWidth(text, _FONT, _SIZE) <= usable:
@@ -130,32 +90,12 @@ def _fit(text: str, width: float) -> str:
 
 
 def _short_note_number(numero: str, reference: str) -> str:
-    """« 2026-001-03 » → « 03 » when the N/Réf column already shows the file.
+    """Strip literal ``f"{reference}-"`` when the remainder is digits (legacy ``{file}-NN`` rows).
 
-    HISTORICAL rows only since 2026-08-12: the per-file « {file} -NN »
-    scheme lasted four weeks (2026-07-17 → 2026-08-12) and minted six
-    invoices, which keep their numbers for ever — this shortener exists for
-    them. Every invoice since is « YYYY-FNNN » again and passes through
-    WHOLE (the year prefix never equals the row's N/Réf, and the ``F`` in
-    the suffix fails ``isdigit`` regardless).
-
-    Self-referential on purpose: only the LITERAL ``f"{reference}-"`` prefix
-    of this very row is removed, matched on the whole string — which is immune
-    to the dashes a file number itself contains (« 2026-001 »), where a
-    ``split("-")`` would fall apart. The remainder must be all digits, so the
-    number is left WHOLE whenever the prefix is not really the file:
-
-    * a ``YYYY-FNNN`` invoice — the prefix there is the year, and it is
-      deducible from no other column;
-    * a row with no N/Réf — the note number is then its only identification;
-    * a free-form file number like « 2026 », which would otherwise turn
-      « 2026-F001 » into « F001 », a false reading;
-    * any prefix/reference divergence (a rename race, a DAV import's stray
-      space) — the journal must then show both values as they stand.
-
-    Confined to this sheet: everywhere else the whole number is the identity
-    of the accounting artefact sent to the client, and routes/trust.py matches
-    a fee transfer against it by exact string.
+    Requires an exact ``f"{reference}-"`` prefix match and all-digit suffix so
+    ``YYYY-FNNN`` numbers, numbers matching free-form file references, or rows
+    missing/diverging in ``N/Réf`` stay whole. Confined to this display sheet
+    (other modules match exact full invoice numbers).
     """
     ref = (reference or "").strip()
     num = str(numero or "")
@@ -251,13 +191,11 @@ def build_journal_pdf(
         ("LEFTPADDING", (0, 0), (-1, -1), _PAD),
         ("RIGHTPADDING", (0, 0), (-1, -1), _PAD),
         ("GRID", (0, 0), (-1, -1), 0.25, _RULE),
-        # Header band
         ("FONTNAME", (0, 0), (-1, 0), _FONT_BOLD),
         ("BACKGROUND", (0, 0), (-1, 0), _BAND),
         ("ALIGN", (0, 0), (-1, 0), "CENTER"),
         ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
     ]
-    # Money columns right-aligned in the body.
     for idx, col in enumerate(COLUMNS):
         if col.money:
             style_cmds.append(("ALIGN", (idx, 1), (idx, -1), "RIGHT"))

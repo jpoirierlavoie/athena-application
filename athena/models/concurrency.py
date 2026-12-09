@@ -1,67 +1,16 @@
 """Optimistic concurrency: an edit commits only against the version it read.
 
-Every editable record carries an ``etag`` (Architecture Rule 7), regenerated
-by every model write (``models.provenance.update_fields`` is the one stamp
-that writes it, and ``tests/test_provenance.py`` sweeps the models for any
-other). Until 2026-09-25 only the DAV layer compared it — its ``If-Match``
-check (``dav/carddav.py``, ``dav/dossier_collections.py``) reads the record
-and compares BEFORE calling the model, outside any transaction, so a write
-landing in between still wins — and the web forms and the connector
-compared nothing: every full-document ``set()`` was last-write-wins, so a
-stale browser tab, the phone and the connector silently erased each other's
-edits. The web forms now carry the etag they were rendered from
-(``routes/edit_conflict.py``). (Routing that DAV check through ``expected_etag`` would make it
-atomic; it is not done here, and DAV keeps the legacy path — bar a note
-PUT that changes the text, which ``note.update_note`` guards itself, below.)
+Guarded writes check ``expected_etag`` inside a Firestore transaction (reads
+staged before writes, retrying on ``Aborted``) and raise :class:`StaleWrite` or
+:class:`Vanished` on mismatch. ``expected_etag=None`` keeps the unguarded
+legacy write path.
 
-The contract, for a caller that passes ``expected_etag``:
+Exceptions: ``time_entry.update_time_entry`` and ``expense.update_expense``
+always guard inside a transaction to prevent racing against invoice status
+flips; ``note.update_note`` self-guards whenever content changes so a revision
+snapshot always commits atomically. ``''`` matches legacy rows without an etag.
 
-* the write happens only if the stored etag is STILL the one the caller
-  read — checked INSIDE a Firestore transaction, on a read made before any
-  write is staged (reads before writes: the real client refuses the other
-  order), so nothing can land between the check and the commit;
-* otherwise :class:`StaleWrite` is raised and NOTHING is written — not the
-  document, not an extra write that travels with it;
-* a transaction that loses a race at commit (``Aborted``) is re-run by the
-  real ``firestore.transactional`` decorator, whose re-read then sees the
-  new etag and refuses. The retry can never turn into a blind overwrite.
-
-``expected_etag=None`` is the LEGACY path, byte for byte: the same single
-``set()`` (or ``update()``) the model performed before this module existed,
-no read, no transaction. DAV PUTs and a web page rendered before its form
-carried an etag take it, so their behaviour is unchanged.
-
-Two models step outside these helpers on purpose:
-``time_entry.update_time_entry`` and ``expense.update_expense`` (lot 0b,
-2026-09-26) read, check and write in ONE transaction of their own even when
-``expected_etag`` is ``None``. The race they close — an invoice committing
-between their read and their full-document write, whose ``invoiced`` flip
-the write would undo — is not a matter of which version the caller read,
-so no caller can opt out of it. They still compare with :func:`matches`.
-
-A third keeps the legacy path only when it has nothing to snapshot:
-``note.update_note`` (D17, 2026-09-27) keeps a revision of every change of
-a note's CONTENT, and a revision travels only on the guarded branch — so
-when a caller that passed ``None`` (a DAV PUT, a page older than its etag
-field) changes the text, the model passes the etag it has just read as
-``expected_etag`` itself, and re-reads and re-merges on a lost race
-instead of refusing: the caller still asserts nothing and still wins,
-and the snapshot is the text actually overwritten. A write that leaves
-the content unchanged is the plain legacy ``set()``.
-
-``''`` is a legitimate expected etag: it matches a legacy document written
-before Rule 7, whose stored etag is absent (a caller that read such a row
-was handed ``''`` by the connector, and must be able to write it back).
-
-``read_etag`` is the etag of the copy the MODEL read to build the document
-it is about to write. The models compare it to ``expected_etag`` before
-they merge anything (:func:`matches`), so the two are equal on the path
-through here — the second comparison is defence in depth for a caller that
-did not, since a document built from an older read than the live one would
-resurrect whatever changed in between.
-
-No composite index: a keyed ``get()`` and a keyed ``set()``/``update()``.
-Pure of any model import — models import it, never the reverse.
+Pure of model imports; uses keyed reads/writes only (no composite index).
 """
 
 from __future__ import annotations
@@ -79,14 +28,8 @@ STALE_ETAG_ERROR = (
 )
 
 
-# The refusal a model returns when the read its write depends on FAILED
-# (finitions, sync-3). Before it, the four update_* re-read through their
-# fail-open getter and answered a Firestore blip with « … introuvable » —
-# which the DAV PUT mapped to 422 « Données invalides. » (a permanent refusal
-# to DavX5) and the connector reported about a record that exists. One
-# constant, so DAV (503 + Retry-After) and the connector (reason
-# ``read_unavailable``) recognise it (``is_read_unavailable``) without
-# parsing French.
+# Refusal when a write's prerequisite read fails (recognized by DAV for 503
+# Retry-After and by MCP as reason ``read_unavailable``).
 READ_UNAVAILABLE_ERROR = (
     "Cet élément n'a pas pu être lu — une panne passagère. Rien n'a été "
     "enregistré : réessayez dans un instant."
@@ -98,16 +41,8 @@ def is_read_unavailable(errors: Optional[Iterable[str]]) -> bool:
     return READ_UNAVAILABLE_ERROR in list(errors or ())
 
 
-# A create whose write RAISED (finitions, robustness-1). A write RPC that
-# fails does not prove the write was not applied — a DeadlineExceeded or an
-# UNAVAILABLE can follow a server-side commit, the answer lost — so the
-# creators that mint a fresh uuid4 no longer answer « Erreur lors de la
-# sauvegarde. Veuillez réessayer. » on the exception alone: they READ THE ID
-# BACK (settle_failed_create). Present → the write landed, and the create
-# proceeds as committed; absent → the plain save error, true now; the read
-# failing too → this constant, which the connector raises with keep_claim
-# (a same-key retry must never write a second record) and the web shows as
-# is. The invoice has its own (models.invoice.CREATE_OUTCOME_UNCERTAIN).
+# Returned when a fresh-UUIDv4 create RPC raised and the follow-up read-back
+# also failed, so neither web nor MCP (keep_claim) retries into a duplicate.
 WRITE_OUTCOME_UNCERTAIN_ERROR = (
     "L'enregistrement n'a pas pu être confirmé : il a peut-être été fait. "
     "Vérifiez-le avant de le refaire — ne le recréez pas à l'aveugle."
@@ -217,14 +152,9 @@ def commit_document(
 ) -> None:
     """Write *document* at *ref* (a full ``set()``), guarded by the etag.
 
-    *extra_sets* — ``(reference, data)`` pairs — commit together with the
-    document or not at all on the guarded path (an analysis journal entry,
-    a revision snapshot). On the legacy path they are written first, one by
-    one, then the document: the order the models used before this module,
-    kept exactly (« le journal AVANT le cache »).
-
-    Raises :class:`StaleWrite` or :class:`Vanished` on the guarded path;
-    any other exception is a store failure, left for the caller to log.
+    *extra_sets* commit atomically with the document on the guarded path;
+    on the legacy path they write first so journal rows precede the cache.
+    Raises :class:`StaleWrite` or :class:`Vanished` on the guarded path.
     """
     if expected_etag is None:
         for extra_ref, data in extra_sets:

@@ -1,19 +1,4 @@
-{# Render an address as a single dl-style row: "Adresse" label on the left,
-   a 3-line letter-format address block on the right. Designed to live inside
-   the same `<dl>` as the rest of a contact card.
-
-Inputs (passed via `with` from the parent template):
-  - partie: the partie dict
-  - prefix: "address" or "work_address"
-
-Format of the right-hand block:
-  LINE 1: {unit}-{street}                          (street rendered exactly as entered)
-  LINE 2: {city} ({province}) {postal_code}        (province in brackets, no comma)
-  LINE 3: {country}
-
-Legacy two-letter codes ("CA", "QC", …) are expanded to full names so old
-records keep displaying correctly until they're rewritten on next save.
-#}
+{# Render 3-line letter-format address inside parent <dl> (inputs: partie, prefix; expands legacy 2-letter CA/QC codes on display). #}
 {% set street = (partie[prefix ~ '_street'] or '')|trim %}
 {% set unit = (partie[prefix ~ '_unit'] or '')|trim %}
 {% set city = (partie[prefix ~ '_city'] or '')|trim %}
@@ -33,9 +18,7 @@ records keep displaying correctly until they're rewritten on next save.
 {% set province = province_full_map.get(province_raw|upper, province_raw) %}
 {% set country = country_full_map.get(country_raw|upper, country_raw) %}
 
-{# Line 1 = "{unit}-{street}" if a unit is provided, else "{street}".
-   The street is rendered exactly as the user entered it — punctuation
-   (commas, etc.) is the user's responsibility. #}
+{# Line 1: "{unit}-{street}" or "{street}" verbatim. #}
 {% if unit and street %}
   {% set line_one = unit ~ '-' ~ street %}
 {% else %}

@@ -1,14 +1,9 @@
-"""When the cron jobs run — the one source the application's texts quote.
+"""Authoritative cron schedules quoted by application texts and pinned to ``cron.yaml``.
 
-``cron.yaml`` (repository root, deployed by Cloud Build on every push) runs
-its periodic jobs (:data:`JOBS`) during office hours only, and its daily
-jobs (:data:`DAILY_JOBS`) once, with the first pass — the lawyer's
-decisions of 2026-11-12. Their runs keep the
-instance warm from 9 h to 17 h (an instance stays up about 15 minutes after
-its last request); outside those hours only real use wakes it. App Engine's
-cron syntax cannot limit an interval to weekdays, so weekends keep the same
-hours. ``tests/test_cron_schedule.py`` pins ``cron.yaml`` to this module, and
-the texts that promise a delay to it.
+Periodic jobs run during office hours (9 h–17 h, including weekends since
+App Engine cron syntax cannot filter weekdays) to keep an instance warm during
+work hours without waking sleeping instances overnight. Daily jobs run once on
+the morning pass.
 """
 
 from datetime import time
@@ -27,9 +22,7 @@ JOBS = {
     "onedrive": ("/taches/onedrive/sync", 15, 12),
 }
 
-#: Each job run ONCE a day, at the window's first hour: its URL. The
-#: invoice lateness sweep runs with the day's first pass (the lawyer's
-#: decision of 2026-11-12), so it wakes no sleeping instance.
+#: Daily jobs run on the window's first pass so they wake no sleeping instance.
 DAILY_JOBS = {
     "factures": "/taches/factures/retards",
 }

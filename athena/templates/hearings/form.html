@@ -142,8 +142,7 @@
       </div>
     </div>
 
-    {# Forum (derived from the type, not stored) — segmented control filtering
-       the type list. #}
+    {# Derived forum control filtering the type select below. #}
     <div>
       <label class="block text-sm font-medium text-gray-700 mb-1">Forum</label>
       <div class="inline-flex rounded-xl border border-gray-300 p-0.5 bg-gray-50">
@@ -158,8 +157,7 @@
       </div>
     </div>
 
-    {# Hearing type — two selects (one per forum); only the active one is
-       enabled, so exactly one submits (mirrors the dossiers forum picker). #}
+    {# Two selects (one per forum); only the active one is enabled on submit. #}
     <div>
       <label for="hearing_type" class="block text-sm font-medium text-gray-700 mb-1">Type d'événement *</label>
       <select id="hearing_type" name="hearing_type"
@@ -207,10 +205,7 @@
       <label for="all_day" class="text-sm font-medium text-gray-700">Toute la journée</label>
     </div>
 
-    {# Date + Time row. The values come from routes/hearings._form_dates,
-       which reads an all-day hearing in ITS convention (a UTC date, an
-       exclusive end shown as the last day) — never through to_mtl, which
-       showed the evening before and moved the event on every save. #}
+    {# Date/time parsed by _form_dates (all-day stays UTC date + exclusive end, never to_mtl). #}
     {% set fd = form_dates(hearing) %}
     <div class="grid grid-cols-1 gap-4" :class="allDay ? 'md:grid-cols-2' : 'md:grid-cols-3'">
       <div>
@@ -242,10 +237,7 @@
       </div>
     </div>
 
-    {# ── Répétition (création seulement) ────────────────────────────
-       Rendre une audience existante récurrente est un autre geste : il
-       faudrait décider du sort des occurrences déjà tenues. Le formulaire
-       d'édition ne porte donc pas ce bloc. #}
+    {# ── Répétition (création seulement ; occurrences passées exclues en édition) ─ #}
     {% if not hearing or not hearing.id %}
     <div class="border border-gray-200 rounded-xl p-4">
       <label for="frequence" class="block text-sm font-medium text-gray-700 mb-1">Répétition</label>
@@ -324,9 +316,7 @@
       </select>
     </div>
 
-    {# Visioconférence link — shown only for a video event. The stored value is
-       kept even when the modality changes (round-trip); the server only emits
-       the CalDAV CONFERENCE property when modalité IS visioconférence. #}
+    {# Visioconférence URL (kept across modality toggles; CalDAV CONFERENCE emitted only for visioconférence). #}
     <div x-show="modalite === 'visioconférence'"
          {% if not hearing or hearing.modalite != 'visioconférence' %}style="display: none"{% endif %}
          class="space-y-4">
@@ -393,14 +383,7 @@
 
       <div x-show="!(genererTeams && forum === 'extrajudiciaire' && !allDay && !frequence)">
         <label for="conference_uri" class="block text-sm font-medium text-gray-700 mb-1">Hyperlien de visioconférence</label>
-        {# type="text" (not "url") on purpose: the field is hidden — not
-           disabled — when the modality isn't visioconférence, so its value
-           survives for the round-trip. A hidden but enabled type="url" with an
-           invalid value would fail HTML constraint validation on submit, and the
-           browser cannot focus a display:none field to show the bubble, so it
-           silently blocks the POST (no server error ever shown). inputmode="url"
-           keeps the mobile URL keyboard; the http/https whitelist is enforced
-           server-side by is_safe_conference_uri on every write path. #}
+        {# type="text" + inputmode="url": hidden non-disabled url inputs silently block HTML validation on submit; server checks is_safe_conference_uri. #}
         <input type="text" inputmode="url" id="conference_uri" name="conference_uri"
                value="{{ hearing.conference_uri if hearing and hearing.conference_uri else '' }}"
                placeholder="https://…"

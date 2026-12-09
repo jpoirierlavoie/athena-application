@@ -1,4 +1,4 @@
-{# Vérification de courriel pour une demande publique sur /rdv (portail Lot 2). #}
+{# Vérification de courriel pour une demande publique sur /rdv (portail). #}
 {% extends "reception/_courriel_cadre.html" %}
 {% set _en = (lang is defined and lang == 'en') %}
 {% block email_kicker %}{{ 'Appointment request verification' if _en else 'Vérification de demande de rendez-vous' }}{% endblock %}

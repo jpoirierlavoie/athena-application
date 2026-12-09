@@ -1,56 +1,17 @@
-"""Storage identity: the uid every Storage path is written under.
+"""Storage identity: uid prefix validation and resolution for Storage paths.
 
-Every object the application stores lives under a uid-keyed prefix —
-``users/{uid}/dossiers/…`` (documents), ``users/{uid}/templates/…``
-(gabarits), ``users/{uid}/administration/…`` (receipts, and the
-administration register's reconciliation statements under
-``…/administration/conciliations/…``), ``users/{uid}/fideicommis/…`` (the
-trust register's reconciliation statements, ``models/releve_conciliation.py``),
-``users/{uid}/parties/…`` (a contact's proofs of identity,
-``models/piece_identite.py``), and ``staging/{uid}/…`` (the direct-to-GCS
-upload sessions — a proof of identity's under ``staging/{uid}/identite/…``,
-a statement's under ``staging/{uid}/releve/…``, the connector's under
-``staging/{uid}/mcp/…`` — and the zip exports). The builders themselves are
-the authority: the sweep of tests/test_storage_identity.py finds each one. Until 2026-09-25 each route read that uid as
-``session.get("user_id", "unknown")``: under ``@login_required`` the
-fallback never fired, but it was a loaded default — a caller WITHOUT a
-browser session (the connector, a script, a future scheduled job) would
-have written the lawyer's files under ``users/unknown/`` in perfect
-silence, where the stored ``storage_path`` still resolves and nothing
-would ever look wrong. ``doc_template.update_template`` carried the same
-fallback in a model. Plan rule 8 removes the idiom rather than guarding
-it: nothing here can ever answer ``"unknown"``.
+All stored objects live under a uid-keyed prefix (``users/{uid}/...`` or
+``staging/{uid}/...``). Fails closed with :class:`StorageIdentityUnavailable`
+whenever a valid Firebase uid cannot be established (never defaults to
+placeholders like ``"unknown"``):
 
-Three functions, one per question:
+* :func:`owner_uid` — Firebase uid for ``Config.AUTHORIZED_USER_EMAIL``,
+  memoized per process keyed by email for sessionless callers.
+* :func:`request_uid` — verified session uid when present, else :func:`owner_uid`.
+* :func:`require_uid` — validates non-empty single segment ≤ 128 chars, rejecting
+  placeholders, whitespace, and control characters.
 
-* :func:`owner_uid` — the Firebase uid of the ONE authorized user
-  (Architecture Rule 1), looked up with
-  ``firebase_admin.auth.get_user_by_email(Config.AUTHORIZED_USER_EMAIL)``
-  and memoized per process, KEYED on the email so a configuration change
-  (or a test) never reads a stale answer. For callers that have no session
-  — the connector's future file writes (Lots 2 and 3). The main service's
-  runtime account already holds the permission: ``services/
-  portail_emission.py`` calls the same lookup in production.
-* :func:`request_uid` — the uid a request writes under: the SESSION's
-  (verified by ``auth.py`` from the ID token at sign-in) when there is one,
-  :func:`owner_uid` otherwise. What the routes call.
-* :func:`require_uid` — the guard every path BUILDER applies to the uid it
-  was handed, whoever computed it. It refuses the empty string, ``None``, a
-  non-string, a placeholder a fallback idiom would produce (``"unknown"``,
-  ``"None"``…), anything that is not a single path segment, and anything a
-  Firebase uid cannot be (over 128 characters, whitespace, control
-  characters).
-
-Everything fails CLOSED with :class:`StorageIdentityUnavailable`, whose
-message is French and says nothing was written: a model catches it and
-returns it in its error list, a route shows it. There is no fallback —
-a file written under the wrong prefix is worse than a file not written.
-
-The two model-reaching imports are LAZY: ``config`` (it resolves the main
-service's secrets at import in production, and must never be pulled into a
-module that only validates a string) and ``firebase_admin.auth`` (several
-test modules stub it as an empty module; a lookup against the stub raises,
-which is exactly the fail-closed path). No Firestore.
+``config`` and ``firebase_admin.auth`` imports are lazy (no Firestore).
 """
 
 from __future__ import annotations
@@ -79,13 +40,10 @@ INVALID_UID_MESSAGE = (
 
 
 class StorageIdentityUnavailable(RuntimeError):
-    """No trustworthy uid: nothing may be written. The message is French.
+    """Fail-closed French error taking no arguments so internal causes never leak.
 
-    It takes NO argument (2026-09-30): its text is always the class's fixed
-    sentence, so nothing a raise site passes — a Firebase or configuration
-    error, a path — can ever reach a client through it. The real cause
-    travels as ``__cause__``, for the logs. A caller shows the sentence
-    through :func:`public_message`, never ``str(exc)``.
+    Callers expose messages via :func:`public_message`, never ``str(exc)``,
+    keeping ``__cause__`` strictly in logs.
     """
 
     _MESSAGE = UNAVAILABLE_MESSAGE
@@ -101,14 +59,7 @@ class InvalidStorageUid(StorageIdentityUnavailable):
 
 
 def public_message(exc: StorageIdentityUnavailable) -> str:
-    """The French sentence to show a client for *exc* — chosen by TYPE.
-
-    ``str(exc)`` returns the same text today, but a response built from it is
-    built from exception data, and a future subclass or raise site could put
-    an SDK message there without any caller noticing (CodeQL's
-    py/stack-trace-exposure flagged the six routes that did). This returns one
-    of the two module constants and reads nothing off the exception.
-    """
+    """Return a fixed French message by exception type (never reads exception data)."""
     if isinstance(exc, InvalidStorageUid):
         return INVALID_UID_MESSAGE
     return UNAVAILABLE_MESSAGE

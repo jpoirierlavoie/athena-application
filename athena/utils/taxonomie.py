@@ -1,53 +1,16 @@
 """Taxonomie des actions en justice — Québec (litige civil et commercial).
 
-Pure reference data and pure helpers — no Firestore, no Flask — so the
-classification stays unit-testable and importable from ``utils.template_fields``
-(which must not pull in the Firestore client).
+Pure reference data and helpers (no Firestore, no Flask) importable from
+``utils.template_fields`` without constructing a Firestore client.
 
-A TWO-LEVEL classification, mirroring how a file is actually opened:
+Two-level classification: ``DOMAINE`` -> ``ACTION``. Each action provides
+indicative guidance only (starting points, interruption, and suspension per art.
+2879 s. C.c.Q. depend on facts; delays carry ``delai_types`` tokens: ``PE``,
+``PA``, ``D``, ``DR``, ``A``, ``R``, ``N``, ``I``, ``S``, ``V``, ``F``, plus
+``a_valider`` and structured ``avis``). Every deadline stays suggestive until
+confirmed by the lawyer.
 
-    DOMAINE (20 families, e.g. "REC")  →  ACTION (a named recourse, "REC-01")
-
-Each action carries the delay the source states, its legal *type*, the
-factual starting point, the traps, and the statutory references. The dossier
-form uses it as a cascading picker (domaine → action), then shows the
-action's ``point_depart``/``delai`` as guidance while the user picks the
-« droit d'action » date.
-
-WHAT THIS IS NOT
-----------------
-``delai`` is a **suggestion, never a firm value** — the source document is
-explicit about this, and so is art. 2879 s. C.c.Q. reality:
-
-* the starting point is a question of FACT (manifestation, connaissance, fin
-  des travaux) that no table can settle;
-* interruption and suspension (art. 2889 s.) escape any automatic computation;
-* many delays here are NOT prescription at all. ``delai_types`` records which,
-  as a tuple of tokens from the closed 11-token vocabulary (spec « échéancier
-  par type de délai et avis », § 4): ``PE`` prescription extinctive, ``PA``
-  prescription acquisitive (defensive), ``D`` déchéance stricte, ``DR``
-  déchéance relevable, ``A`` avis préalable requis, ``R`` délai raisonnable,
-  ``N`` aucun délai, ``I`` imprescriptible, ``S`` suit le droit sous-jacent,
-  ``V`` variable / à qualifier, ``F`` fenêtre rétrospective. A tuple may carry
-  several tokens (``("PE", "A")`` = prescription + avis). ``a_valider`` flags
-  a qualification still to confirm at the sources (it replaces the asterisks
-  the source used to embed in the delay strings), and ``avis`` carries the
-  structured prior-notice obligations (Annexe B).
-
-So ``prescription_type`` is only ever a **suggested** period key into
-``utils.recours.PRESCRIPTION_PERIODS``, and it is deliberately ``""`` wherever
-the delay is regime-dependent (RCV-05 média vs. general, COR-06 QC vs. féd.),
-merely "raisonnable" (CJP-*), retrospective rather than running (FAI-01), or a
-catch-all « Autre (préciser) » row. The lawyer confirms every deadline.
-
-Source: « Taxonomie des actions en justice — Droit québécois », v1.2
-(16 juillet 2026 — a copy sits in ``docs/`` at the repo root), itself aligned
-on the FARBQ table « Prescriptions extinctives et autres délais » (avril
-2026); ``delai_types``/``avis``/``ref_fondement`` values transcribed from the
-binding annexes A/B/C of « SPEC — échéancier par type de délai et avis »
-(18 juillet 2026, rév. 2). All are indicative and non-exhaustive. GENERATED
-and verified row-by-row; the legal content of this module changes only on an
-approved spec — never edit a row by hand, and re-verify against the source.
+Source data is static and curated — update only against verified legal sources.
 """
 
 from __future__ import annotations
@@ -57,15 +20,7 @@ from typing import NamedTuple, Optional
 
 
 class Avis(NamedTuple):
-    """One structured prior-notice obligation (Annexe B of the spec).
-
-    ``delai_key`` is a key into ``utils.recours.AVIS_PERIODS`` when the notice
-    delay is computable, or ``None`` for checklist items (« délai
-    raisonnable », « selon la police »). ``conditionnel`` marks notices that
-    apply only in a scenario (défendeur média, défendeur municipal, bien
-    délivré…) — the engine only dates them once the user confirms the
-    scenario.
-    """
+    """Structured prior-notice obligation (``conditionnel`` marks scenario-gated notices)."""
 
     libelle: str                 # « Avis écrit au transporteur (bien délivré) »
     delai_key: Optional[str]     # AVIS_PERIODS key, or None
@@ -76,20 +31,16 @@ class Avis(NamedTuple):
 
 
 class Action(NamedTuple):
-    """One named recourse under a domaine (spec § 3 field order).
-
-    Data rows are constructed with keyword arguments (only non-defaults
-    written) — the table is GENERATED; see the module docstring.
-    """
+    """One named recourse under a domaine."""
 
     code: str                          # "REC-01" — stable key, never reused
     libelle: str                       # French name, as the source states it
     delai: str = ""                    # short normalized delay text ("3 ans")
-    delai_types: tuple[str, ...] = ()  # § 4 tokens; () for the -99 rows
+    delai_types: tuple[str, ...] = ()  # delay-type tokens; () for -99 rows
     a_valider: bool = False            # qualification to confirm at the sources
     point_depart: str = ""             # starting point + traps
-    ref_delai: str = ""                # source of the DELAY (ex-references)
-    ref_fondement: str = ""            # seat of the right of action (Annexe C)
+    ref_delai: str = ""                # source of the delay
+    ref_fondement: str = ""            # seat of the right of action
     avis: tuple[Avis, ...] = ()        # structured notices; () when none
     prescription_type: str = ""        # SUGGESTED utils.recours period key
 
@@ -1191,8 +1142,7 @@ DOMAINE_LABELS: dict[str, str] = {
     **{code: d.libelle for code, d in DOMAINES.items()},
 }
 
-# The closed 11-token delai_types vocabulary (spec § 4) — one label per token.
-# A tuple may carry several tokens; ``delai_types_label`` renders combinations.
+# Closed 11-token delai_types vocabulary (multi-token combinations rendered via delai_types_label).
 DELAI_TYPE_LABELS: dict[str, str] = {
     "PE": "Prescription extinctive",
     "PA": "Prescription acquisitive",
@@ -1209,9 +1159,7 @@ DELAI_TYPE_LABELS: dict[str, str] = {
 
 VALID_DELAI_TYPES: frozenset[str] = frozenset(DELAI_TYPE_LABELS)
 
-# Relief mechanisms for the déchéances relevables (Annexe A « Notes DR » of
-# the spec). DR actions absent from this dict get the engine's generic
-# « mécanisme de relief prévu par la loi habilitante » note.
+# Relief mechanisms for déchéances relevables (others get a generic fallback note).
 DR_RELIEF_NOTES: dict[str, str] = {
     "ADM-01": "relief : art. 106, LJA",
     "ADM-04": "relief : art. 93.1.13, LAF",
@@ -1276,8 +1224,7 @@ def avis_delai_display(delai_key: Optional[str]) -> str:
     return (delai_key or "").replace("_", " ")
 
 
-# Every displayed deadline is a suggestion — the fixed warning every tooltip
-# rendering carries (spec § 7).
+# Fixed indicative warning carried by every tooltip rendering.
 AVERTISSEMENT = "Indicatif — délai à confirmer par l'avocat."
 
 
@@ -1296,12 +1243,9 @@ def _avis_dict(v: Avis) -> dict:
 
 @functools.lru_cache(maxsize=None)
 def tooltip_payload(action_code: str) -> dict:
-    """The standardized tooltip for one action (spec § 7), rendered by the
-    dossier form's Alpine block (its only rendering — the detail page shows
-    just the two fondement fields), in the fixed § 7 order: Délai · Type(s) ·
-    Point de départ · Avis requis · Réf. délai · Fondement du recours ·
-    avertissement. ``{}`` for an unknown/unset code. Cached: the domain is
-    the 162 action codes and the table is static.
+    """Build the standardized Alpine tooltip dict for an action (``{}`` if unknown).
+
+    Cached because the underlying table is static.
     """
     a = ACTIONS.get(action_code or "")
     if not a:
@@ -1400,8 +1344,6 @@ def form_payload() -> dict:
                     "ref_fondement": a.ref_fondement,
                     "avis": [_avis_dict(v) for v in a.avis],
                     "prescription_type": a.prescription_type,
-                    # The standardized § 7 tooltip, embedded per action so the
-                    # form's JS renders the same payload the Jinja macro does.
                     "tooltip": tooltip_payload(a.code),
                 }
                 for a in d.actions

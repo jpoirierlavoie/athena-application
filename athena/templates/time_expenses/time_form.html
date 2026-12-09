@@ -132,7 +132,7 @@
                 class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent resize-none">{{ entry.description if entry and entry.description else '' }}</textarea>
     </div>
 
-    {# Phase du litige (Phase O) — cascading picker, shared partial #}
+    {# Phase du litige — cascading picker, shared partial #}
     {% set phase_value = entry.phase if entry and entry.phase else (phase_default or '') %}
     {% set sous_phase_value = entry.sous_phase if entry and entry.sous_phase else (sous_phase_default or '') %}
     {% set is_edit = entry and entry.id %}

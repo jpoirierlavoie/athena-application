@@ -1,32 +1,14 @@
-"""Constater ce qui est provisionné — et rien d'autre.
+"""Sondes GCP en lecture seule (aucune écriture ni mutation).
 
-La moitié DÉTECTER d'un provisionneur. Il n'y a pas d'``apply()`` ici, et
-l'absence est **structurelle** plutôt que promise : ``deployment_inventory``
-n'expose que des verbes de lecture, et un balayage de
-``tests/test_deployment_inventory.py`` refuse par liste blanche tout verbe qui
-n'est pas ``describe`` / ``list`` / ``get-iam-policy``. La raison est la leçon
-du 2026-09-11, payée quatre fois dans une seule journée : une commande écrite
-mais jamais exécutée est confiante et fausse, et la moitié qui MUTE ne peut pas
-être éprouvée sans dépenser un projet jetable.
+``deployment_inventory`` n'expose que des verbes en lecture seule
+(``describe`` / ``list`` / ``get-iam-policy``, validés par liste blanche).
 
-Trois règles portent ce module, et chacune répare une classe d'erreur que ce
-dépôt a déjà commise ailleurs :
-
-* **Un échec de sonde n'est JAMAIS une absence.** ``gcloud`` introuvable, des
-  identifiants périmés, une API désactivée — tout cela rend ``INCONNU``, jamais
-  ``ABSENT``. C'est la doctrine de ``get_coverage_report`` : un rapport ne doit
-  pas fabriquer un manquement à partir d'une lecture ratée, sans quoi on envoie
-  l'exploitant provisionner ce qui existe déjà.
-* **Le projet est toujours EXPLICITE.** Aucune commande n'hérite de
-  ``gcloud config`` : un projet actif périmé est la façon dont on inspecte —
-  ou provisionne — chez quelqu'un d'autre.
-* **Aucune charge ne transite par un argument.** Ce module ne lit aucun secret
-  et n'en écrit aucun ; les seules valeurs qu'il manipule sont des noms, des
-  régions et des états.
-
-``runner`` est injectable, ce qui est ce qui rend la logique de verdict
-testable sans ``gcloud``, sans identifiants et sans réseau — soit la majeure
-partie de ce fichier.
+Invariants :
+* Un échec de sonde rend ``INCONNU``, jamais ``ABSENT`` (une lecture ratée ne
+  doit pas faire croire à un manque).
+* Le projet est toujours explicite (n'hérite jamais de ``gcloud config``).
+* Aucune valeur secrète ne transite (noms, régions et états uniquement).
+* ``runner`` injectable pour tester sans ``gcloud`` ni réseau.
 """
 
 import json
@@ -87,20 +69,12 @@ class Run:
 
 
 def gcloud_path() -> tuple:
-    """Où est `gcloud`, et pourquoi on ne le trouve pas. Rend (chemin, motif).
+    """Résout le chemin complet de `gcloud` et retourne (chemin, motif).
 
-    ⚠ Mesuré le 2026-09-13, et c'est le genre de défaut qui ne se voit qu'en
-    exécutant : sur Windows, `subprocess` avec `shell=False` appelle
-    `CreateProcess`, qui n'ajoute QUE `.exe` — jamais `.cmd`. Or le lanceur
-    installé par le SDK est `gcloud.CMD`. Passer la chaîne « gcloud » lève
-    donc `FileNotFoundError` alors que le SDK est là, authentifié, et que le
-    même mot marche dans n'importe quel shell. On résout donc le chemin
-    COMPLET avant d'exécuter, ce qui règle aussi l'ambiguïté de PATH.
-
-    ⚠ Et on REFUSE une résolution dans le répertoire courant : sur Windows,
-    `shutil.which` y regarde d'abord. Ce module exécute ce qu'il résout, donc
-    accepter le répertoire courant reviendrait à laisser un dépôt cloné
-    fournir son propre « gcloud ».
+    Sur Windows, ``subprocess(..., shell=False)`` utilise ``CreateProcess`` qui
+    n'ajoute que ``.exe`` (pas ``gcloud.CMD``) : il faut donc résoudre le
+    chemin complet d'abord, tout en refusant un exécutable situé dans le
+    répertoire courant (risque de détournement via un dépôt cloné).
     """
     impose = os.environ.get("GCLOUD_BIN", "").strip()
     if impose:
@@ -202,19 +176,10 @@ def expected_metric_filter(metric: str, project: str,
     return 'logName="projects/' + project + trouve.group(1)
 
 
-# ⚠ `gcloud --format=value(a,b,c)` sépare par des TABULATIONS et laisse la
-# colonne d'un champ absent VIDE. Un `str.split()` nu réduit les blancs et
-# DÉCALE donc tout ce qui suit d'un cran — mesuré le 2026-09-13 : le seau de
-# quarantaine s'est fait rapporter « accès uniforme DÉSACTIVÉ » alors que la
-# valeur lue était « enforced », la colonne de l'accès public glissée d'une
-# place. Un contrôle qui accuse à tort est pire qu'aucun contrôle : on le
-# désarme, et il ne dit plus rien le jour où il a raison.
-#
-# Deux règles en sortent, et elles vont ensemble : on découpe sur la
-# TABULATION en gardant les vides, et le champ demandé doit EXISTER — le même
-# incident venait pour moitié d'avoir projeté
-# `uniform_bucket_level_access.enabled` là où gcloud expose
-# `uniform_bucket_level_access`, un booléen nu.
+# `gcloud --format=value(a,b,c)` sépare par tabulations et laisse les champs
+# absents vides : un ``split()`` sans séparateur décale les colonnes suivantes.
+# Toujours découper explicitement sur TAB et projeter des champs exacts
+# (ex. ``uniform_bucket_level_access``, booléen nu sans ``.enabled``).
 
 
 def colonnes(ligne: str) -> list:
@@ -304,26 +269,12 @@ def _v_existe(run: Run, ctx: dict) -> tuple:
 
 
 def _v_compteur(metric: str) -> Callable:
-    """Le verdict d'UN compteur log-based : il existe, activé, ET il compte ce
-    que dit son fichier, dans le journal du projet sondé.
+    """Verdict d'un compteur log-based : présent, activé et conforme à son filtre.
 
-    Exister ne suffit pas, et c'est une panne silencieuse : un compteur créé
-    d'un fichier dont le `logName` nomme un autre projet (l'adoptant qui n'a
-    pas remplacé le littéral, §4.3), ou resté en arrière d'un fichier
-    modifié sans la mise à jour de §6.10 (étape 5), existe et compte autre
-    chose — ou rien ; un compteur DÉSACTIVÉ (`disabled`, posé hors du dépôt :
-    le fichier ne porte pas ce champ) ne produit aucun point : rien n'est
-    compté, et aucune alerte ne peut s'y déclencher. Le filtre attendu vient
-    du contexte (`probe_all`
-    le lit du fichier, ``expected_metric_filter``) ; absent, rien n'est
-    comparé et le verdict le dit, INCONNU — jamais PRESENT sur une
-    comparaison qui n'a pas eu lieu. Une colonne VIDE ne se juge pas non
-    plus : un filtre est obligatoire, donc une colonne de filtre vide est
-    une projection ratée (INCONNU), et une colonne `disabled` vide, un champ
-    non posé — activé. Une sortie entièrement vide se lit ABSENT, comme
-    partout dans ce module (une commande qui réussit sans rien rendre dit
-    l'absence) : à un compteur absent, `describe` répond NOT_FOUND — un
-    échec, donc INCONNU par ``probe``.
+    Vérifie ``disabled`` et le filtre dans le projet sondé (un compteur pointant
+    sur un autre projet, désactivé ou désynchronisé du JSON ne produit aucune
+    alerte). Colonne filtre vide ou attendu absent -> INCONNU (jamais PRESENT) ;
+    colonne ``disabled`` vide -> champ non posé (activé) ; sortie vide -> ABSENT.
     """
     fichier = metric_path(metric)
 
@@ -578,9 +529,7 @@ _VERDICTS: dict = {
     "cycle-de-vie-staging": _v_cycle_de_vie_staging,
     "file-portail": _v_file,
     "pare-feu-interne": _v_pare_feu,
-    # La surveillance de sécurité (§6.10) : un compteur se juge sur ce qu'il
-    # compte (son filtre contre son fichier) ; une politique, sur ce qu'elle
-    # ferait d'un déclenchement.
+    # Surveillance de sécurité : filtre du compteur et notification d'alerte.
     **{m.metric_key: _v_compteur(m.metric) for m in SECURITY_METRICS},
     **{m.policy_key: _v_alerte for m in SECURITY_METRICS if m.policy},
 }
@@ -619,13 +568,9 @@ def _motif_de_sonde(stderr: str) -> str:
     if "permission" in bas or "denied" in bas or "403" in bas:
         return ("permission refusée — la ressource existe peut-être ; "
                 "l'inspection, elle, n'a pas eu lieu")
-    # Le message de gcloud NOMME la ressource, et un nom peut porter
-    # n'importe quel mot : jusqu'au 2026-11-08, un `disabled` nu lisait le
-    # NOT_FOUND du compteur `security_control_disabled` comme « l'API est
-    # désactivée », et envoyait activer une API déjà active. Des tournures
-    # de Google, donc, jamais un mot isolé — et NOT_FOUND reste INCONNU : une
-    # commande qui échoue ne prouve aucune absence (un projet mal tapé répond
-    # pareil).
+    # Matcher les tournures exactes de Google plutôt qu'un mot isolé comme
+    # ``disabled`` (présent dans le nom de ``security_control_disabled``) ;
+    # NOT_FOUND reste INCONNU car une commande en échec ne prouve aucune absence.
     if "not_found" in bas or "does not exist" in bas:
         return ("gcloud répond NOT_FOUND : la ressource est absente de ce "
                 "projet, ou le projet est le mauvais — rien n'a pu être "

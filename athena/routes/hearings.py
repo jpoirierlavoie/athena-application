@@ -111,11 +111,7 @@ _parse_date = parse_date_input
 
 
 def _parse_datetime(date_str: str, time_str: str) -> datetime | None:
-    """Parse separate date and time strings into a UTC datetime.
-
-    The user enters times in Montreal local time; we convert to UTC
-    before storage.
-    """
+    """Parse Montréal date and time strings into a UTC datetime."""
     if not date_str or not date_str.strip():
         return None
     date_str = date_str.strip()
@@ -143,17 +139,11 @@ def _parse_int(value: str, default: int = 0) -> int:
 
 
 def _form_dates(hearing: dict | None) -> dict:
-    """The four date/time inputs of the hearing form, read in the convention
-    the hearing is STORED in — so that saving the form unchanged writes the
-    same slot back.
+    """Return hearing form date/time inputs matching stored conventions.
 
-    A timed hearing is an instant: its date and times are the Montréal ones.
-    An all-day hearing is a civil DATE stored at midnight UTC, whose end is
-    EXCLUSIVE (RFC 5545, what the phone and the Outlook mirror read): its
-    date is the UTC date — ``to_mtl`` would show the evening BEFORE, and the
-    form used to write that earlier date back, moving the event one day
-    earlier on every save — and « Date de fin » shows the LAST day, blank
-    for a one-day event. ``_form_data`` reads that field back the same way.
+    Timed hearings use Montréal time; all-day hearings store civil dates at UTC
+    midnight with an RFC 5545 exclusive end (never pass to `to_mtl`), shown as
+    an inclusive last day when multi-day.
     """
     out = {"start_date": "", "start_time": "09:00",
            "end_time": "10:00", "end_date": ""}
@@ -198,7 +188,6 @@ def _template_context() -> dict:
         "status_labels": STATUS_LABELS,
         "reminder_labels": REMINDER_LABELS,
         "valid_hearing_types": VALID_HEARING_TYPES,
-        # Two-tier vocabulary: the form filters types by the derived forum.
         "valid_hearing_types_judiciaire": VALID_HEARING_TYPES_JUDICIAIRE,
         "valid_hearing_types_extrajudiciaire": VALID_HEARING_TYPES_EXTRAJUDICIAIRE,
         "forum_labels": FORUM_LABELS,
@@ -212,8 +201,6 @@ def _template_context() -> dict:
         "effective_classification": dav_classification.effective_classification,
         "valid_courts": VALID_COURTS,
         "quick_locations": QUICK_LOCATIONS,
-        # Séries récurrentes. FREQUENCY_LABELS porte "" en tête (« Ne se
-        # répète pas »), donc le select s'ouvre sur le cas non récurrent.
         "frequency_labels": recurrence.FREQUENCY_LABELS,
         "max_serie_occurrences": recurrence.MAX_SERIE_OCCURRENCES,
         "serie_id": "",
@@ -234,17 +221,7 @@ def _template_context() -> dict:
 
 
 def _enrich_dossier_info(data: dict) -> tuple[dict, list[str]]:
-    """Attach the denormalized dossier labels; return (data, errors).
-
-    A hearing may legitimately have NO dossier (a standalone agenda event,
-    synced under « Général »), so an unresolvable dossier_id can no longer
-    be blanked: the model accepts "" and the court date would quietly move
-    to « Général » — off the dossier's calendar tab, into another DAV
-    collection on the phone — with a success redirect. « Aucun dossier
-    choisi » and « dossier introuvable » must stay distinguishable, so the
-    second is refused (the notes doctrine, routes/notes._enrich_dossier_info).
-    An EMPTY id is still « no dossier ».
-    """
+    """Attach denormalized dossier labels; reject unresolvable non-empty dossier_id."""
     return enrich_dossier_labels(
         data,
         strict=True,
@@ -263,10 +240,7 @@ def _form_data() -> dict:
 
     if all_day:
         start_dt = _parse_date(f.get("start_date", ""))
-        # « Date de fin » is the LAST day of the event (what _form_dates
-        # shows); storage keeps the EXCLUSIVE end the phone and the Outlook
-        # mirror read — the midnight after it. Blank → one day (the model's
-        # default end).
+        # Inclusive form end date -> exclusive RFC 5545 midnight-UTC end.
         end_dt = _parse_date(f.get("end_date", ""))
         if end_dt is not None:
             end_dt += timedelta(days=1)
@@ -308,14 +282,7 @@ def _parse_day(value: str) -> "date | None":
 
 
 def _recurrence_from_form() -> tuple[str, "int | None", "date | None"]:
-    """(fréquence, nombre, date de fin) — ("", None, None) si non récurrent.
-
-    Exactement UNE borne est transmise, l'autre reste None : c'est
-    ``recurrence.validate_rule`` qui refuse zéro ou deux bornes, en français,
-    côté serveur. Le formulaire pose la même règle, mais un formulaire n'est
-    pas une garde — ``_parse_int`` accepte les négatifs et les valeurs
-    astronomiques, que le modèle borne indépendamment.
-    """
+    """Extract (frequence, count, until) with at most one bound set."""
     f = request.form
     frequence = f.get("frequence", "").strip()
     if not frequence:
@@ -339,23 +306,14 @@ def dossier_search() -> str:
 
 
 def _keep_calendar(hearing: dict) -> bool:
-    """True when a hearing belongs in the Calendar view (Bookings, L2).
-
-    The list functions already drop « refusée »; the Calendar additionally
-    hides « annulée_client » (a client-cancelled reservation), keeping only
-    confirmed events and « à_confirmer » imports (which render with a badge).
-    """
+    """Keep confirmed and unconfirmed Bookings hearings; drop client cancellations."""
     return (hearing.get("confirmation") or "") in ("", "à_confirmer")
 
 
 def _matches_filters(
     hearing: dict, hearing_type_filter: str, status_filter: str
 ) -> bool:
-    """Apply the optional type/status filters to one hearing.
-
-    Mirrors the legacy list_hearings semantics: unknown filter values are
-    ignored rather than matching nothing.
-    """
+    """Apply optional type/status filters; ignore unknown filter values."""
     if (
         hearing_type_filter
         and hearing_type_filter in VALID_HEARING_TYPES
@@ -385,10 +343,6 @@ def hearing_list() -> str:
     now_mtl = to_mtl(now)
 
     if serie_id:
-        # Vue d'une seule chaîne : sans elle il n'y a aucun moyen de vérifier
-        # qu'une action de série a fait ce qu'on lui a demandé, et la liste
-        # ordinaire se coupe à 100 lignes sans commande pour aller plus loin.
-        # Le contenu n'est pas filtré : on veut la chaîne ENTIÈRE.
         try:
             rows = list_series(serie_id)
         except Exception:
@@ -422,7 +376,6 @@ def hearing_list() -> str:
         return render_template("hearings/list.html", **ctx)
 
     if view == "month":
-        # Parse month param (YYYY-MM) or use current month (in Montreal tz)
         if month_str:
             try:
                 year, month = int(month_str[:4]), int(month_str[5:7])
@@ -431,34 +384,15 @@ def hearing_list() -> str:
         else:
             year, month = now_mtl.year, now_mtl.month
 
-        # Build calendar grid data
         import calendar
-        cal = calendar.Calendar(firstweekday=0)  # Monday first
+        cal = calendar.Calendar(firstweekday=0)
         month_days = cal.monthdayscalendar(year, month)
 
-        # The month's CIVIL days, first through last. The read opens at
-        # civil_day_floor(first) (midnight UTC — an all-day hearing's start,
-        # the earlier of a day's two starts) and ends at
-        # civil_day_ceiling(last) (midnight Montréal after the last day);
-        # every row is then placed by occurrence_day and KEPT only when that
-        # day is in this month — the over-fetch brings back the previous
-        # month's last evening and the next month's first all-day hearings.
-        # The window was [1st 00:00 UTC, next 1st 00:00 UTC] with cells keyed
-        # on to_mtl(start).day: every all-day hearing sat one cell early (the
-        # 1st's in cell 30/31 of the SAME month), the previous month's last
-        # evening landed in cell 30/31, and this month's last evening after
-        # 20:00/19:00 was missing.
         first_day = date(year, month, 1)
         last_day = date(year, month, calendar.monthrange(year, month)[1])
 
-        # The month range is pushed server-side (bounded read) instead of
-        # streaming the whole collection; type/status filters then apply
-        # in Python over the (small) month window.
-        #
-        # Bookings (L2): the Calendar shows confirmed + « à_confirmer » (badged)
-        # but NOT annulée_client (decision D-L2-2). include_unconfirmed=True
-        # surfaces them; _keep_calendar drops annulée_client. DavX5/MCP stay on
-        # the default (confirmed only), so a pending reservation never syncs.
+        # Civil-day bounds cover UTC-midnight all-day and Montréal evening rows;
+        # `include_unconfirmed=True` surfaces pending Bookings (DAV/MCP exclude them).
         hearings = []
         day_hearings: dict[int, list[dict]] = {}
         for h in list_hearings_in_range(
@@ -477,7 +411,6 @@ def hearing_list() -> str:
             hearings.append(h)
             day_hearings.setdefault(day.day, []).append(h)
 
-        # Prev / next month
         if month == 1:
             prev_month = f"{year - 1}-12"
         else:
@@ -487,7 +420,6 @@ def hearing_list() -> str:
         else:
             next_month = f"{year}-{month + 1:02d}"
 
-        # French month name
         month_names = [
             "", "janvier", "février", "mars", "avril", "mai", "juin",
             "juillet", "août", "septembre", "octobre", "novembre", "décembre"
@@ -515,34 +447,11 @@ def hearing_list() -> str:
         return render_template("hearings/list.html", **ctx)
 
     else:
-        # List view. Not paginated (matching the existing UX), but bounded
-        # server-side instead of streaming the whole collection: the next
-        # 100 hearings from TODAY's civil day on (chronological) and, only
-        # when a filter is active, the 100 most recent before it (reverse
-        # chronological). Type/status filters apply in Python over each
-        # bounded window.
-        #
-        # The split is by CIVIL day (occurrence_day), never by the instant
-        # `now`: an all-day hearing is stored at midnight UTC — 20:00/19:00
-        # the evening before in Montréal — so a window opened at `now`
-        # dropped it from the evening before its own day. The upcoming read
-        # starts at civil_day_floor(today) (midnight UTC, the earlier of the
-        # day's two starts) and the past read ends before
-        # civil_day_ceiling(yesterday) (midnight Montréal); the rows the two
-        # reads share — the previous evening's timed hearings and today's
-        # all-day ones — are sent to exactly one side by occurrence_day.
-        # Today's timed hearings stay listed for the whole day, as on the
-        # dossier tab, the dashboard and the MCP agenda.
-        #
-        # The default view is forward-looking: past hearings (and cancelled
-        # future ones) surface ONLY through the type/status filters — the
-        # collapsed « Passées » disclosure was removed 2026-07-23. Skipping
-        # the past-window query when nothing will display it saves the reads.
+        # Bounded civil-day windows split at today (Montréal); past query runs
+        # only when filters are active, keeping pending Bookings out of DAV/MCP.
         filters_active = bool(hearing_type_filter or status_filter)
         today = today_mtl()
 
-        # Bookings (L2): include « à_confirmer » (badged) in the Calendar, but
-        # drop annulée_client via _keep_calendar (D-L2-2). See the month view.
         upcoming_window = [
             h
             for h in on_or_after_day(
@@ -557,7 +466,6 @@ def hearing_list() -> str:
             and _keep_calendar(h)
         ]
 
-        # Cancelled future hearings belong with « Passées » (existing UX).
         upcoming = [
             h for h in upcoming_window if h.get("status") != "annulée"
         ]
@@ -579,7 +487,6 @@ def hearing_list() -> str:
                 if _matches_filters(h, hearing_type_filter, status_filter)
                 and _keep_calendar(h)
             ]
-            # Past: reverse chronological
             past.sort(
                 key=lambda h: h.get("start_datetime")
                 or datetime.min.replace(tzinfo=timezone.utc),
@@ -698,7 +605,7 @@ def hearing_create() -> str:
         return render_template("hearings/form.html", **ctx)
 
     if link_errors:
-        # Re-rendered at 200 like every refusal here: htmx swaps only 2xx.
+        # Rule 8: HTMX swaps 2xx only.
         return _reject(link_errors)
 
     if generer_teams:
@@ -833,9 +740,7 @@ def hearing_create() -> str:
         )
         if errors:
             return _reject(errors)
-        # Le CTag est bumpé DANS le lot (models.hearing.create_hearing_series)
-        # — commit puis bump laisserait N audiences vivantes que DavX5 ne
-        # resynchroniserait jamais.
+        # CTag is bumped inside the batch by create_hearing_series.
         serie_id = occurrences[0]["serie_id"]
         log_hearing_series_event(
             "series_created",
@@ -846,8 +751,6 @@ def hearing_create() -> str:
             ctag_bumped=True,
         )
         disponibilites.rafraichir_disponibilites_best_effort()
-        # Vers la chaîne elle-même : la seule façon de VOIR ce qui vient
-        # d'être créé, et la vérification que le lot a fait ce qu'on a demandé.
         return redirect_after_post(url_for(
             "hearings.hearing_list",
             serie=serie_id,
@@ -871,15 +774,7 @@ def hearing_create() -> str:
 @hearings_bp.route("/<hearing_id>")
 @login_required
 def hearing_detail(hearing_id: str) -> str:
-    """Render the hearing detail view.
-
-    ``?erreur=`` / ``?message=`` are the banners of an action sent back
-    here — a refused delete or « Détacher », a chain with nothing left to
-    delete: free text, sanitized, autoescaped (the calendar list's
-    posture). They used to be put in the context and never rendered. A
-    hearing this page cannot show — gone, or its read still failing —
-    forwards both to the calendar, which prints them: never dropped on the
-    way (the document page's rule)."""
+    """Render hearing detail, forwarding ?erreur/?message banners if absent."""
     succes = sanitize(request.args.get("succes", ""), max_length=300)
     erreur = sanitize(request.args.get("erreur", ""), max_length=300)
     message = sanitize(request.args.get("message", ""), max_length=300)
@@ -1330,12 +1225,7 @@ def hearing_edit(hearing_id: str) -> str:
 @login_required
 def hearing_update(hearing_id: str) -> str:
     """Handle edit form submission."""
-    # Capture the old dossier BEFORE the write: reassigning a hearing moves it
-    # between DAV collections, and the old one needs a tombstone or DavX5
-    # keeps a duplicate copy of the court date forever. STRICTLY (finitions,
-    # sync-4): the fail-open read answered a blip with « no dossier », and a
-    # real dossier-to-dossier move then never tombstoned the old one. A read
-    # that failed refuses the save.
+    # Strict pre-read captures old dossier_id so cross-collection DAV moves tombstone.
     try:
         existing_hearing = get_hearing_strict(hearing_id)
         read_errors: list[str] = []
@@ -1343,9 +1233,6 @@ def hearing_update(hearing_id: str) -> str:
         existing_hearing, read_errors = None, [READ_UNAVAILABLE_ERROR]
     old_dossier_id = existing_hearing.get("dossier_id") if existing_hearing else None
 
-    # The version the form was rendered from (routes/edit_conflict.py):
-    # None for a page opened before the field existed — the legacy,
-    # unchecked save. A stale one is refused by the model, nothing written.
     expected = edit_conflict.submitted_etag()
     data = _form_data()
     data, link_errors = _enrich_dossier_info(data)
@@ -1373,12 +1260,7 @@ def hearing_update(hearing_id: str) -> str:
         )
         return render_template("hearings/form.html", **ctx)
 
-    # A hearing moved between collections (dossier <-> dossier, or to/from
-    # « Général ») tombstones + bumps the OLD one and un-tombstones + bumps
-    # the new; otherwise one bump. The order lives in dav.sync
-    # (relocation_plan). This route used to compare the RAW ids, so None
-    # and "" — both « Général » — read as a move: a tombstone recorded
-    # then removed in the same collection, and two bumps.
+    # Normalize None/"" so moves within Général do not record bogus tombstones.
     new_dossier_id = hearing.get("dossier_id") or ""
     relocate_resource(
         hearing_id,
@@ -1488,21 +1370,11 @@ def hearing_update(hearing_id: str) -> str:
 
 # ── Delete ────────────────────────────────────────────────────────────────
 
-# « Cette occurrence et les suivantes » qui ne trouve rien à supprimer : rien
-# n'a été détruit — dit sur la page de l'audience, jamais sur un onglet de
-# dossier, dont les bandeaux ne sont que des codes fermés (il s'y perdait).
 _NOTHING_TO_DELETE = "Aucune occurrence à venir à supprimer."
 
 
 def _back_to_hearing(hearing_id: str, return_to: str, **banner: str):
-    """The hearing's own page, its banner in the query string — where every
-    refusal of a delete or a « Détacher » lands (the refusals lot,
-    2026-11-06), its « Retour » kept. They used to land where a success
-    lands — a dossier tab, whose banners are closed codes only, or the
-    calendar —, the banner built with ``markupsafe.escape``, which is no
-    URL encoding: « n'a » became « n&#39;a », whose ``&`` ended the
-    parameter (« Cet élément n »). ``return_to`` has passed
-    ``safe_internal_redirect`` where it was read: "" or an internal path."""
+    """Redirect to hearing detail with sanitized banner params (2xx for HTMX)."""
     return redirect_after_post(url_for(
         "hearings.hearing_detail", hearing_id=hearing_id,
         return_to=return_to or None, **banner,
@@ -1510,33 +1382,18 @@ def _back_to_hearing(hearing_id: str, return_to: str, **banner: str):
 
 
 def _delete_chain_from(hearing_id: str, hearing: dict, return_to: str) -> str:
-    """« Cette occurrence et les suivantes » — jamais une occurrence passée.
-
-    Une occurrence déjà tenue est le constat de ce qui a eu lieu ; le pivot
-    est donc le plus TARDIF entre le jour de cette occurrence et aujourd'hui.
-    ``return_to`` a passé ``safe_internal_redirect`` là où il a été lu
-    (``hearing_delete``) : "" ou un chemin interne.
-
-    Un refus, ou rien à supprimer, revient sur l'audience : le lot est
-    atomique, elle est donc toujours là, et sa page le dit. Seule une
-    suppression faite va où va un succès, « Série supprimée — N
-    occurrences. » en bandeau.
-    """
+    """Delete this occurrence and future ones without erasing past occurrences."""
     serie_id = hearing["serie_id"]
     pivot = max(occurrence_day(hearing) or today_mtl(), today_mtl())
 
     rows, errors = delete_series(serie_id, from_date=pivot)
     if errors:
-        # 2xx obligatoire : htmx n'échange que les 2xx, un fragment 4xx ne
-        # paraîtrait jamais et le bouton semblerait mort.
         return _back_to_hearing(hearing_id, return_to, erreur=errors[0])
     if not rows:
         return _back_to_hearing(hearing_id, return_to,
                                 message=_NOTHING_TO_DELETE)
 
-    # UNE ligne au journal, jamais N : list_recent lit une fenêtre dure de
-    # 200 filtrée en Python, donc N lignes évinceraient tout l'historique
-    # de suppression du cabinet. Légitime parce que le lot est atomique.
+    # Single atomic audit row avoids saturating the 200-row deletion log.
     record_deletion(
         "hearing_series", serie_id,
         dossier_id=rows[0].get("dossier_id", "") or "",
@@ -1561,15 +1418,7 @@ def _delete_chain_from(hearing_id: str, hearing: dict, return_to: str) -> str:
 @hearings_bp.route("/<hearing_id>/detacher", methods=["POST"])
 @login_required
 def hearing_unlink(hearing_id: str) -> str:
-    """Détacher une occurrence de sa série — elle devient autonome.
-
-    Un refus revient sur l'audience, sa phrase entière en bandeau (elle
-    était coupée à la première apostrophe, puis jamais affichée).
-    L'audience est lue STRICTEMENT d'abord : une lecture ratée refuse, rien
-    n'est tenté — la lecture « fail-open » du modèle l'aurait dite
-    « Audience introuvable. », au-dessus de l'audience elle-même. La
-    lecture ratée est journalisée, les identifiants seuls (la lecture
-    « fail-open » l'était, elle aussi)."""
+    """Detach one occurrence from its series (strict read before unlink)."""
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
     try:
         existing = get_hearing_strict(hearing_id)
@@ -1585,8 +1434,7 @@ def hearing_unlink(hearing_id: str) -> str:
     if errors:
         return _back_to_hearing(hearing_id, return_to, erreur=errors[0])
 
-    # L'appartenance a changé : la charge DAV n'émet pas serie_id, mais la
-    # collection doit repasser au téléphone pour que l'etag suive.
+    # Bump CTag so DavX5 refreshes the resource etag.
     bump_ctag(collection_for(updated.get("dossier_id")))
     log_hearing_series_event(
         "series_unlinked",
@@ -1602,27 +1450,10 @@ def hearing_unlink(hearing_id: str) -> str:
 @hearings_bp.route("/<hearing_id>/delete", methods=["POST"])
 @login_required
 def hearing_delete(hearing_id: str) -> str:
-    """Delete a hearing, or a whole chain from this occurrence onward.
-
-    ``scope`` is ``occurrence`` (default) or ``suivantes``. The serie_id is
-    re-read from the STORED hearing, never taken from the form: "" is a
-    stored value, so a stale page whose occurrence has since been detached
-    would otherwise ask to delete the chain "" — every standalone hearing in
-    the practice.
-
-    A deletion, or a hearing already gone (``HEARING_NOT_FOUND`` — the
-    phone or another tab deleted it: the intent is fulfilled), lands where
-    the page came from, quietly. Any other refusal lands back on the
-    HEARING, its French reason in the banner (the refusals lot,
-    2026-11-06): it used to redirect exactly like a deletion — the court
-    date and its copy on the phone still there — and to answer htmx a 422
-    fragment htmx never swaps.
-    """
+    """Delete a hearing or its future series; redirect refusals back to detail."""
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
     if request.form.get("scope") == "suivantes":
-        # The chain is named by the STORED hearing — read strictly: an
-        # unreadable one refuses (a 2xx redirect carrying the banner), never
-        # quietly falls back to deleting this ONE occurrence.
+        # Strict read ensures serie_id is never taken from stale form state.
         try:
             stored = get_hearing_strict(hearing_id)
         except Exception:
@@ -1631,10 +1462,7 @@ def hearing_delete(hearing_id: str) -> str:
         if stored and stored.get("serie_id"):
             return _delete_chain_from(hearing_id, stored, return_to)
 
-    # The collection to tombstone comes from the document the MODEL read and
-    # deleted (finitions, sync-4) — never from a separate fail-open
-    # pre-read, whose blip tombstoned « Général » and left the court date
-    # on the phone for good.
+    # Use model's deleted_out dossier_id so DAV tombstones the actual collection.
     existing_hearing: dict = {}
     success, error = delete_hearing(hearing_id, deleted_out=existing_hearing)
     dossier_id = existing_hearing.get("dossier_id")
@@ -1642,7 +1470,7 @@ def hearing_delete(hearing_id: str) -> str:
     if success:
         record_tombstone(collection_for(dossier_id), hearing_id)
         bump_ctag(collection_for(dossier_id))
-        # Append-only deletion trail (PA-G06).
+        # Append-only deletion trail.
         record_deletion(
             "hearing", hearing_id,
             dossier_id=dossier_id or "",

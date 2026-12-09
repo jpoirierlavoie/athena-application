@@ -1,69 +1,19 @@
 """Provenance: WHO wrote a record last, stamped by the model that writes it.
 
-Every Firestore document carries ``created_at``/``updated_at``/``etag``
-(Architecture Rule 7). This module adds the missing fact — by which path the
-write came — as three more keys, set by the SAME helpers that regenerate the
-etag, so one can never move without the other:
+Sets ``created_via``, ``updated_via`` (closed domain ``VALID_VIA``; empty means
+pre-provenance legacy row), and sticky ``mcp_updated_at`` alongside ``etag``
+(Architecture Rule 7). Stamped inside models so ``{**existing, **data}`` merges
+cannot carry stale caller provenance forward.
 
-* ``created_via`` — the path that created the record;
-* ``updated_via`` — the path of the LAST write (it moves with the etag);
-* ``mcp_updated_at`` — the instant of the last write made through the MCP
-  connector. It is STICKY: a later web or DAV write never clears it, so
-  « Claude a modifié ceci le … » survives the next phone sync.
+The writer path comes from :func:`writing_via` ContextVar overrides or, at
+read time, from the active Flask blueprint module (``dav``, ``cron`` for
+``routes/taches_*.py``, ``mcp``, ``web``, or ``script``). :func:`note_commit`
+tracks committed writes inside ``writing_via`` blocks (propagating nested
+blocks upward on exit); ``idempotent=True`` keeps deterministic-id ensures
+(such as system folders) out of :func:`committed_writes` so safe retries are
+not blocked.
 
-The value domain is closed: :data:`VALID_VIA`. ``''`` (absent) on a record
-means « not recorded » — written before this module was deployed (before
-lot 1a for a protocol step, the last kind of record to start stamping) —
-never « written by the application ». Deliberately no date: the boundary is the DEPLOY, not
-the commit, and nothing here can know when that happens.
-
-Why the stamp lives in the MODEL and not in the callers. The models merge
-``{**existing, **data}`` then write the whole document, so a caller-set
-``updated_via`` would survive, stale, into the NEXT write made by anyone
-else: after one connector edit, a later web save would still read
-« modifié par Claude ». Only the function that regenerates the etag knows
-that a new write is happening, so it is the only place the answer can be
-true. ``tests/test_provenance.py`` sweeps every model statement that writes
-an ``etag`` and requires it to write ``updated_via`` too.
-
-How the path is known. :func:`writing_via` sets an explicit override in a
-ContextVar — ``mcp.write_support.run_write`` wraps every connector write in
-``writing_via("mcp", tool=…)``. Without an override the path is DERIVED, at
-read time, from the Flask request's blueprint: a blueprint defined in the
-``dav`` package is ``dav``; the machine blueprints of ``routes/taches_*.py``
-(Cloud Tasks and cron dispatches) are ``cron``; the ``mcp`` package is
-``mcp`` (a write reached there outside ``run_write`` is still the
-connector's, and saying « application » would be false); any other request
-is ``web``; no request at all is ``script``. Deriving it at read time, rather
-than in a new ``before_request`` hook, keeps this module off the security
-chain entirely.
-
-The commit record. :func:`note_commit` is called by a mutator right after its
-Firestore write succeeds; inside a :func:`writing_via` block it appends
-``(collection, doc_id)`` to a per-block list that :func:`committed_writes`
-reads. It is the STRUCTURAL commit point — the write protocol can tell « the
-model committed, then something after it failed » from « nothing was
-written » without trusting every handler to announce it. Outside a
-``writing_via`` block it records nothing (a thread-local list that grew
-across requests would be a leak, not a record). A NESTED block opens its own
-record and, on exit — normal or not — hands what it noted to the enclosing
-one: a commit made inside the inner block happened inside the outer one too,
-and a record that forgot it would tell the write protocol « nothing was
-written » about a write that was. Over-reporting a commit only costs a
-retry refusal; under-reporting one invites a duplicate.
-
-One kind of commit is recorded APART (lot 2A, T8): a write a retry
-REPRODUCES rather than repeats — an ensure on a deterministic id, the
-« Projets » system folder a generation creates on first use
-(``models/folder.ensure_system_folder``). ``note_commit(…, idempotent=True)``
-keeps it out of :func:`committed_writes`: a call that fails after such a
-write ALONE has committed nothing a retry would write twice, and reporting
-« ENREGISTRÉE — NE PAS RÉESSAYER » (naming a folder as « the write ») would
-forbid the one retry that is safe — the generation whose upload failed
-after « Projets » was created. :func:`idempotent_writes` lists them.
-
-Pure: no Firestore, no model import. Flask is imported lazily and only to
-read the current request.
+Pure of Firestore and model imports; Flask is imported lazily.
 """
 
 from __future__ import annotations
@@ -226,15 +176,10 @@ def stamp_create(
 
 
 def note_commit(collection: str, doc_id: str, *, idempotent: bool = False) -> None:
-    """Record that a write to ``collection/doc_id`` has COMMITTED.
+    """Record a committed ``collection/doc_id`` write inside ``writing_via``.
 
-    Called by a mutator right after its Firestore write returns. A no-op
-    outside a :func:`writing_via` block.
-
-    ``idempotent=True`` — a write a retry REPRODUCES, never repeats (an
-    ensure on a deterministic id): recorded, but left out of
-    :func:`committed_writes` (see the module docstring). Only a mutator
-    whose second run provably writes NOTHING new may pass it.
+    ``idempotent=True`` records deterministic-id ensures separately so they do
+    not block safe retries via :func:`committed_writes`. No-op outside a block.
     """
     commits = _COMMITS.get()
     if commits is not None:

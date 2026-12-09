@@ -1,29 +1,19 @@
-"""The text of an emailed pièce justificative (.eml) — stdlib ``email`` and
-pypdf, bounded (2026-11-10).
+"""Bounded text extraction for emailed ``.eml`` receipts (stdlib ``email`` + ``pypdf``).
 
-A supplier's invoice often arrives by email, and the lawyer files the email
-itself as the receipt (.eml joined the receipt types on 2026-11-10).
-``get_admin_receipt`` returns its text: five headers, the body, the list of
-attachments, and the TEXT of its PDF attachments — the invoice is usually
-there — through ``utils/pdf_text``. Never an attachment's bytes, never an
-image.
+Extracts headers, body text, attachment names, and text of PDF attachments
+via ``utils/pdf_text`` (never raw attachment bytes or images).
 
-Bounds (a receipt is at most ``MAX_RECEIPT_SIZE``, 10 MB):
+Bounds (bounded under ``MAX_RECEIPT_SIZE``):
+* Walks at most :data:`MAX_PARTS` MIME parts (else ``parts_capped``; excessive
+  recursion raises ``invalid_email``).
+* Truncates raw headers to :data:`HEADER_MAX` chars before decoding RFC 2047
+  encoded words.
+* Shares one ``char_cap`` across body and PDF attachments (sets ``truncated``).
+* Converts HTML via linear :func:`html_to_text` (avoids ``html.parser``'s
+  quadratic CVE-2025-6069 worst case and markup regexes).
 
-* at most :data:`MAX_PARTS` MIME parts are walked (a deeper or wider message
-  is reported ``parts_capped``; a nesting deep enough to exhaust recursion is
-  refused as ``invalid_email``);
-* each header is cut to :data:`HEADER_MAX` characters BEFORE its encoded
-  words are decoded;
-* the body and the attachments' text share ONE character budget
-  (``char_cap``) — whatever does not fit is ``truncated``;
-* HTML becomes text in one LINEAR pass over the markup (:func:`html_to_text`)
-  — never ``html.parser``, whose worst case CVE-2025-6069 made quadratic,
-  and no regular expression over the markup.
-
-Pure: no Flask, no models. Container failures raise
-``utils.pdf_text.DocumentTextError`` with a machine-stable ``reason``; the
-handler words it in French.
+Pure (no Flask, no models). Container failures raise
+``utils.pdf_text.DocumentTextError`` with machine-stable ``reason`` tokens.
 """
 
 from __future__ import annotations

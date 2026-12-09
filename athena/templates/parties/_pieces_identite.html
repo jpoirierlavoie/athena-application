@@ -1,23 +1,8 @@
-{# Preuves d'identité — the list inside the fiche's Conformité card (lot 2
-   of the compliance work, 2026-11). Included by parties/detail.html when
-   the route made `preuves.visible`; everything is composed by the route
-   (`routes/parties._id_proofs_view`), the template computes nothing.
-
-   STATIC classes only, never a `:class`: this block sits inside the
-   Conformité slice whose classes tests/test_kyc_rendering.py checks
-   against the compiled stylesheet, with a regex that would also read a
-   `:class` expression. Every dynamic class lives in the dialog
-   (parties/_pieces_identite_gestion.html), outside that slice.
-
-   « Consulter » links to the app's own route, which redirects to a
-   15-minute signed URL minted on the click: no signed URL is ever
-   embedded in the page. A new tab: an inline PDF stays blank in a phone's
-   iframe. Targets measure 44 px or more (Rule 9). #}
+{# Preuves d'identité list inside Conformité card (route-composed; static classes only, checked against compiled CSS; signed URLs minted on click). #}
 <section id="preuves-identite"{% if conformite_kyc %} class="mt-4 pt-4 border-t border-gray-100"{% endif %}>
   <div class="flex items-center justify-between gap-3 mb-2">
     <h3 class="text-xs font-medium text-gray-500 uppercase tracking-wide">Preuves d'identité</h3>
-    {# Opens the dialog (the delete button's dispatch pattern); the dialog
-       hands the focus back to this button when it closes. #}
+    {# Opens management dialog and receives focus back on close. #}
     <button type="button"
             id="preuves-identite-gerer"
             x-data

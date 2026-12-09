@@ -1,15 +1,13 @@
-"""French currency, date, number, and rate formatting (Phase H.2).
+"""French currency, date, number, and rate formatting.
 
-Pure functions — no Firestore, no Flask, no new dependencies. Centralized so
-the invoice note-d'honoraires builder and (optionally, as a follow-up) the
-on-screen invoice and the reportlab PDF all format money identically, to the
-cent.
+Pure functions — no Firestore, no Flask, no extra dependencies — shared across
+generated documents, routes, and PDFs so money always formats to the cent.
 
 Conventions (Québec / fr-CA):
 - comma decimal separator, non-breaking-space (U+00A0) thousands grouping;
 - currency suffixed with a non-breaking space then ``$`` (``"1 150,00 $"``);
-- long French dates (``"11 décembre 2025"``, ``1er`` for the first);
-- the list of a file input's accepted formats (« PDF, JPG ou PNG »).
+- long French dates (``1er`` for the first day of the month);
+- accepted file-input formats label (« PDF, JPG ou PNG »).
 """
 
 from datetime import date, datetime
@@ -85,13 +83,9 @@ def parse_cents_fr(raw: str) -> int:
 
 def parse_cents_or_none(raw: object) -> "int | None":
     """Form-input variant of :func:`parse_cents_fr`: ``None`` when
-    blank/invalid, never an exception and never a silent 0 (« champ vide »
-    and « montant nul » are load-bearing distinctions in the two ledgers).
-
-    One tolerance beyond the raising parser, kept in ONE place because two
-    supposedly-identical route copies had already drifted apart on
-    narrow-NBSP handling: grouping DOTS (``"1.234.56"``) are folded so an
-    en-style paste parses instead of failing.
+    blank/invalid, never raising and never silently returning ``0`` (blank vs.
+    zero is semantically distinct in the ledgers). Also folds en-style grouping
+    dots (``"1.234.56"``) so pasted amounts parse consistently.
     """
     if raw is None:
         return None
@@ -134,11 +128,10 @@ def format_hours_fr(hours: float) -> str:
 
 
 def format_date_fr(value: date | datetime) -> str:
-    """``date(2025, 12, 11)`` → ``"11 décembre 2025"`` (``1er`` for the first).
+    """Format a date/datetime in long French form (``1er`` for the first).
 
-    Accepts a ``datetime`` too and uses its own calendar date (invoice
-    date-only fields are stored as midnight UTC — take the UTC date, never a
-    Montréal conversion that would shift to the previous day).
+    Uses ``value``'s own calendar date without timezone conversion (date-only
+    values sit at UTC midnight — Montréal conversion would shift them back one day).
     """
     if isinstance(value, datetime):
         value = value.date()

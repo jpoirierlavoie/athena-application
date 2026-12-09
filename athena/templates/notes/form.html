@@ -72,8 +72,7 @@
     </div>
 
     {% if note and note.is_analyse %}
-    {# The théorie de la cause is bound to its dossier — picker locked
-       (the route refuses a changed dossier_id on an is_analyse note). #}
+    {# Locked for is_analyse notes (route rejects dossier_id changes). #}
     <div>
       <label class="block text-sm font-medium text-gray-700 mb-1">Dossier</label>
       <input type="hidden" name="dossier_id" value="{{ note.dossier_id }}">

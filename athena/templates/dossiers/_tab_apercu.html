@@ -1,9 +1,4 @@
-{# Tab: Aperçu — the four legal-info cards (Juridiction / Recours /
-   Prescription / Mandat), moved here from above the tab bar (user decision
-   2026-07-23) in the same 2x2 grid style. Derived values (action_obj,
-   value_class, fee_parts, retention_date, delai-types label) come from
-   routes/dossiers._apercu_card_context; the label maps from
-   _template_context. #}
+{# Tab: Aperçu — four legal-info cards derived in routes/dossiers._apercu_card_context. #}
 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
 
   {# Court info #}
@@ -16,8 +11,7 @@
         <dd class="text-gray-900 text-right">{{ forum_type_labels.get(dossier.forum_type, dossier.forum_type) }}</dd>
       </div>
       {% endif %}
-      {# « Préjudiciaire » is a gabarit placeholder, not a real number —
-         hide it from the view (it still fills {{dossier.numero_cour}}). #}
+      {# Hide « Préjudiciaire » placeholder from view (gabarits still cite it). #}
       {% set show_court_file = dossier.court_file_number and dossier.court_file_number != prejudiciaire_file_number %}
       {% if show_court_file %}
       <div class="flex justify-between">
@@ -88,10 +82,7 @@
           {% else %}Indéterminable{% endif %}
         </dd>
       </div>
-      {# The action's other guidance (délai, point de départ, avis…) lives
-         on the add/edit form only; the card cites just the seat of the
-         right of action. Article numbers stay to be verified before any
-         allegation in a procedure. #}
+      {# Card shows seat of action only; article numbers remain subject to verification. #}
       <div class="flex justify-between gap-4">
         <dt class="text-gray-500 flex-shrink-0">Fondement du recours</dt>
         <dd class="text-gray-900 text-right">{{ action_obj.ref_fondement if action_obj and action_obj.ref_fondement else '—' }}</dd>
@@ -103,20 +94,14 @@
   <div class="bg-white rounded-xl border border-gray-200 p-5">
     <h2 class="text-sm font-semibold text-gray-900 mb-2">Prescription</h2>
     <dl class="space-y-1.5 text-sm">
-      {# The bracketed type is the taxonomy's nature du délai. A déchéance
-         stricte (red) neither suspends nor interrupts; a déchéance
-         relevable (amber) keeps a statutory relief mechanism. The label
-         renders every token of delai_types, joined, with « (qualification
-         à valider) » when the taxonomy flags it. #}
+      {# Bracketed délai nature: strict déchéance (red) never suspends/interrupts; relevable (amber) keeps relief. #}
       <div class="flex justify-between gap-4">
         <dt class="text-gray-500 flex-shrink-0">Délai (Type)</dt>
         <dd class="text-gray-900 text-right">
           {{ prescription_labels.get(dossier.prescription_type, '—') if dossier.prescription_type else '—' }}{% if action_obj and action_obj.delai_types %} <span class="{{ 'text-red-600 font-medium' if action_niveau_decheance == 'stricte' else ('text-amber-600 font-medium' if action_niveau_decheance == 'relevable' else 'text-gray-500') }}">({{ action_delai_types_label }})</span>{% endif %}
         </dd>
       </div>
-      {# The statutory source of the DELAY (taxonomy ref_delai — distinct
-         from the Recours card's fondement du recours). Six actions have no
-         statutory delay source and legitimately show « — ». #}
+      {# Statutory source of the delay (ref_delai), distinct from Recours fondement. #}
       <div class="flex justify-between gap-4">
         <dt class="text-gray-500 flex-shrink-0">Fondement du délai</dt>
         <dd class="text-gray-900 text-right">{{ action_obj.ref_delai if action_obj and action_obj.ref_delai else '—' }}</dd>
@@ -131,17 +116,14 @@
           {{ dossier.prescription_date.strftime('%d %B %Y') if dossier.prescription_date and dossier.prescription_date.strftime is defined else '—' }}
         </dd>
       </div>
-      {# Confirmed avis préalable — manual field; the guard tolerates legacy
-         docs without the key (additive, no migration). #}
+      {# Confirmed avis préalable; additive guard tolerates legacy docs without the key. #}
       {% if dossier.date_avis and dossier.date_avis.strftime is defined %}
       <div class="flex justify-between gap-4">
         <dt class="text-gray-500 flex-shrink-0">Date d'avis</dt>
         <dd class="text-gray-900 text-right">{{ dossier.date_avis.strftime('%d %B %Y') }}</dd>
       </div>
       {% endif %}
-      {# Prise d'action — même garde additive que « Date d'avis ». C'est le SEUL
-         endroit qui rappelle pourquoi ce dossier ne déclenche plus d'alerte :
-         il doit rester lisible, et la mention le dit explicitement. #}
+      {# Prise d'action (garde additive) : explique explicitement pourquoi l'alerte est tue. #}
       {% if dossier.prise_action_date and dossier.prise_action_date.strftime is defined %}
       <div class="flex justify-between gap-4">
         <dt class="text-gray-500 flex-shrink-0">Prise d'action</dt>

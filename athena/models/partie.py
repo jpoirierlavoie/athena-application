@@ -1,32 +1,18 @@
 """Partie (contact/party) Firestore CRUD and vCard 4.0 serialization.
 
-Names, titles and occupation (2026-10-30). A natural person's ``prefix`` is
-an honorific title of ``utils/civilite.PREFIX_LABELS``; ``middle_name`` and
-``suffix`` (« Ad. E. », « j.c.s. ») are the other two parts of vCard ``N``
-the contact keeps; ``occupation`` is a key of
-``utils/occupations.OCCUPATION_LABELS`` (art. 14 of the lawyers'
-accounting regulation), never serialized. ``job_title`` is the « Poste ou
-profession » (vCard TITLE); ``organization`` names the employer, the
-business or the school the work coordinates belong to.
+A natural person stores ``prefix`` (``utils/civilite.PREFIX_LABELS``),
+``middle_name`` and ``suffix`` (vCard ``N`` components), ``occupation``
+(``utils/occupations.OCCUPATION_LABELS``, Barreau art. 14, never serialized),
+``job_title`` (vCard ``TITLE``), and ``organization`` (vCard ``ORG``).
 
-Three declared exceptions to « the model validates a whitelist »:
-
-* a title received over CardDAV is NORMALIZED (« Dr. » → « Dr »,
-  ``civilite.canonical_prefix``), and one this vocabulary does not know is
-  KEPT as received — refusing the PUT would stop DavX5 from syncing. Every
-  other writer may only store a key of the vocabulary, or leave an unknown
-  stored title unchanged (``_vocabulary_errors``);
-* ``job_role`` (« Fonction », vCard ROLE) left the schema: a stored one is
-  folded into ``job_title`` by every write (``_retire_job_role``) and by the
-  one-shot ``scripts/migrate_contact_titles.py``, never dropped;
-* a RETIRED compliance status (``utils/kyc.RETIRED_STATUSES``: « exempté »,
-  2026-11) is never written again: the single-record readers give its
-  successor (``_migrate_kyc``), so the next full-document save
-  (``_update_partie``) purges it — ``confirm_kyc_status`` writes a partial
-  update and leaves it to the script —, and a payload carrying one, from a
-  form page rendered before the release, is normalized to its successor
-  (``_normalize``). The connector's schema and handler refuse it first, and
-  ``scripts/migrate_compliance_statuses.py`` rewrote the stored ones.
+Declared schema exceptions:
+* CardDAV titles are normalized via ``civilite.canonical_prefix`` and unknown
+  titles received over DAV (or stored unchanged) are accepted so DavX5 sync
+  is not blocked; other writers accept known keys only.
+* Legacy ``job_role`` is folded into ``job_title`` and stripped on write
+  (``_retire_job_role``).
+* Retired compliance statuses (``utils/kyc.RETIRED_STATUSES``) are migrated
+  to their successor on read (``_migrate_kyc``) and input (``_normalize``).
 """
 
 import logging
@@ -63,9 +49,7 @@ COLLECTION = "parties"
 
 # Valid values for enum fields
 VALID_TYPES = ("individual", "organization")
-# Derived from the pure vocabularies (the connector's enums and the forms
-# read the same tuples; tests pin every copy). The contact roles and their
-# labels live in utils/contact_roles.py (2026-11-11).
+# Derived from pure vocabularies so forms and connector stay in sync.
 VALID_CONTACT_ROLES = contact_roles.ROLES
 VALID_PREFIXES = civilite.PREFIXES + ("",)
 VALID_OCCUPATIONS = occupations.OCCUPATIONS + ("",)
@@ -80,8 +64,7 @@ VALID_PRONOUNS = (
     "they/them",
     "",
 )
-# The two compliance checks — vocabulary and provenance rules live in the
-# pure utils/kyc.py (D7, lot 4a), shared with mcp/coverage.py.
+# Compliance vocabulary and provenance rules live in utils/kyc.py (shared with mcp/coverage.py).
 VALID_IDENTITY_STATUSES = kyc.IDENTITY_STATUSES
 VALID_CONFLICT_STATUSES = kyc.CONFLICT_STATUSES
 
@@ -160,22 +143,14 @@ def _default_doc() -> dict:
         # Legal identifiers
         "bar_number": "",
         "company_neq": "",
-        # KYC / Compliance. *_date is when the CURRENT decided status was
-        # inscribed; *_source who inscribed it ("juriste" | "mcp"; "" = the
-        # lawyer, every record before lot 4a); *_confirmed_* the lawyer's
-        # « Confirmer » of a Claude inscription (D7, utils/kyc.py). All
-        # model-owned: popped from every caller payload by _normalize.
+        # KYC / Compliance fields (model-owned; popped by _normalize; MCP writes stay « présumé » until confirmed).
         "identity_verified": kyc.NON_VERIFIE,
         "identity_verified_date": None,
         "identity_verified_notes": "",
         "identity_verified_source": "",
         "identity_verified_confirmed_at": None,
         "identity_verified_confirmed_by": "",
-        # LEGACY — always []: never written (no screen ever did, and the
-        # helper that could, link_kyc_document, left with no caller); kept
-        # because get_partie's shipped output schema requires the key.
-        # Proofs of identity live in parties/{id}/pieces_identite
-        # (models/piece_identite), which the connector never reads (D7).
+        # Deprecated key kept for MCP output schema compatibility; proofs live in pieces_identite subcollection.
         "kyc_document_ids": [],
         "conflict_check": kyc.NON_VERIFIE,
         "conflict_check_date": None,
@@ -187,20 +162,12 @@ def _default_doc() -> dict:
         "mandataires": [],
         # Notes
         "notes": "",
-        # The supplier record (2026-11-11) — only on a supplier or a
-        # professional (utils/contact_roles.PAYEE_ROLES); never on the vCard.
+        # Supplier billing/accounting fields (payee roles only; never serialized in vCard).
         "numero_tps": "",                  # « 123456789RT0001 », no spaces
         "numero_tvq": "",                  # « 1234567890TQ0001 »
         "categorie_depense_defaut": "",    # an admin_ledger expense category
         "numero_compte_fournisseur": "",   # the firm's account n° there
-        # Metadata (set by create/update)
-        # Identifiant de l'enregistrement dans le système d'origine,
-        # posé par la reprise historique (août 2026) ; « » partout
-        # ailleurs. C'est l'ancre anti-doublon DURABLE : la clé
-        # d'idempotence MCP expire en 24 h et une reprise s'étale sur
-        # des jours, donc seul un identifiant porté par la donnée
-        # elle-même permet à une reprise interrompue de retrouver ce
-        # qu'elle a déjà écrit. Jamais sérialisé en vCard ni en iCal.
+        # Originating system identifier for idempotent historical imports (never serialized in DAV).
         "legacy_ref": "",
         "created_at": None,
         "updated_at": None,
@@ -522,9 +489,7 @@ def _normalize(data: dict) -> dict:
             cleaned.append({
                 "id": mid,
                 "kind": str(entry.get("kind") or "").strip(),
-                # _sanitize_data sanitizes TOP-LEVEL strings only: an
-                # entry's notes used to be stored with no tag strip and no
-                # length cap (lot 4a, step 2).
+                # _sanitize_data covers top-level strings only; sanitize nested notes here.
                 "notes": sanitize(
                     str(entry.get("notes") or "").strip(),
                     max_length=MANDATAIRE_NOTES_MAX,
@@ -536,15 +501,12 @@ def _normalize(data: dict) -> dict:
     for legacy_key in ("mandataire_id", "mandataire_kind", "mandataire_notes"):
         data.pop(legacy_key, None)
 
-    # The compliance provenance is the MODEL's to stamp (D7): a date, a
-    # source or a confirmation arriving in a payload — the web form, a
-    # CardDAV PUT, the connector — is dropped, never stored. Otherwise a
-    # caller could forge « confirmé par le juriste » onto a Claude write.
+    # Compliance provenance is model-stamped only; strip caller-supplied keys so
+    # an automated caller cannot forge « confirmé par le juriste ».
     for key in kyc.PROVENANCE_KEYS:
         data.pop(key, None)
 
-    # A RETIRED status (module docstring) becomes its successor — only a key
-    # the caller sent, and only a string; the stored one is migrated on read.
+    # Fold any retired status string in caller input to its canonical successor.
     for field in kyc.FIELDS:
         if isinstance(data.get(field), str):
             data[field] = kyc.canonical_status(field, data[field])
@@ -552,17 +514,13 @@ def _normalize(data: dict) -> dict:
     return data
 
 
-# Refusals of _vocabulary_errors — constants, so a caller (and a test) can
-# tell them apart; neither echoes the value.
+# Constants for vocabulary refusals so callers match without parsing message text.
 PREFIX_INVALID = "Titre invalide : choisissez un titre de la liste."
 OCCUPATION_INVALID = "Occupation invalide : choisissez une occupation de la liste."
 
-# The supplier record (2026-11-11): what a supplier or a professional
-# (contact_roles.PAYEE_ROLES) holds beside its coordinates — the address and
-# coordinates its invoices print are the contact's business block. Never
-# serialized (suppliers stay off the phone, and a professional's phone edit
-# keeps them by merge by presence) nor served to the connector (get_partie
-# builds its card key by key).
+# Supplier/professional invoicing record (contact_roles.PAYEE_ROLES): never
+# serialized to vCard (preserved on CardDAV edits via merge-by-presence) and
+# omitted from MCP get_partie outputs.
 SUPPLIER_RECORD_FIELDS = (
     "numero_tps", "numero_tvq", "categorie_depense_defaut",
     "numero_compte_fournisseur",
@@ -587,13 +545,11 @@ SUPPLIER_RECORD_INVALID = "Informations de fournisseur invalides."
 def _supplier_record_errors(
     data: dict, merged: dict, existing: Optional[dict]
 ) -> list[str]:
-    """The supplier record, judged only when the write CARRIES a field (a
-    new rule never locks a legacy record), on the value as sent: a value
-    the sanitizer would alter or a number too long is refused, never
-    trimmed. A role that holds no record refuses a filled field the write
-    CHANGES — an empty one (a client's save), or the stored value re-posted
-    unchanged (a page where Alpine never ran), is fine: a record left by a
-    former role stays dormant until the role comes back."""
+    """Validate supplier record fields carried in *data*.
+
+    Refuses sanitized/oversized strings rather than trimming. Non-payee roles
+    refuse only changed non-empty values so dormant legacy fields do not lock edits.
+    """
     sent = {f: data[f] for f in SUPPLIER_RECORD_FIELDS if f in data}
     if not sent:
         return []
@@ -655,15 +611,7 @@ def _vocabulary_errors(
 
 
 def fold_job_role(title: str, role: str) -> str:
-    """« Poste ou profession » holding what « Fonction » said too.
-
-    ``job_role`` left the schema (module docstring); its text is kept in
-    ``job_title``: alone when the title is empty, dropped when the title
-    already contains it, else appended after an em dash. Idempotent — the
-    edit form shows the folded title, which the save folds again. Shared
-    with the one-shot migration script, so the two can never fold
-    differently.
-    """
+    """Fold ``job_role`` into ``job_title`` idempotently (em-dash joined)."""
     title = (title or "").strip()
     role = (role or "").strip()
     if not role or role.casefold() in title.casefold():
@@ -674,9 +622,7 @@ def fold_job_role(title: str, role: str) -> str:
 
 
 def _retire_job_role(doc: dict) -> None:
-    """Fold a stored ``job_role`` into ``job_title`` and drop the key — on
-    the full document every writer ``set()``s, so a save made before the
-    migration script ran never loses the « Fonction » text."""
+    """Fold a stored ``job_role`` into ``job_title`` and drop the key before saving."""
     role = doc.pop("job_role", None)
     if isinstance(role, str) and role.strip():
         doc["job_title"] = fold_job_role(
@@ -744,9 +690,6 @@ def _migrate_kyc(partie: Optional[dict]) -> Optional[dict]:
     return partie
 
 
-# ── CRUD ──────────────────────────────────────────────────────────────────
-
-
 def create_partie(
     data: dict,
     *,
@@ -754,34 +697,11 @@ def create_partie(
     dav_uid: Optional[str] = None,
     kyc_source: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Validate, generate IDs, write to Firestore. Returns (doc, errors).
+    """Validate, generate IDs, and write to Firestore. Returns ``(doc, errors)``.
 
-    The id and the vCard UID are minted here — an ``id`` or ``vcard_uid``
-    inside *data* is DISCARDED, whoever sends it: honouring a forwarded
-    ``id`` would let a caller pick (and, through ``set()``, overwrite) an
-    existing contact. The web form, Réception and the connector all pass
-    dicts.
-
-    ``dav_id`` / ``dav_uid`` (keyword-only) serve ONE caller, the CardDAV
-    PUT create branch. A CardDAV client names the new resource in its URL
-    and carries its own UID; minting fresh ones stored the contact under an
-    id the phone never learns — every later GET/PUT of its href 404'd and a
-    duplicate with another UID synced down (lot 0b, 2026-09-27; the
-    ``create_task`` fix, lot 0b B3, for contacts). With ``dav_id`` the
-    document is written with ``create()``, never ``set()``: CardDAV reaches
-    this branch because its read found nothing, and that read FAILS OPEN (a
-    read error reads as « absent »), so a contact already stored under that
-    id is refused (``[DAV_ID_TAKEN]``) instead of silently overwritten. An
-    unusable name returns ``[DAV_ID_INVALID]``. ``dav_uid`` is kept only
-    when it can be stored verbatim (``dav_ids.client_uid``), and is ignored
-    without ``dav_id``. This is the documented Rule-6 exception for
-    CardDAV-created contacts: their document id is the client's name.
-
-    ``kyc_source`` (keyword-only, NO default that names anyone): a contact
-    created with a DECIDED identity or conflict status needs it — the date
-    is stamped now and the source recorded (``utils.kyc``); without it such
-    a creation is refused. The web form passes ``"juriste"``; Réception,
-    CardDAV and the connector never carry a decided status.
+    Server-mints ``id`` and ``vcard_uid`` except for CardDAV PUT creates via
+    ``dav_id``/``dav_uid`` (Rule 6 exception, written with ``create()``).
+    ``kyc_source`` is required when creating a contact with decided KYC/conflict.
     """
     data.pop("id", None)
     data.pop("vcard_uid", None)
@@ -828,9 +748,8 @@ def create_partie(
     except Exception:
         log_unexpected("partie write failed")
         if dav_id is not None:
-            # A phone-chosen name: a document there may be a racing PUT's.
             return None, ["Erreur lors de la sauvegarde. Veuillez réessayer."]
-        # A FRESH id: read it back before answering (robustness-1).
+        # Fresh server-minted ID: settle uncertain create by reading it back.
         outcome, _stored = concurrency.settle_failed_create(ref)
         if outcome == concurrency.WRITE_UNKNOWN:
             return None, [concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR]
@@ -842,20 +761,11 @@ def create_partie(
 
 
 def get_parties_bulk(partie_ids: list[str]) -> dict[str, dict]:
-    """Fetch many contacts in ONE round-trip. Returns {id: doc} for ids that
-    exist — a missing id is simply absent, which is itself information.
+    """Fetch many contacts in one round-trip, returning ``{id: doc}``.
 
-    Mirrors ``models.dossier.get_dossiers_bulk``. Document-ID lookups need no
-    index. Added for the MCP coverage report, whose two deontological checks
-    (conflict of interest, identity verification) read a dossier's clients:
-    the alternative — ``list_parties(role_filter="client")`` — SILENTLY
-    UNDER-REPORTS, because ``contact_role`` belongs to the CONTACT, not to
-    the dossier link, so a client recorded under any other role vanishes from
-    the check. Under-reporting in silence on a regulatory obligation is the
-    worst failure available here.
-
-    Fails open to ``{}`` like its dossier twin; callers must treat an empty
-    result as « could not read », never as « none of them exist ».
+    Fails open to ``{}`` on error; callers must not infer non-existence from
+    an empty dict. Uses document-ID lookups rather than ``contact_role``
+    filters so clients stored under another role are included in deontological checks.
     """
     unique_ids = [p for p in dict.fromkeys(partie_ids) if p]
     if not unique_ids:
@@ -887,15 +797,7 @@ def get_partie(partie_id: str) -> Optional[dict]:
 
 
 def get_partie_strict(partie_id: str) -> Optional[dict]:
-    """The contact, ``None`` when it does not exist — and RAISES on a read
-    error, unlike :func:`get_partie`, which swallows it into ``None``.
-
-    For a caller whose ``None`` means something — the connector's contact
-    writes of lot 4b, whose « Contact introuvable » would otherwise answer an
-    outage and send the caller hunting for (or re-creating) a contact that
-    exists. Same shape as ``get_partie`` (mandataires and a retired
-    compliance status migrated); the
-    ``dossier.get_dossier_strict`` precedent."""
+    """Fetch a single contact, or ``None`` if absent; raises on read failure."""
     if not is_addressable_id(partie_id):
         return None
     doc = db.collection(COLLECTION).document(partie_id).get()
@@ -905,29 +807,16 @@ def get_partie_strict(partie_id: str) -> Optional[dict]:
 
 
 def list_parties_strict() -> list[dict]:
-    """Every contact — the CardDAV address book — a read failure PROPAGATES.
-
-    The address book's member listing (PROPFIND Depth:1, sync-collection,
-    addressbook-query) used :func:`list_parties`, which answers a blip with
-    ``[]``: an EMPTY 207 the client reads as « every contact is gone »
-    (a PROPFIND-based sync deletes each local card not listed). The caller
-    answers 503 + ``Retry-After`` instead. Unordered.
-    """
+    """Stream all contacts for CardDAV; raises on error so outages return 503."""
     return [doc.to_dict() for doc in db.collection(COLLECTION).stream()]
 
 
-#: The most contacts one suggestion read returns; more says « précisez ».
 SUGGESTION_READ_CAP = 500
 
 
 def list_by_roles_strict(roles, *, limit: int = SUGGESTION_READ_CAP
                          ) -> tuple[list[dict], bool]:
-    """``(contacts, truncated)``: the contacts whose role is one of *roles*
-    — the counterparty suggestions' reader (lot 6 of 2026-11-11). A read
-    failure PROPAGATES: a failed read never passes for « no supplier ». An
-    empty or unknown role is refused BEFORE any query (``ValueError``).
-    At most *limit* contacts, *truncated* saying more exist. One ``in``
-    equality and no ``order_by``: the single-field index serves it."""
+    """Return ``(contacts, truncated)`` matching *roles*; raises on error or unknown role."""
     wanted = list(dict.fromkeys(roles))
     if not wanted or any(r not in VALID_CONTACT_ROLES for r in wanted):
         raise ValueError(f"contact roles outside the vocabulary: {wanted!r}")
@@ -986,25 +875,10 @@ def list_parties(
 
 
 def index_by_email_strict() -> dict[str, dict]:
-    """``{lower-cased address: partie}`` over ``email`` and ``email_work``.
+    """Return strict ``{lower_email: partie}`` index over ``email`` and ``email_work``.
 
-    A STRICT read: errors propagate (the ``list_mandataire_referrers``
-    precedent — one stream of the whole collection, single-user dataset).
-    Written for the Bookings rendez-vous (``services/rendez_vous.py``):
-    the card Réception renders names the contact whose address matches the
-    requester's EXACTLY, and confirming links that same contact — computed
-    here, server-side, never taken from a caller. A fail-open read
-    (``list_parties`` swallows errors into ``[]``) would have read an
-    outage as « aucune partie » and offered the onboarding form to an
-    existing client.
-
-    Precedence, when two contacts carry the same address: the MOST
-    RECENTLY UPDATED wins (ties keep the stream's id order — Python's sort
-    is stable under ``reverse``), and within one contact the personal
-    address before the professional one. It is exactly what Réception's
-    scan over ``list_parties()`` always did, so moving the scan here
-    changed no card. Addresses are matched lower-cased and stripped on
-    both sides: a legacy contact saved before normalization still matches.
+    Raises on read error so Bookings matching never degrades to an empty index.
+    Most recently updated contact wins; personal email precedes work email.
     """
     parties = []
     for doc in db.collection(COLLECTION).stream():
@@ -1024,11 +898,7 @@ def index_by_email_strict() -> dict[str, dict]:
 
 
 def _page_query(role_filter: Optional[str] = None) -> "firestore.Query":
-    """The filtered, (updated_at DESC, id ASC)-ordered parties query.
-
-    ONE builder shared by :func:`list_parties_page` and
-    :func:`count_parties_page` — see the note in :func:`count_parties_page`.
-    """
+    """Shared ``(updated_at DESC, id ASC)`` query for pagination and count."""
     query = db.collection(COLLECTION)
     if role_filter and role_filter in VALID_CONTACT_ROLES:
         query = query.where(filter=FieldFilter("contact_role", "==", role_filter))
@@ -1038,20 +908,10 @@ def _page_query(role_filter: Optional[str] = None) -> "firestore.Query":
 
 
 def count_parties_page(role_filter: Optional[str] = None) -> Optional[int]:
-    """Rows in the filtered set, or None when the count could not be read.
+    """Return filtered count, or ``None`` on error (never ``0``).
 
-    Runs on the SAME query object as the page read — order_by INCLUDED — so
-    the SAME composite index serves both. An aggregation forwards its nested
-    query verbatim, and a COUNT adds no aggregated field to trail the index.
-    Dropping the order_by makes the backend apply its own implicit ordering,
-    a THIRD ordering that FAILS (measured 2026-09-07 against production).
-
-    That shared ordering also keeps the count HONEST: an order_by excludes
-    documents missing the key, from the count and the page read alike, so
-    the two can never disagree (cross-checked against a bare collection
-    COUNT: gap of 0).
-
-    Returns None, NEVER 0, on failure — « Page 7 / 0 » is a confident lie.
+    Shares ``_page_query`` with ``order_by`` so the same composite index applies
+    and count agrees with page reads (documents missing ``updated_at`` excluded from both).
     """
     try:
         values = aggregation_values(_page_query(role_filter).count(alias="n").get())
@@ -1070,40 +930,24 @@ def list_parties_page(
 ) -> tuple[list[dict], Optional[str]]:
     """Return one page of parties plus an opaque cursor for the next page.
 
-    Cursor-mode counterpart of :func:`list_parties` for the list view:
-    reads ~``limit`` documents per page (server-side ``order_by`` +
-    ``start_after``) instead of streaming the whole collection. The legacy
-    :func:`list_parties` remains the path for search and exports.
-
-    Sort order: ``updated_at DESC, id ASC``. The ``id`` field mirrors the
-    document ID and is always set — a stable tiebreaker when several docs
-    share the same ``updated_at``. Requires the composite indexes
-    ``(updated_at DESC, id ASC)`` and
-    ``(contact_role ASC, updated_at DESC, id ASC)``.
+    Sort order ``updated_at DESC, id ASC`` requires composite indexes
+    ``(updated_at DESC, id ASC)`` and ``(contact_role ASC, updated_at DESC, id ASC)``.
     """
-    # Before the try: a caller naming a position TWICE is a programming error,
-    # and swallowing it into ([], None) would render an empty list with no
-    # explanation anywhere.
+    # Validate before try: conflicting pagination args are a programming error,
+    # not an empty page.
     if offset and cursor:
         raise ValueError("cursor et offset s'excluent — chacun nomme une position")
     try:
         query = _page_query(role_filter)
         if offset:
-            # An ABSOLUTE page read, for a « Fin » / « ±N » leap. Same
-            # ordering, so the same index — Firestore emits ONE query
-            # (order_by -> offset -> limit). It bills the skipped documents,
-            # which is why `page` is clamped before it ever reaches here.
             query = query.offset(offset)
 
-        # decode_cursor yields values in encode order: [updated_at, id].
-        # Anything malformed (None or wrong arity) degrades to page 1.
         values = decode_cursor(cursor)
         if values and len(values) == 2:
             query = query.start_after(
                 {"updated_at": values[0], "id": values[1]}
             )
 
-        # Fetch one extra row to know whether a next page exists.
         docs = [doc.to_dict() for doc in query.limit(limit + 1).stream()]
 
         next_cursor = None
@@ -1114,7 +958,6 @@ def list_parties_page(
 
         return docs, next_cursor
     except Exception as exc:
-        # PII-free: log only the exception type, never document contents.
         logger.warning("list_parties_page failed: %s", type(exc).__name__)
         return [], None
 
@@ -1126,33 +969,11 @@ def update_partie(
     expected_etag: Optional[str] = None,
     kyc_source: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Update an existing partie. Returns (updated_doc, errors).
+    """Update an existing contact. Returns ``(updated_doc, errors)``.
 
-    ``expected_etag`` (keyword-only): when given, the write commits only if
-    the stored etag is still that one — checked in a transaction — and
-    returns ``[concurrency.STALE_ETAG_ERROR]`` otherwise, having written
-    nothing. ``None`` is the unchanged single ``set()``: the CardDAV PUT,
-    a page rendered before its form carried an etag, and the callers that
-    merge a PARTIAL payload onto the record read here — Réception's
-    field-by-field apply (``routes/reception``) and ``update_kyc_status``
-    — which name only what they change, so a later field is never
-    reverted by them.
-
-    Every representation that leaves the ``mandataires`` list — the web
-    form posts it whole — is journaled in ``audit_events`` (``mandataire``)
-    after the commit (lot 4a).
-
-    ``kyc_source`` (keyword-only; ``"juriste"`` | ``"mcp"``) names who
-    decides when the payload CHANGES an identity or conflict status (D7,
-    ``utils.kyc.apply_status_transition``). There is deliberately NO
-    default naming anyone: a status transition without it is REFUSED
-    (fail closed), so an omission can never stamp a Claude write as the
-    lawyer's. An unchanged status — the web form re-submitting a presumed
-    value — needs no source and changes no provenance. With ``"mcp"`` the
-    write is compare-and-set against the version read here even without
-    *expected_etag*: the « never over the lawyer's attestation » rule is
-    checked on that read, and a blind ``set()`` would revert a decision
-    landing in between.
+    Uses transactional CAS via ``expected_etag`` (mandatory for ``kyc_source == "mcp"``
+    so lawyer attestations cannot be raced). ``kyc_source`` is required on any
+    KYC/conflict transition.
     """
     doc, errors, _journaled = _update_partie(
         partie_id, data, expected_etag, kyc_source)
@@ -1165,13 +986,11 @@ def _update_partie(
     guard: Optional[str],
     kyc_source: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str], int]:
-    """:func:`update_partie`'s body, plus the number of mandataire detaches
-    journaled — which the mandataire helpers report. *guard* is the public
-    ``expected_etag``, same contract (``tests/test_concurrency_models.py``
-    proves it through the public wrapper).
+    """Body of :func:`update_partie` returning also the count of mandataire
+    detaches journaled; *guard* enforces ``expected_etag``.
     """
     expected_etag = guard
-    # STRICT (finitions, sync-3): a failed read is never « introuvable ».
+    # Strict read: a failed read must never be reported as « introuvable ».
     try:
         existing = get_partie_strict(partie_id)
     except Exception:
@@ -1181,18 +1000,12 @@ def _update_partie(
         return None, ["Contact introuvable."], 0
     if not concurrency.matches(existing, expected_etag):
         return None, [concurrency.STALE_ETAG_ERROR], 0
-    # A CLAUDE write is compare-and-set against the version read HERE even
-    # when the caller asserts none (D7). On the legacy blind set(), a
-    # lawyer's decision or « Confirmer » landing between this read and the
-    # commit would be REVERTED to Claude's presumed status — the rule
-    # « never over the lawyer's attestation » below was checked on a read
-    # the write then ignored. The web form (kyc_source « juriste ») keeps
-    # its path.
+    # Force compare-and-set on MCP writes even without expected_etag so an
+    # intervening lawyer decision/confirmation cannot be overwritten.
     if expected_etag is None and kyc_source == kyc.SOURCE_MCP:
         expected_etag = concurrency.etag_of(existing)
 
-    # Identity is the model's (Rules 6 and 11): a vCard PUT carries its UID
-    # and a caller may echo an id — neither ever replaces the stored one.
+    # Identity is model-owned (Rules 6 and 11); never overwrite from payload.
     for key in (
         "id", "vcard_uid", "dav_href", "legacy_ref",
         "created_at", "created_via", "updated_at", "updated_via",
@@ -1213,14 +1026,9 @@ def _update_partie(
     now = datetime.now(timezone.utc)
     provenance.stamp_update(merged, now)
 
-    # KYC stamps (PA-D07, D7 — utils/kyc.apply_status_transition): each
-    # *_date answers « when was the CURRENT decided status inscribed »,
-    # never « when was the field last touched », and only a TRANSITION
-    # moves the provenance. « non_vérifié » (« À faire ») clears date,
-    # source and confirmation, so the invariant date-present ⇔ status-decided
-    # self-heals pre-fix rows on their next KYC edit. Presence-gated: a
-    # partial update that does not carry the key never touches the check
-    # (on a full-document set, injecting a default IS a deletion).
+    # KYC stamps (utils/kyc.apply_status_transition): presence-gated so partial
+    # updates without the key never alter compliance; only transitions stamp
+    # *_date/source/confirmation, and « non_vérifié » clears them.
     for field in kyc.FIELDS:
         refusal = kyc.apply_status_transition(
             merged, existing, data, field, source=kyc_source, now=now)
@@ -1399,18 +1207,10 @@ def _mandataire_fitness_errors(
     ]
 
 
-# ── Mandataires, one representation at a time (lot 4a) ───────────────────
-#
-# The web form posts the whole ``mandataires`` list; the connector (lot 4b)
-# adds, corrects and removes ONE representation. These helpers build the
-# new list from the STORED one — every other entry written back as stored,
-# or the call refused when sanitation would alter one (_save_mandataires) —
-# and save it through update_partie, whose forward rule (_validate) and
-# reverse rule (_mandataire_fitness_errors) every path meets. They name the
-# refusal first where the forward rule would only say « Mandataire #2 ».
-# The caller bumps the ``parties`` CTag when ``report["changed"]`` (the
-# etag regenerates although vCard never carries mandataires: skipping the
-# bump makes DavX5's next If-Match PUT 412).
+# Mandataires, one representation at a time
+# Builders read the stored list and save through update_partie so forward and
+# reverse fitness rules apply uniformly; callers bump the ``parties`` CTag on
+# ``report["changed"]``.
 
 MANDATAIRE_NOT_LISTED = (
     "Ce contact n'est pas un mandataire du contact représenté."
@@ -1474,14 +1274,9 @@ def _save_mandataires(
 ) -> tuple[Optional[dict], list[str], int]:
     """Commit a rebuilt list, compare-and-set against the version read.
 
-    Every entry but *named* (the one whose notes the caller supplied, and
-    which ``_clean_mandataire_notes`` already vetted) is written back AS
-    STORED — and ``_normalize`` sanitizes every entry's notes on the way.
-    A legacy note typed before lot 4a (no tag strip, no cap) that
-    sanitation would alter is therefore REFUSED here rather than stripped
-    in silence: correcting one representation must never rewrite
-    another's text behind the caller's back (the web form, which the
-    lawyer reads before saving, keeps sanitizing — the web's convention).
+    Existing untouched entries whose stored notes would be altered by
+    sanitization are refused rather than silently rewritten while editing
+    another entry.
     """
     for entry in entries:
         mid = str(entry.get("id") or "").strip()
@@ -1651,24 +1446,14 @@ def remove_partie_mandataire(
     return saved, [], report
 
 
-# The three refusals of ``delete_partie`` that are NOT a reference
-# conflict. Constants, so a caller can map each to its own answer without
-# parsing French — the CardDAV DELETE answers 404 / 503 / 500 for these
-# and 409 « references » for every other refusal: a dossier link and a
-# represented contact, whose text is dynamic and may NAME a contact, and
-# PARTIE_HOLDS_ID_PROOFS below, a static refusal that names no one and
-# joins that 409 branch unchanged.
+# Static non-reference refusals mapped to HTTP/CardDAV statuses (404 / 503 / 500).
 PARTIE_NOT_FOUND = "Contact introuvable."
 PARTIE_DELETE_CHECK_UNAVAILABLE = (
     "Impossible de vérifier les références de ce contact. "
     "Veuillez réessayer."
 )
 PARTIE_DELETE_FAILED = "Erreur lors de la suppression. Veuillez réessayer."
-# A reference conflict like a dossier link or a represented contact (409
-# « references » on CardDAV), but held by the contact itself: its proofs
-# of identity (models/piece_identite), which Firestore would NOT delete
-# with it (a subcollection outlives its parent) — records and confidential
-# objects no screen would reach any more.
+# 409 reference conflict: subcollection outlives a deleted parent in Firestore.
 PARTIE_HOLDS_ID_PROOFS = (
     "Impossible de supprimer : ce contact détient des preuves d'identité. "
     "Supprimez-les d'abord dans la section Conformité de sa fiche."
@@ -1676,8 +1461,7 @@ PARTIE_HOLDS_ID_PROOFS = (
 
 
 class _DeleteRefused(Exception):
-    """A refusal decided inside :func:`delete_partie`'s transaction — its
-    ``message`` is one of the static constants above (never a name)."""
+    """Transaction-local refusal carrying one of the static constants above."""
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -1685,45 +1469,12 @@ class _DeleteRefused(Exception):
 
 
 def delete_partie(partie_id: str) -> tuple[bool, str]:
-    """Delete a partie. Returns (success, error_message).
+    """Delete a partie. Returns ``(success, error_message)``.
 
-    Refuses deletion while the partie is still referenced by a dossier
-    (as client or opposing party), listed as a mandataire by another
-    partie, or holds a proof of identity (:data:`PARTIE_HOLDS_ID_PROOFS`:
-    the lawyer deletes those first, on the fiche — they would outlive the
-    contact, out of every screen's reach) — the FK safety check applies to
-    every caller (UI + DAV). A refusal message is either one of
-    :data:`PARTIE_NOT_FOUND`, :data:`PARTIE_DELETE_CHECK_UNAVAILABLE`,
-    :data:`PARTIE_DELETE_FAILED`, :data:`PARTIE_HOLDS_ID_PROOFS`, or a
-    reference conflict whose text may name the represented contacts —
-    never log it.
-
-    The read is STRICT (review of the finitions, sync-3): the fail-open
-    ``get_partie`` answered a blip with :data:`PARTIE_NOT_FOUND`, which the
-    CardDAV DELETE maps to 404 — « already gone » to DavX5, which dropped
-    its card while the contact stayed (it came back at the address book's
-    next change). A failed read is :data:`PARTIE_DELETE_CHECK_UNAVAILABLE`
-    (503 + Retry-After there, a « réessayez » banner on the web): the
-    deletion could not be checked, nothing was written.
-
-    The delete itself is ONE transaction that re-reads the contact and
-    re-checks its proofs THROUGH it (the ``models.dossier.delete_dossier``
-    precedent): a proof filed between the checks above and the commit
-    aborts the commit, and the re-run refuses — the proofs' own writer
-    re-reads the contact in ITS transaction, so neither can strand the
-    other. Its failure branches are delete_dossier's:
-
-    * a read INSIDE the transaction fails →
-      :data:`PARTIE_DELETE_CHECK_UNAVAILABLE`, nothing written;
-    * the contact is gone by then → :data:`PARTIE_NOT_FOUND` (no second
-      tombstone, no second trail row);
-    * the commit RAISED — its answer may be lost while it landed — → the
-      contact is re-read: absent means it WAS deleted, answered
-      ``(True, "")`` so both callers (the web route, the CardDAV DELETE)
-      still tombstone, bump the CTag and journal; present, or unreadable
-      (« delete_partie: outcome unreadable » warning, beside the
-      « partie delete failed » ERROR), is :data:`PARTIE_DELETE_FAILED` —
-      a message that never claims nothing was deleted.
+    Fails closed when dossier/mandataire/ID-proof checks cannot be read
+    (returns :data:`PARTIE_DELETE_CHECK_UNAVAILABLE`, never ``PARTIE_NOT_FOUND``).
+    Re-checks existence and ``pieces_identite`` inside the delete transaction
+    and re-reads on commit error to settle uncertain deletes.
     """
     try:
         existing = get_partie_strict(partie_id)
@@ -1733,10 +1484,7 @@ def delete_partie(partie_id: str) -> tuple[bool, str]:
     if not existing:
         return False, PARTIE_NOT_FOUND
 
-    # FK safety — fail CLOSED: if any check cannot be established the
-    # deletion is refused rather than risking dangling references.
-    # Local imports: avoid any circular-import risk between models
-    # (models/piece_identite imports this module at load).
+    # Fail closed on FK checks; local imports avoid circular import with piece_identite.
     from models import piece_identite
     from models.dossier import count_dossiers_for_partie_strict
 
@@ -1823,24 +1571,10 @@ def update_kyc_status(
 ) -> tuple[Optional[dict], list[str]]:
     """Update identity_verified or conflict_check with auto-dated timestamp.
 
-    *notes* is PRESENCE-GATED, like every partial update of this model:
-    ``None`` (the default) leaves the stored ``{field}_notes`` untouched;
-    a string — the empty one included — REPLACES it, so clearing the
-    notes is an explicit ``notes=""``. The default used to be ``""``, and
-    since ``update_partie`` merges ``{**existing, **data}`` before a
-    full-document ``set()``, a status change made without notes ERASED
-    the lawyer's compliance notes, in silence (lot 0b, 2026-09-27).
-
-    *source* is a REQUIRED keyword with no default (D7): ``"juriste"`` or
-    ``"mcp"`` — an omission must never stamp a Claude write as the
-    lawyer's attestation. With ``"mcp"`` the status is PRESUMED until the
-    lawyer confirms it (:func:`confirm_kyc_status`), and ANY write —
-    status or notes — on a check the lawyer decided or confirmed is
-    refused (``kyc.LAWYER_ATTESTATION``). That refusal is decided on the
-    version read here, so an ``"mcp"`` write is ALWAYS compare-and-set
-    against it (or against *expected_etag* when given): a decision the
-    lawyer makes in between refuses it (stale) instead of being written
-    over. An invalid source is a programming error and raises.
+    *notes* is presence-gated (``None`` keeps stored notes; ``""`` clears them).
+    *source* is required (``"juriste"`` or ``"mcp"``): MCP writes are stamped
+    presumed, compare-and-set against the read version, and refused when the
+    lawyer has already decided or confirmed the check.
     """
     if source not in kyc.VALID_SOURCES:
         raise ValueError(f"unknown KYC source: {source!r}")
@@ -1854,10 +1588,7 @@ def update_kyc_status(
             return None, ["Contact introuvable."]
         if kyc.is_decided(existing, field):
             return None, [kyc.LAWYER_ATTESTATION]
-        # The check above is only as good as the version it read: the write
-        # lands on THAT version or is refused. A notes-only write carries no
-        # transition, so update_partie's own rule would let it through onto
-        # a decision (or a « Confirmer ») the lawyer made in between.
+        # Pin CAS to the read etag so notes-only MCP writes cannot race a lawyer decision.
         if expected_etag is None:
             expected_etag = concurrency.etag_of(existing)
 
@@ -1868,7 +1599,6 @@ def update_kyc_status(
         partie_id, update_data, expected_etag=expected_etag, kyc_source=source)
 
 
-# The refusals of confirm_kyc_status — constants for the route.
 KYC_NOTHING_TO_CONFIRM = (
     "Rien à confirmer : cette vérification n'est pas une inscription de "
     "Claude en attente de confirmation."
@@ -1889,23 +1619,10 @@ def confirm_kyc_status(
     par: str,
     expected_etag: Optional[str] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """The lawyer's « Confirmer » of a PRESUMED check (D7) — the ONE path
-    that turns a Claude inscription into the lawyer's attestation.
+    """Confirm a presumed KYC check as a lawyer attestation via CAS partial update.
 
-    *expected_etag* is REQUIRED in fact (``None`` is refused with
-    :data:`KYC_CONFIRM_NEEDS_VERSION`): a confirmation says « I read THIS
-    version », so it may only land on the version the page showed. Also
-    refused: an unknown contact, a stale version, a check that is not
-    presumed (:data:`KYC_NOTHING_TO_CONFIRM`), and — structurally — the
-    connector as the writer (:data:`KYC_CONFIRM_APP_ONLY`): Claude can
-    never confirm its own inscription. *par* names who confirms.
-
-    The write is a PARTIAL ``update()`` of exactly the two confirmation
-    keys and the stamp, compare-and-set in a transaction
-    (``concurrency.commit_fields``) — never the merged ``set()``, so an
-    unrelated legacy invalid field (a malformed phone) cannot block a
-    compliance confirmation, and an inscription landing between the page
-    and the click can never be confirmed unseen. The route bumps the CTag.
+    Rejects MCP writes, missing ``expected_etag``, and checks not in presumed
+    state; updates only confirmation fields so legacy invalid fields never block.
     """
     if field not in kyc.FIELDS:
         return None, ["Champ invalide."]
@@ -1916,12 +1633,7 @@ def confirm_kyc_status(
         return None, [KYC_CONFIRM_APP_ONLY]
     if expected_etag is None:
         return None, [KYC_CONFIRM_NEEDS_VERSION]
-    # STRICT (the refusals lot, 2026-11-06): a read that fails is
-    # ``READ_UNAVAILABLE_ERROR``, never :data:`PARTIE_NOT_FOUND` — the route
-    # takes that sentence for a contact already gone and lands on the list,
-    # quietly, which dropped the lawyer's « Confirmer » without a word. An
-    # id that can name no contact (``document.is_addressable_id``) is an
-    # absence, never « réessayez ».
+    # Fail closed on read error; non-addressable IDs mean absence.
     if not is_addressable_id(partie_id):
         return None, [PARTIE_NOT_FOUND]
     try:
@@ -1961,26 +1673,19 @@ def confirm_kyc_status(
     return {**existing, **fields}, []
 
 
-# ── vCard 4.0 serialization ──────────────────────────────────────────────
-
-
 def partie_to_vcard(partie: dict) -> str:
     """Serialize a partie dict to a vCard 4.0 string (RFC 6350)."""
     card = vobject.vCard()
 
-    # VERSION — force 4.0
     card.add("version").value = "4.0"
 
-    # FN (formatted name) — a person's WITHOUT the title (2026-10-30): the
-    # phone lists contacts by FN, and « M. », « Mme », « Me » filed most of
-    # them under M. The title travels in N, which DavX5 shows as « Préfixe ».
+    # Omit prefix from FN for individuals so phones sort by real name; DavX5 displays prefix from N.
     fn = display_name(partie)
     if partie.get("type") != "organization":
         fn = civilite.full_name(partie, honorific=False) or fn
     card.add("fn").value = fn
 
-    # N (structured name): family; given; additional (« Autres prénoms »);
-    # honorific prefix (the title); honorific suffix (RFC 6350 §6.2.2).
+    # N (RFC 6350 §6.2.2): family; given; additional; prefix; suffix.
     n = card.add("n")
     n.value = vobject.vcard.Name(
         family=civilite.as_text(partie.get("last_name", "")),
@@ -1990,7 +1695,6 @@ def partie_to_vcard(partie: dict) -> str:
         suffix=civilite.as_text(partie.get("suffix", "")),
     )
 
-    # ORG
     org_value = (
         partie.get("organization_name", "")
         if partie.get("type") == "organization"
@@ -1999,9 +1703,7 @@ def partie_to_vcard(partie: dict) -> str:
     if org_value:
         card.add("org").value = [org_value]
 
-    # BDAY — vCard 4.0 date value, « AAAAMMJJ » (RFC 6350 §6.2.5). Émise pour
-    # les personnes physiques seulement : une personne morale n'a pas de date
-    # de naissance, et un carnet Android l'afficherait comme un anniversaire.
+    # BDAY (RFC 6350 §6.2.5): individuals only; Android renders org BDAY as a birthday.
     naissance = partie.get("birth_date")
     if naissance and partie.get("type") != "organization":
         jour = _coerce_birth_date(naissance)
@@ -2012,12 +1714,9 @@ def partie_to_vcard(partie: dict) -> str:
         if mmdd is not None:
             card.add("bday").value = mmdd
 
-    # TITLE — the « Poste ou profession ». ROLE (« Fonction ») left the
-    # schema with job_role and is no longer written.
     if partie.get("job_title"):
         card.add("title").value = partie["job_title"]
 
-    # EMAIL (primary + preserved secondary lines)
     if partie.get("email"):
         email_prop = card.add("email")
         email_prop.value = partie["email"]
@@ -2040,7 +1739,6 @@ def partie_to_vcard(partie: dict) -> str:
         if types:
             email_prop.params["TYPE"] = types
 
-    # TEL (primary + preserved secondary lines)
     for field, tel_type in [
         ("phone_home", "HOME"),
         ("phone_cell", "CELL"),
@@ -2064,11 +1762,7 @@ def partie_to_vcard(partie: dict) -> str:
         if types:
             tel.params["TYPE"] = types
 
-    # ADR — home. Written only when the block holds a LOCATION (street,
-    # unit, city or postal code): province and country alone are the
-    # defaults every record carries, and emitting them showed an address
-    # « Québec, Canada » on the phone for a contact who has none. Not
-    # writing one erases nothing: the parser omits an ADR it did not get.
+    # Emit ADR only when street/unit/city/postal_code is set so default province/country never appears alone.
     home_parts = [
         partie.get("address_street", ""),
         partie.get("address_unit", ""),
@@ -2087,7 +1781,6 @@ def partie_to_vcard(partie: dict) -> str:
         )
         adr.type_param = "HOME"
 
-    # ADR — work (same rule as home)
     work_parts = [
         partie.get("work_address_street", ""),
         partie.get("work_address_unit", ""),

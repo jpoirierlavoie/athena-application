@@ -1,90 +1,28 @@
-"""The fee payment (« Paiement d'honoraires ») — ONE transaction, three
-records (lot 5a, étape 3 ; décisions D1, D2, D14, D16, D-4).
+"""The fee payment (« Paiement d'honoraires ») — ONE transaction, three records.
 
-A fee payment takes the lawyer's fees out of the general trust account, puts
-them into the firm's operations account, and records them as paid on the
-invoice they settle. Until this module those were three writes in sequence,
-from the route (``routes/trust.entry_create``): the trust entry committed
-first, and the administration recette — with, for an Athéna invoice, the
-payment on the invoice — followed AFTER, fail-open, under a banner when it
-did not. Two consequences, both silent:
+:func:`create_fee_payment` atomically records the trust withdrawal, the
+operations account recette (required even on external-ref payments), and the
+Athéna invoice payment in one Firestore transaction (reads first, then guards,
+then writes) so concurrent payments abort and re-check the invoice balance and
+fees never leave trust without an operations entry.
 
-* **D-4 lived in the route.** A direct model call — tomorrow a connector
-  tool — let fees leave trust with no entry at all in the operations
-  account: the July 2026 incident class (three transfers lost until the
-  reprise).
-* **The parallel race.** The trust cap reads ``invoice.amount_paid``,
-  which only the later recette moved: two fee payments on one invoice both
-  passed it, both committed at trust, and the second recette was refused —
-  client funds withdrawn beyond the invoice, with nothing to show for it.
+:func:`reverse_fee_payment` atomically reverses the trust entry and every
+linked standing administration recette (failing closed on unreadable links).
 
-:func:`create_fee_payment` writes the trust entry, the administration
-recette and the invoice's payment in ONE Firestore transaction — every read
-first (both registers' and the invoice), then every guard, then every write.
-ANY refusal, on either side, writes NOTHING, anywhere. The invoice is in the
-transaction's read set: a concurrent payment aborts the commit, the retry
-re-reads the balance, and the second payment is refused if it no longer
-fits.
+Composite rules added atop ``models/trust`` and ``models/admin_ledger``:
+* ``admin_account_id`` must be an active ``opérations`` account;
+* ``admin_date`` defaults to the trust date, never precedes it or today+1
+  (Montréal), and must not fall inside a reconciled administration period;
+* ``invoice_external_ref`` requires ``allow_external_ref=True`` (web only);
+* Payee (art. 58, RLRQ c. B-1, r. 5): must be ``nom`` or ``organisation``
+  from ``settings/cabinet`` read strictly (``get_cabinet_strict``) — either
+  name is accepted for cheque or transfer, defaulting to the lawyer on a
+  cheque and the firm on a transfer.
 
-:func:`reverse_fee_payment` is the mirror: the trust reversal and the
-reversal of EVERY administration recette the payment carries (a transfer
-the reprise split across two invoices carries two) — each reducing the
-payment on its invoice — in ONE transaction, the linked rows read inside it
-(fail CLOSED: an unreadable link refuses, it never means « nothing to
-reverse »).
-
-The rules are the two registers' own, run through their phase functions
-(``models/trust._prepare_create`` / ``_read_create`` / ``_stage_create``,
-``models/admin_ledger`` likewise) — this module adds only what belongs to the
-composite:
-
-* the administration account is REQUIRED (D-4), an active OPERATIONS
-  account — for an external-reference fee payment too (a ``recette_autre``
-  has no type check of its own);
-* the recette's date, ``admin_date`` (D16) — the day the fees reached the
-  operations account: by default the trust date; never before it, never in
-  the future (Montréal), never inside a reconciled administration period —
-  so a trust withdrawal of 30 August deposited on 2 September records at
-  trust even after August is reconciled on the operations account;
-* the external-invoice path (``invoice_external_ref``, a paper invoice that
-  predates Athéna) is OFF unless the caller turns it on
-  (``allow_external_ref=True``): the web form does (the lawyer's 2026-07-17
-  decision), the connector never will (D1: an Athéna invoice only);
-* the PAYEE (D23, 2026-09-29, art. 58 — « chèque tiré à l'ordre de
-  l'avocat »): the trust entry's « Bénéficiaire » is the lawyer or his firm
-  and nobody else — the two names the firm profile holds
-  (``settings/cabinet``: ``nom`` and ``organisation``). Any other value is
-  refused (``bénéficiaire_honoraires_invalide`` — a blank one too, ahead of
-  the register's generic « contrepartie requise »), and the one accepted is
-  stored as the profile spells it (:func:`match_fee_payee` folds case,
-  Unicode composition and spacing only). The GUARD reads the profile
-  STRICTLY (``models/settings.get_cabinet_strict``): a read failure refuses
-  (« erreur », nothing written) instead of judging against the deploy-time
-  seed, as :func:`fee_payees` — the display list, fail-open like every
-  reader of the profile that only renders it — would. This model never
-  picks a payee: the connector, when its caller names none, and the web
-  form's preselection take :func:`default_fee_payee` — the LAWYER on a
-  cheque, since art. 58 draws a fee cheque « à l'ordre de l'avocat » and
-  names the société only as the holder of a transfer's account; the firm
-  on a transfer. The firm named explicitly stays accepted on a cheque,
-  and the lawyer on a transfer: the rule the lawyer settled on 2026-09-29
-  (D23, clarified the same day) accepts EITHER name for EITHER method — he
-  declined the stricter « cheque: the lawyer only » reading; his name is
-  merely the DEFAULT on a cheque. No text may say the code enforces
-  « cheque to the lawyer only ».
-
-The trust side's rules stay the trust model's: art. 58 (cheque or transfer
-only), art. 59 (cleared funds), the backdating guard, the lock floor, an
-issued invoice of the same dossier — addressed to the client whose funds
-are withdrawn (D21: ``facture_autre_client``, no override; an invoice that
-names NO client is refused too when the dossier has more than one,
-``facture_sans_client`` — ``trust.fee_invoice_client_refusal``) —, no provision
-imputed on it, the live balance. The trust purpose ``virement_honoraires``
-is RESERVED to this module on the public create and reverse paths.
-
-Provenance is the writer's context (``models/provenance``), never an
-argument: ``mcp`` under the connector's ``writing_via``, the request's
-blueprint otherwise.
+Trust rules stay in ``models/trust`` (art. 58 method, art. 59 cleared funds,
+backdating, lock floor, same-dossier/same-client issued invoice with no
+provision). ``virement_honoraires`` is reserved to this module; provenance
+comes from ``models/provenance``.
 """
 
 from __future__ import annotations
@@ -123,15 +61,9 @@ _NOTHING_WRITTEN = (
     "d'administration, ni sur la facture."
 )
 
-# The composite's answer when its outcome is UNKNOWN (review of lot 5a, step
-# 3): its transaction raised after a commit was attempted — a commit whose
-# answer is lost may have landed —, or a re-run of its body found the trust
-# entry THIS call minted (``trust._OwnCommitLanded``: an earlier attempt
-# landed, and the unguarded re-run withdrew the fees a SECOND time). Never
-# « rien n'a été inscrit » — a retry of a fee payment is a second withdrawal
-# of the client's funds —, and the connector (lot 5b) recognizes this
-# constant to keep its idempotency claim, as it does
-# ``models.invoice.CREATE_OUTCOME_UNCERTAIN``.
+# Returned when a transaction commit may have landed (answer lost or
+# retry detected this call's own trust entry via ``trust._OwnCommitLanded``)
+# so callers keep idempotency claims instead of retrying a client withdrawal.
 CREATE_OUTCOME_UNCERTAIN = (
     "L'enregistrement du paiement d'honoraires a échoué d'une façon qui ne "
     "permet pas de savoir s'il a été inscrit : vérifiez le journal du "
@@ -189,10 +121,7 @@ _MESSAGES = {
         "dépôt (champ « Date du dépôt au compte d'administration »), "
         "postérieure à la conciliation. " + _NOTHING_WRITTEN
     ),
-    # The floor covers TODAY: no permitted deposit date is left today (after
-    # the floor is tomorrow, and a future date is refused) — telling the
-    # lawyer to pick a later date would send him to a date the form refuses
-    # (the trust register's « période_verrouillée_jour »).
+    # Lock floor covers today: no valid deposit date exists today (cannot postdate).
     "date_administration_verrouillée_jour": (
         "Une conciliation complétée du compte d'administration couvre déjà la "
         "date d'aujourd'hui (conciliation au {detail}) : la recette de ce "
@@ -215,11 +144,8 @@ _MESSAGES = {
         + _NOTHING_REVERSED
     ),
     "motif_requis": "Un motif de contre-passation est requis.",
-    # D23 (art. 58) — ``{detail}`` is the accepted names, as the firm
-    # profile holds them (never a client's). « Au profit de », never « à
-    # l'ordre de »: art. 58 draws a CHEQUE « à l'ordre de l'avocat » only,
-    # and names the société as the holder of a TRANSFER's account — a text
-    # saying the article allows a cheque to the firm would misquote it.
+    # art. 58 RLRQ c. B-1, r. 5: « Au profit de » covers both cheque (à l'ordre
+    # de l'avocat) and transfer (au compte de l'avocat ou de la société).
     "bénéficiaire_honoraires_invalide": (
         "Un paiement d'honoraires ne se fait qu'au profit de l'avocat ou de "
         "son cabinet (art. 58, RLRQ c. B-1, r. 5 : chèque à l'ordre de "
@@ -237,10 +163,7 @@ _MESSAGES = {
     ),
 }
 
-# The firm profile could not be read (``settings.CabinetIllisible``): the
-# payee rule cannot be judged, and is never judged against the deploy-time
-# seed instead. An operational failure, not a refusal — the same « erreur »
-# as a register read that fails before any commit.
+# Firm profile unreadable: refuse rather than falling back to deploy-time seed.
 _PROFILE_UNREADABLE = (
     "Impossible de lire le profil du cabinet (Paramètres), qui nomme le "
     "bénéficiaire d'un paiement d'honoraires (art. 58) : rien n'a été "
@@ -265,7 +188,7 @@ def _midnight(value) -> Optional[datetime]:
     return trust._midnight_utc(value)
 
 
-# ── The payee (D23, art. 58) ─────────────────────────────────────────────
+# Payee (art. 58, RLRQ c. B-1, r. 5)
 
 
 def _payee_key(value) -> str:
@@ -277,28 +200,20 @@ def _payee_key(value) -> str:
 
 
 def fee_payees() -> list[str]:
-    """The payees D23 accepts for a fee payment: the FIRM, then the
-    LAWYER — ``organisation`` and ``nom`` of the firm profile
-    (``utils/cabinet.cabinet_dict``, which fails open to the deploy-time
-    seed), a blank one dropped, a name given twice kept once. The firm comes
-    first: it is the default payee of a TRANSFER (to the firm's own
-    non-trust account), and the order every surface shows. A CHEQUE's
-    default is the lawyer (:func:`default_fee_payee`).
+    """Accepted payees for display: firm ``organisation`` then lawyer ``nom``.
 
-    The DISPLAY list — the web form's select, the connector's pre-check and
-    default. Never the guard's: :func:`create_fee_payment` judges on
-    :func:`guard_fee_payees`, which fails CLOSED."""
+    Fails open via ``cabinet_dict`` for UI selects and defaults; never use for
+    write guards (use :func:`guard_fee_payees`).
+    """
     return _payees_from(cabinet_util.cabinet_dict())
 
 
 def guard_fee_payees() -> list[str]:
-    """The same list, read for a DECISION: through
-    ``models/settings.get_cabinet_strict``, so an unreadable profile raises
-    ``settings.CabinetIllisible`` instead of yielding the deploy-time seed —
-    the ``ORGANISATION_SEED`` literal and ``FIRM_NAME``, names the lawyer may
-    have cleared or replaced since (review of D23, concurrency and
-    atomicity). The seed answers only when no profile was ever saved. Read
-    by the payment's guard and by ``scripts/verify_trust_integrity``."""
+    """Accepted payees read strictly via ``settings.get_cabinet_strict``.
+
+    Raises ``settings.CabinetIllisible`` on read failure instead of degrading
+    to the deploy-time seed.
+    """
     return _payees_from(settings_model.get_cabinet_strict())
 
 
@@ -321,13 +236,7 @@ def _payees_from(cab: dict) -> list[str]:
 
 
 def lawyer_name() -> str:
-    """The LAWYER's name as the firm profile holds it (``nom``), spelt as
-    the fee payment's payees are (:func:`_payee_name`) — "" when the profile
-    names no lawyer, never the firm (unlike :func:`default_fee_payee`, which
-    falls back to it). Display only, so the fail-open
-    ``utils/cabinet.cabinet_dict``: it pre-fills the counterparty of the
-    lawyer's drawings and contributions on the administration entry form
-    (the lawyer's decision of 2026-11-11)."""
+    """Lawyer's name ``nom`` from the firm profile (display only, never falls back to firm)."""
     return _payee_name(cabinet_util.cabinet_dict().get("nom"))
 
 
@@ -344,17 +253,7 @@ def match_fee_payee(value, payees: Optional[list[str]] = None) -> Optional[str]:
 
 
 def default_fee_payee(method: str) -> Optional[str]:
-    """The payee a fee payment takes when its caller names none — the
-    connector's default, the web form's first choice. On a CHEQUE
-    (``chèque``) the LAWYER: art. 58 draws a fee cheque « à l'ordre de
-    l'avocat » and names the société only as the holder of a transfer's
-    account, so his is the one name the article allows on either method. On
-    a TRANSFER the firm, whose non-trust account receives the fees (the
-    first of :func:`fee_payees`). The lawyer when the profile names no firm,
-    the firm when it names no lawyer; ``None`` when it names nobody. A
-    DEFAULT only: either name, named explicitly, stays accepted for either
-    method (D23, settled by the lawyer on 2026-09-29 — he declined the
-    stricter « cheque: the lawyer only » reading)."""
+    """Default payee: lawyer for ``chèque``, firm for transfer (either remains valid)."""
     cab = cabinet_util.cabinet_dict()
     payees = _payees_from(cab)
     if not payees:
@@ -404,22 +303,11 @@ def create_fee_payment(
     allow_external_ref: bool = False,
     _report_out: Optional[dict] = None,
 ) -> tuple[Optional[dict], list[str]]:
-    """Record a fee payment: trust entry + administration recette + the
-    invoice's payment, in ONE transaction. Returns ``(result, [])`` or
-    ``(None, [french_error])`` — on a refusal NOTHING is written.
+    """Record a fee payment: trust entry + administration recette + invoice payment.
 
-    ``data`` is the trust entry (the fields of ``trust.create_transaction``;
-    ``purpose`` is forced to the fee payment's, ``direction`` defaults to
-    ``déboursé``). ``admin_account_id`` — REQUIRED (D-4). ``admin_date`` —
-    the deposit date in the operations account, default the trust date
-    (D16). ``allow_external_ref`` — accept a paper-invoice number instead of
-    an Athéna invoice; the web form's path only.
-
-    ``result``: ``{"trust_entry", "admin_recette", "invoice_before",
-    "invoice_after", "client_balance"}`` (the invoice pair is ``None`` on
-    the external-reference path). ``_report_out`` receives ``reason`` and
-    ``side`` (``fidéicommis`` | ``administration`` | ``paiement``) on a
-    refusal.
+    Runs in ONE transaction; returns ``(result, [])`` or ``(None, [french_error])``.
+    ``admin_account_id`` is required; ``admin_date`` defaults to the trust date;
+    ``allow_external_ref`` permits pre-Athéna invoice refs (web form only).
     """
     data = dict(data or {})
     if data.get("purpose") not in (None, "", TRUST_PURPOSE):
@@ -445,12 +333,8 @@ def create_fee_payment(
                      _message("facture_athena_requise"),
                      side="paiement", operation="create")
 
-    # D23 (art. 58) — the accepted payees, read ONCE and STRICTLY (review of
-    # D23, concurrency and atomicity): an unreadable profile refuses here,
-    # nothing written, rather than degrading to the deploy-time seed, which
-    # would make this guard accept a name the lawyer cleared or replaced.
-    # Outside the transaction: the profile is no money figure, and read here
-    # it is read once rather than on every retry of the commit.
+    # Read accepted payees strictly once outside the commit loop (profile is not
+    # transactional money data; fails closed on store error).
     try:
         payees = guard_fee_payees()
     except settings_model.CabinetIllisible:
@@ -463,10 +347,7 @@ def create_fee_payment(
             _report_out["side"] = "paiement"
         return None, [_PROFILE_UNREADABLE]
 
-    # A fee payment that names NO payee is refused on the D23 rule, not the
-    # register's generic « contrepartie requise »: the web form's payee is a
-    # select of the firm profile's names, so an empty profile posts none —
-    # and the lawyer must read that the PROFILE is what is missing.
+    # Refuse missing payee on the art. 58 rule (an empty firm profile posts no selection).
     if not str(data.get("counterparty") or "").strip():
         reason = ("bénéficiaire_honoraires_invalide" if payees
                   else "bénéficiaires_honoraires_inconnus")
@@ -484,9 +365,7 @@ def create_fee_payment(
                      account_id=t_clean.get("account_id"),
                      dossier_id=t_clean.get("dossier_id"))
 
-    # D23 (art. 58) — the payee is the lawyer or his firm, as the firm
-    # profile names them (the list read above, never re-read), and it is
-    # stored as the profile spells it.
+    # Resolve canonical spelling from the firm profile read above.
     if not payees:
         return _fail(_report_out, "bénéficiaires_honoraires_inconnus",
                      _message("bénéficiaires_honoraires_inconnus"),
@@ -559,19 +438,10 @@ def create_fee_payment(
     @firestore.transactional
     def _pay(txn) -> None:
         result.clear()
-        # The instant is taken PER ATTEMPT (lot 5a): the decorator re-runs
-        # this body after an Aborted commit, and a ``now`` captured before
-        # the first attempt would stamp the entry EARLIER than the write
-        # that aborted it — while its sequence comes after. The integrity
-        # check orders a client's entries by creation instant, and would
-        # read that as a running-balance error.
+        # Capture timestamp per attempt so an Aborted retry never stamps an
+        # earlier instant than the later-sequenced entry it runs behind.
         now = datetime.now(timezone.utc)
-        # 1. READS — the trust leg's, then the recette's (the invoice and the
-        # dossier the trust leg read are passed on, never read twice). The
-        # trust leg's FIRST read is the entry this call minted: found, an
-        # earlier attempt LANDED (trust._OwnCommitLanded) — its answer lost,
-        # the commit retried and answered Aborted — and this re-run must not
-        # withdraw the fees, record the recette and pay the invoice again.
+        # 1. READS — trust first (checks _OwnCommitLanded to avoid double withdrawal).
         t_reads = trust._read_create(txn, t_ctx)
         a_reads = al._read_create(
             txn, a_ctx, dossier=t_reads["dossier"], invoice=t_reads["invoice"],
@@ -711,18 +581,12 @@ def _utc_day(value):
 
 
 def manual_recette_candidates(fee: dict, unlinked: list) -> list[dict]:
-    """The UNLINKED standing administration recettes that can be the one
-    the lawyer entered by hand for the fee payment *fee* — what the trust
-    page's banner tells him to do when the automatic recette fails
-    (« inscrivez-la manuellement »): the link travels only as a keyword no
-    form can fill, so a manual recette is never linked. Same amount,
-    dated on or after the fee payment, and — when the fee payment names an
-    Athéna invoice — an encaissement of THAT invoice. A candidate is a
-    presumption to confirm, never a link: trust integrity check 10 turns
-    a missing link into a note with it, and the financial statements
-    mark an « autre recette » that is one (lot B; this predicate lived in
-    ``scripts/verify_trust_integrity`` until then). *unlinked* is the
-    caller's choice of standing recettes carrying no trust link."""
+    """Unlinked standing administration recettes matching manual fee payment *fee*.
+
+    Matches same amount, date >= fee payment, and matching Athéna invoice when
+    present. Presumption only (never auto-links); consumed by integrity checks
+    and financial statements.
+    """
     amount = int(fee.get("amount", 0))
     fee_day = _utc_day(fee.get("date"))
     out = []
@@ -783,12 +647,8 @@ def reverse_fee_payment(
     @firestore.transactional
     def _reverse(txn) -> None:
         result.clear()
-        # The instant is taken PER ATTEMPT (lot 5a): the decorator re-runs
-        # this body after an Aborted commit, and a ``now`` captured before
-        # the first attempt would stamp the entry EARLIER than the write
-        # that aborted it — while its sequence comes after. The integrity
-        # check orders a client's entries by creation instant, and would
-        # read that as a running-balance error.
+        # Capture timestamp per attempt so an Aborted retry never stamps an
+        # earlier instant than the later-sequenced entry it runs behind.
         now = datetime.now(timezone.utc)
         today = trust._today_midnight_utc()
         # 1. READS — the trust original and its reversal context, then the

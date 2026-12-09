@@ -1,63 +1,8 @@
-"""The credit note — the Word document of one write-off (lot 3d).
+"""Generate the Word document (.docx) of a standing invoice write-off credit note.
 
-Lot 3d of « Factures : retard, radiation, intérêts », on the lawyer's
-decision 8 of 2026-11-12: toward the client a write-off (« radiation ») is a
-PRICE REDUCTION documented by a credit note, numbered « AAAA-NC### » by the
-write-off door itself (``models.invoice.write_off_remainder``, lot 3b). This
-service prints that credit note, on demand, from the gabarit of kind
-« note_credit » the lawyer DESIGNATED « actif » — modelled on, and built
-from, ``services/note_honoraires``: the same fill engine (string
-substitution only, every other zip entry byte-identical, no new part), the
-same fingerprint (``fill_fingerprint``, given the credit note's subject),
-the same save (``services.gabarits.save_generated``) into the same « Mandat
-› Factures » system folder, the document linked to its invoice
-(``source_invoice_id`` + ``generation_fingerprint``) exactly as a note
-d'honoraires is — never a second filing logic. Its one entry point is the
-invoice sheet's « Générer la note de crédit », on each STANDING radiation
-(``routes/invoices``); the connector has no tool for it.
-
-The pipeline, in order — every refusal raises ``NoteRefusee`` BEFORE
-anything is written, and logs its ``generation_failed`` line here
-(``source="note_credit"``):
-
-1. the invoice through the STRICT reader (``get_invoice_strict``): a read
-   failure refuses (``invoice_unreadable``), an absent one
-   (``invoice_not_found``); a voided one (``invoice_voided``);
-2. the radiation, through the one judge of the events
-   (``models.invoice.write_off_events``): a malformed array refuses
-   (``write_offs_unreadable``), an id that names no radiation of THIS
-   invoice — a contre_passation included — too (``write_off_not_found``),
-   and a radiation that no longer STANDS (``standing_write_offs``) gets no
-   new credit note (``write_off_cancelled``): its credit note keeps its
-   number, « annulée »;
-3. the invoice's balance after the credit (``models.invoice.balance_of``,
-   its one authority — zero while the radiation stands): a stored amount
-   it cannot read refuses by name (``montant_illisible``);
-4. the template the lawyer DESIGNATED (``get_active_template
-   ("note_credit")`` — never « the most recent »): none designated
-   (``no_credit_note_template``) and an unreadable store
-   (``template_read_failed``) are two different answers;
-5. the dossier through the STRICT reader (``dossier_unreadable``), the
-   client as the note d'honoraires reads it (a client gone falls back to
-   the invoice's frozen billing snapshot), the context
-   (``utils/invoice_docx.build_credit_note_context``), the values
-   (``assemble_note_values``) and their fingerprint;
-6. unless *regenerate*: a credit note already filed for THIS radiation, in
-   THIS dossier, with the SAME fingerprint is returned instead of a
-   duplicate (``reused=True``, nothing written, no log line); the lookup is
-   strict (``generated_lookup_failed``);
-7. the bytes of the file THIS template record names, then the fill
-   (``template.fill`` span);
-8. the Storage uid — obtained only now, through *resolve_uid* (the web
-   passes ``request_uid``) — and the save into « Mandat › Factures », by its
-   ROLE (``factures_unavailable`` when it cannot be obtained: never a save
-   at the dossier root).
-
-Unlike the note d'honoraires' button, the web reuses: a second click files
-no second copy of an unchanged credit note, and a click after an
-uncertain save finds the one that may have landed. Declared exception to
-« every refusal … BEFORE anything is written », as there: ``save_uncertain``
-— the note MAY be filed. Never reads ``flask.session`` — a sweep pins it.
+Fills the designated active ``note_credit`` template, checks deterministic
+``fill_fingerprint`` reuse in ``Mandat › Factures`` (unless ``regenerate=True``),
+and saves via ``services.gabarits.save_generated`` (never touches ``flask.session``).
 """
 
 from __future__ import annotations
@@ -113,10 +58,7 @@ from utils.template_fields import VALID_LANGUAGES
 from utils.tracing_setup import add_attributes, span
 
 NOTE_KIND = "note_credit"
-#: The ``source`` of every line this service logs (OBSERVABILITY.md).
 SOURCE = "note_credit"
-#: The tag the filed document carries — what sets it apart from a note
-#: d'honoraires, which shares its invoice link (``source_invoice_id``).
 TAG = CREDIT_NOTE_TAG
 
 INVOICE_UNREADABLE = (
@@ -172,8 +114,7 @@ def _refuse(reason: str, message: str, **fields) -> NoteRefusee:
 
 
 def _radiation(invoice: dict, write_off_id: str, invoice_id: str) -> dict:
-    """The radiation *write_off_id* names on *invoice*, STANDING — or the
-    refusal that says why not (module docstring, step 2)."""
+    """Return the standing radiation *write_off_id* on *invoice*, or raise ``NoteRefusee``."""
     try:
         events = write_off_events(invoice)
         standing = {event["id"] for event in standing_write_offs(invoice)}
@@ -203,16 +144,7 @@ def generer_note_credit(
     today: Optional[date] = None,
     lang: str = "fr",
 ) -> NoteGeneree:
-    """Generate the credit note of the radiation *write_off_id* of
-    *invoice_id* into « Mandat › Factures ».
-
-    Raises ``NoteRefusee`` (nothing written, but under ``save_uncertain``).
-    See the module docstring for the order of the checks. *regenerate*
-    files a new credit note even when an identical one is filed;
-    *resolve_uid* — how the Storage uid is obtained, called once the note
-    is filled — defaults to ``storage_identity.owner_uid``; *today* (the
-    header's ``date.*`` and the document's name) defaults to Montréal's.
-    """
+    """Generate (or reuse) the credit note .docx for *write_off_id* into « Mandat › Factures »."""
     lang_clean = str(lang or "fr").strip().lower()
     if lang_clean not in VALID_LANGUAGES:
         raise _refuse("invalid_lang", "Langue de document non valide.")
@@ -230,8 +162,6 @@ def generer_note_credit(
     radiation = _radiation(invoice, write_off_id, invoice_id)
     ids = {"invoice_id": invoice_id, "write_off_id": radiation["id"]}
 
-    # The balance after the credit — balance_of, the one authority. A
-    # stored amount it cannot read is named, never quoted, never guessed.
     unreadable = unreadable_balance_field(invoice)
     if unreadable is not None:
         raise _refuse(
@@ -240,8 +170,7 @@ def generer_note_credit(
             "Rien n'a été généré.", **ids)
     balance = balance_of(invoice)
 
-    # The DESIGNATED template (D11) — never « the most recent ». None
-    # designated names the fix; an unreadable store says retry.
+    # Designated active template only (never fall back to latest).
     try:
         template = get_active_template(NOTE_KIND)
     except TemplateReadError:
@@ -259,9 +188,6 @@ def generer_note_credit(
         )
 
     dossier_id = invoice.get("dossier_id", "")
-    # STRICT: a client-facing document is filed on this answer (the note
-    # d'honoraires' own rule). « None » stays « no such dossier »: the save
-    # then refuses, « Factures » having no dossier to live in.
     try:
         dossier = get_dossier_strict(dossier_id) if dossier_id else None
     except Exception:
@@ -315,8 +241,7 @@ def generer_note_credit(
         raise _refuse("fill_error", FILL_ERROR, template_id=template_id, **ids)
 
     save_fields = {"template_id": template_id, "dossier_id": dossier_id, **ids}
-    # The uid first, then « Factures »: nothing is written — not even the
-    # folder — for a request that could not file the note anyway.
+    # Resolve uid before touching the system folder.
     try:
         uid = (resolve_uid or storage_identity.owner_uid)()
     except storage_identity.StorageIdentityUnavailable as exc:

@@ -109,7 +109,6 @@ def export_pdf(
     styles["Heading1"].fontName = "NotoSerif-Bold"
     elements = []
 
-    # ── Title ──────────────────────────────────────────────────
     title_style = ParagraphStyle(
         "ReportTitle",
         parent=styles["Heading1"],
@@ -117,9 +116,7 @@ def export_pdf(
         spaceAfter=4,
         textColor=colors.HexColor("#111827"),
     )
-    # The subtitle can carry a client's name (the carte-client export):
-    # a lone « < » survives sanitize() and broke reportlab's paragraph
-    # parser — escape both, as the cells and group labels already are.
+    # Escape title/subtitle too — client names containing « < » break ReportLab's XML parser.
     elements.append(Paragraph(escape(title), title_style))
 
     if subtitle:
@@ -132,7 +129,6 @@ def export_pdf(
         )
         elements.append(Paragraph(escape(subtitle), sub_style))
 
-    # Generation timestamp
     now_str = datetime.now().strftime("%d/%m/%Y à %H:%M")
     ts_style = ParagraphStyle(
         "Timestamp",
@@ -147,7 +143,6 @@ def export_pdf(
     )
     elements.append(Spacer(1, 8))
 
-    # ── Table ──────────────────────────────────────────────────
     usable_width = page_size[0] - 30 * mm
     total_ratio = sum(c[2] for c in columns)
     col_widths = [(c[2] / total_ratio) * usable_width for c in columns]
@@ -193,25 +188,19 @@ def export_pdf(
     table.setStyle(
         TableStyle(
             [
-                # Header
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F9FAFB")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#374151")),
                 ("FONTNAME", (0, 0), (-1, 0), "NotoSerif-Bold"),
                 ("FONTSIZE", (0, 0), (-1, 0), 8),
                 ("BOTTOMPADDING", (0, 0), (-1, 0), 8),
                 ("TOPPADDING", (0, 0), (-1, 0), 8),
-                # Data rows. The FONTNAME matters even though cells are
-                # Paragraphs: without it the CellStyle default makes the
-                # canvas select Helvetica before each cell draws, dragging
-                # an unused Helvetica reference into every PDF.
+                # Explicit FONTNAME prevents ReportLab from falling back to Helvetica before Paragraphs draw.
                 ("FONTNAME", (0, 1), (-1, -1), "NotoSerif"),
                 ("FONTSIZE", (0, 1), (-1, -1), 8),
                 ("TOPPADDING", (0, 1), (-1, -1), 4),
                 ("BOTTOMPADDING", (0, 1), (-1, -1), 4),
-                # Grid
                 ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.HexColor("#D1D5DB")),
                 ("LINEBELOW", (0, 1), (-1, -1), 0.25, colors.HexColor("#E5E7EB")),
-                # Alternating row colors
                 *[
                     ("BACKGROUND", (0, i), (-1, i), colors.HexColor("#F9FAFB"))
                     for i in range(2, len(table_data), 2)
@@ -223,7 +212,6 @@ def export_pdf(
 
     elements.append(table)
 
-    # ── Row count footer ───────────────────────────────────────
     elements.append(Spacer(1, 12))
     count_style = ParagraphStyle(
         "RowCount",
@@ -290,22 +278,16 @@ def export_pdf_grouped(
         leftMargin=15 * mm,
         rightMargin=15 * mm,
         title=title,
-        # Without this, every page's preamble selects
-        # rl_config.canvas_basefontname (Helvetica), dragging a Helvetica
-        # reference into each PDF even when no text uses it — the tests pin
-        # the output as Helvetica-free. (A canvasmaker partial does NOT work:
-        # _makeCanvas passes initialFontName explicitly, overriding it.)
+        # Avoid ReportLab selecting default Helvetica in page preambles (canvasmaker partial is overridden).
         initialFontName="NotoSerif",
     )
 
     styles = getSampleStyleSheet()
-    # Rebase the two inherited stock styles onto Noto Serif BEFORE any derived
-    # ParagraphStyle is built (children copy parent attrs at construction).
+    # Rebase stock styles onto Noto Serif BEFORE any derived ParagraphStyle is built.
     styles["Normal"].fontName = "NotoSerif"
     styles["Heading1"].fontName = "NotoSerif-Bold"
     elements: list[Any] = []
 
-    # ── Title / subtitle / timestamp (matches export_pdf) ──────
     title_style = ParagraphStyle(
         "ReportTitle",
         parent=styles["Heading1"],
@@ -342,7 +324,6 @@ def export_pdf_grouped(
     )
     elements.append(Spacer(1, 8))
 
-    # ── Column geometry ────────────────────────────────────────
     usable_width = page_size[0] - 30 * mm
     total_ratio = sum(c[2] for c in columns)
     col_widths = [(c[2] / total_ratio) * usable_width for c in columns]
@@ -370,7 +351,6 @@ def export_pdf_grouped(
         fontName="NotoSerif-Bold",
     )
 
-    # ── Single column-header band at top of report ────────────
     header_row = [Paragraph(c[1], header_style) for c in columns]
     header_table = Table([header_row], colWidths=col_widths)
     header_table.setStyle(
@@ -390,7 +370,6 @@ def export_pdf_grouped(
 
     total_row_count = sum(len(rows) for _, rows in groups)
 
-    # ── Per-group sections ─────────────────────────────────────
     if total_row_count == 0:
         empty_style = ParagraphStyle(
             "Empty", parent=cell_style, textColor=colors.HexColor("#9CA3AF")
@@ -405,8 +384,6 @@ def export_pdf_grouped(
         empty_table.setStyle(
             TableStyle(
                 [
-                    # See the FONTNAME comment in export_pdf: prevents the
-                    # CellStyle default from selecting Helvetica.
                     ("FONTNAME", (0, 0), (-1, -1), "NotoSerif"),
                     ("FONTSIZE", (0, 0), (-1, -1), 8),
                     ("TOPPADDING", (0, 0), (-1, -1), 4),
@@ -437,8 +414,6 @@ def export_pdf_grouped(
             group_table.setStyle(
                 TableStyle(
                     [
-                        # See the FONTNAME comment in export_pdf: prevents the
-                        # CellStyle default from selecting Helvetica.
                         ("FONTNAME", (0, 0), (-1, -1), "NotoSerif"),
                         ("FONTSIZE", (0, 0), (-1, -1), 8),
                         ("TOPPADDING", (0, 0), (-1, -1), 4),
@@ -466,7 +441,6 @@ def export_pdf_grouped(
             ]
             elements.append(KeepTogether(group_flow))
 
-    # ── Row count footer ───────────────────────────────────────
     elements.append(Spacer(1, 12))
     count_style = ParagraphStyle(
         "RowCount",

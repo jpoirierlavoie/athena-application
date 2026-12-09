@@ -62,22 +62,12 @@ GENERAL_FILTER = "general"
 
 
 def _model_dossier(value: str):
-    """Map a filter value to the model's dossier_id argument.
-
-    « Général » is not a dossier id — the model has no "no dossier"
-    query, so the caller filters in Python afterwards.
-    """
+    """Map filter value to ``dossier_id`` (``Général`` filters Python-side)."""
     return None if (not value or value == GENERAL_FILTER) else value
 
 
 def _stamp_overdue(*task_lists: list[dict]) -> None:
-    """Set ``_overdue`` on every task, route-side, with ONE clock read.
-
-    The templates used to compare ``task.due_date < now`` inline — the
-    wall-clock rule that marked tomorrow's tasks overdue every evening from
-    20:00 (the 2026-08-02 report). Templates now read the flag; the rule
-    (Montréal day, prorogued deadline) lives in utils.deadlines alone.
-    """
+    """Stamp ``_overdue`` using Montréal civil day and prorogued deadlines."""
     today = deadlines.today_mtl()
     for tasks in task_lists:
         for t in tasks:
@@ -102,7 +92,6 @@ def _template_context() -> dict:
         "valid_priorities": VALID_PRIORITIES,
         "valid_statuses": VALID_STATUSES,
         "valid_categories": VALID_CATEGORIES,
-        # Phase O cascading picker (components/_phase_selector.html).
         "phases_payload": phases.form_payload(),
         "phase_labels": phases.PHASE_LABELS,
         "sous_phase_labels": phases.SOUS_PHASE_LABELS,
@@ -114,19 +103,7 @@ def _template_context() -> dict:
 
 
 def _enrich_dossier_info(data: dict) -> tuple[dict, list[str]]:
-    """Attach the denormalized dossier labels; return (data, errors).
-
-    A task may legitimately have NO dossier (it then belongs to
-    « Général »), so an UNRESOLVABLE dossier_id must never be blanked: the
-    old helper turned it into None and the task — often a dossier's court
-    deadline — silently left the dossier's tab and moved to another DAV
-    collection on the phone, behind a success redirect. « Aucun dossier
-    choisi » and « dossier introuvable » must stay distinguishable, so the
-    second is refused (the notes doctrine, routes/notes._enrich_dossier_info;
-    hearings since lot 0b). An EMPTY id is still « no dossier », stored as
-    None — tasks' value for it (collection_for routes both falsy values to
-    « Général »).
-    """
+    """Attach denormalized dossier labels; refuse unknown dossier IDs instead of blanking to Général."""
     data, errors = enrich_dossier_labels(
         data,
         strict=True,
@@ -207,31 +184,17 @@ def _grouped_tasks(
     priority_filter: str,
     category_filter: str,
 ) -> tuple[list[dict], list[dict], list[dict]]:
-    """Return (active, completed, cancelled) task groups for the list view.
-
-    The grouped display does not fit cursor pagination, so the default path
-    bounds reads instead: one server-side ``status ==`` query per displayed
-    group (~STATUS_GROUP_LIMIT docs each) rather than streaming the whole
-    collection. Dossier and status filters run server-side on that path.
-
-    Priority/category are Python-side filters in the legacy model function;
-    applying them to a bounded group could silently drop matches beyond the
-    cap, so those occasional paths fall back to the full-scan list_tasks().
-    Invalid values are dropped (the legacy filter ignored them anyway) so a
-    junk query string cannot force an unbounded scan.
-    """
+    """Return ``(active, completed, cancelled)`` tasks; drops invalid query filters."""
     if priority_filter not in VALID_PRIORITIES:
         priority_filter = ""
     if category_filter not in VALID_CATEGORIES:
         category_filter = ""
 
-    # « Général » is not a dossier id: the model has no "no dossier" query,
-    # so it falls through as "no filter" and is narrowed in Python below.
     general_only = dossier_filter == GENERAL_FILTER
     if general_only:
         dossier_filter = ""
     if priority_filter or category_filter:
-        # Legacy fallback: full scan + client-side filters (occasional path).
+        # Priority/category filter Python-side, so only those paths scan unfiltered.
         tasks = list_tasks(
             dossier_id=dossier_filter or None,
             status_filter=status_filter or None,
@@ -246,11 +209,7 @@ def _grouped_tasks(
         return active, completed, cancelled
 
     dossier_id = dossier_filter or None
-    # An invalid/empty status filter means the DEFAULT view, which shows
-    # only active tasks since 2026-07-23 (the collapsed « Terminées » /
-    # « Annulées » disclosures were removed — those groups surface only
-    # through the status filter, expanded). Not fetching what the template
-    # won't render saves ~2×STATUS_GROUP_LIMIT reads per default list view.
+    # Default view fetches only active statuses unless a specific status is filtered.
     statuses = (
         (status_filter,)
         if status_filter in VALID_STATUSES
@@ -304,7 +263,6 @@ def task_list() -> str:
         status_filter=status_filter,
         priority_filter=priority_filter,
         category_filter=category_filter,
-        # Bannière du refus de task_toggle (2xx + ?erreur= — la règle htmx).
         erreur=sanitize(request.args.get("erreur", ""), max_length=300),
     )
 
@@ -361,8 +319,6 @@ def task_new() -> str:
             }
 
     if prefilled and prefilled.get("dossier_id"):
-        # Phase O: suggest the protocol's current phase (D-6) — paid only
-        # when the form opens with a dossier already known.
         phase_default, sous_default = get_current_phase_for_dossier(
             prefilled["dossier_id"]
         )
@@ -389,7 +345,6 @@ def task_create() -> str:
     link_errors = link_errors + hearing_errors
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
 
-    # Re-rendered at 200 like every refusal here: htmx swaps only 2xx.
     task, errors = (None, link_errors) if link_errors else create_task(data)
 
     if errors:
@@ -415,13 +370,7 @@ def task_create() -> str:
 @tasks_bp.route("/<task_id>")
 @login_required
 def task_detail(task_id: str) -> str:
-    """Render the task detail view.
-
-    ``?erreur=`` is the banner of a refusal sent back here (task_delete's):
-    free text, sanitized, autoescaped — the task list's posture. A task this
-    page cannot show — gone, or its read still failing — forwards the
-    banner to the list, which prints it: a refusal is never dropped on the
-    way (the document page's rule)."""
+    """Render task detail view (forward ``?erreur=`` to list if task unavailable)."""
     erreur = sanitize(request.args.get("erreur", ""), max_length=300)
     task = get_task(task_id)
     if not task:
@@ -472,14 +421,7 @@ def task_edit(task_id: str) -> str:
 @tasks_bp.route("/<task_id>", methods=["POST"])
 @login_required
 def task_update(task_id: str) -> str:
-    """Handle edit form submission."""
-    # Capture the old dossier_id before update — STRICTLY (finitions,
-    # sync-4): through the fail-open read a blip gave « no dossier », and
-    # relocate_resource then treated a real dossier-to-dossier move as one
-    # from « Général », never tombstoning the old collection (a duplicate
-    # copy left on the phone). A read that failed refuses the save. With
-    # the form's etag (D9) the model refuses a move landing between this
-    # read and its own, so the dossier read here is the one replaced.
+    """Handle edit form submission with strict pre-read for DAV relocation."""
     try:
         existing_task = get_task_strict(task_id)
         read_errors: list[str] = []
@@ -540,11 +482,7 @@ def task_update(task_id: str) -> str:
         )
         return render_template("tasks/form.html", **ctx)
 
-    # A task moved between collections (dossier <-> dossier, or to/from
-    # « Général ») tombstones + bumps the OLD one and un-tombstones + bumps
-    # the new; otherwise one bump. The order lives in dav.sync
-    # (relocation_plan) — tests/test_mcp_dav_resync.py pins that it is this
-    # route's former hand-written block, call for call.
+    # Tombstone old collection and clear target tombstone when dossier moves.
     relocate_resource(
         task_id,
         old_dossier_id=old_dossier_id,
@@ -561,21 +499,9 @@ def task_update(task_id: str) -> str:
 @tasks_bp.route("/<task_id>/delete", methods=["POST"])
 @login_required
 def task_delete(task_id: str) -> str:
-    """Delete a task and redirect to the list (or back to the caller).
-
-    A deletion, or a task already gone (``TASK_NOT_FOUND`` — the phone or
-    another tab deleted it: the intent is fulfilled), lands where the page
-    came from, quietly. Any other refusal — a read that failed, a delete
-    that failed — lands back on the TASK, its French reason in the banner
-    and its « Retour » kept (the refusals lot, 2026-11-06): it used to
-    redirect exactly like a deletion, the task and its copy on the phone
-    still there, and to answer htmx a 422 fragment htmx never swaps.
-    """
+    """Delete task, record DAV tombstone from ``deleted_out``, and redirect refusals to detail."""
     return_to = safe_internal_redirect(request.form.get("return_to"), "")
 
-    # The collection to tombstone comes from the document the MODEL read and
-    # deleted (finitions, sync-4) — never from a separate fail-open pre-read,
-    # whose blip tombstoned « Général » and left the task on the phone.
     existing_task: dict = {}
     success, error = delete_task(task_id, deleted_out=existing_task)
     dossier_id = existing_task.get("dossier_id")
@@ -584,8 +510,6 @@ def task_delete(task_id: str) -> str:
         scope = collection_for(dossier_id)
         record_tombstone(scope, task_id)
         bump_ctag(scope)
-        # Append-only deletion trail (PA-G06) — best-effort, after the
-        # committed delete, never able to fail the route.
         record_deletion(
             "task", task_id,
             dossier_id=dossier_id or "",
@@ -605,14 +529,7 @@ def task_delete(task_id: str) -> str:
 
 
 def _toggle_target(task_id: str) -> str:
-    """The state the checkbox was rendered to reach.
-
-    Every control posts ``target`` (``terminée`` or ``à_faire``) since
-    2026-09-25. A page rendered before that posts nothing: its intent is
-    read off the STORED status, the way the old toggle did — which is the
-    very staleness the target removes, accepted only for tabs already open
-    at deploy time (a cancelled task is still refused by the model).
-    """
+    """Return submitted ``target`` status or opposite of stored status."""
     target = request.form.get("target")
     if target is not None:
         return target.strip()
@@ -634,27 +551,10 @@ def task_toggle(task_id: str) -> str:
     )
 
     if errors:
-        # Le formulaire de la fiche (« Marquer comme terminée », un POST
-        # sans htmx) revient sur la FICHE, sa phrase en bandeau (le lot des
-        # refus, 2026-11-06) : il retombait sur la liste (et, avant l'audit
-        # 2026-08-26, sur un 422 dont le corps entier était le seul <div>
-        # rouge), alors que CANCELLED_MEANWHILE renvoie justement à la
-        # fiche. Une tâche partie entre-temps : la fiche transmet le bandeau
-        # à la liste.
         if not _is_htmx():
             return redirect_after_post(url_for(
                 "tasks.task_detail", task_id=task_id, erreur=errors[0]))
-        # La case de la liste : jamais un fragment 4xx, htmx 2.0.4
-        # n'échange que les 2xx, donc « Tâche introuvable. » — le cas
-        # ORDINAIRE d'une liste restée ouverte pendant qu'une tâche partait
-        # par DavX5, un second onglet ou le connecteur — mourait à l'écran :
-        # case morte, l'utilisateur re-tape (audit 2026-08-26, catégorie b).
-        # Une redirection 302 vers la liste, filtres conservés (postés via
-        # hx-include) : le XHR la SUIT avec son en-tête HX-Request, et
-        # task_list rend le fragment _task_rows.html — bannière ?erreur=
-        # comprise — que la cible #task-content attend (follow=True : un
-        # échange sur place, jamais un rechargement de page par
-        # HX-Redirect).
+        # Use follow=True so HTMX follows the redirect to render updated rows fragment with banner.
         return redirect_after_post(url_for(
             "tasks.task_list", erreur=errors[0],
             dossier=request.form.get("dossier", "").strip(),
@@ -717,8 +617,7 @@ _EXPORT_COLUMNS_PDF = [
     ("due_date", "Échéance", 1.0),
 ]
 
-# Phase O — exports show the LABEL, never the bare code (D-13); the ""
-# entry is excluded so legacy rows export an empty cell.
+# Exclude "" so legacy rows without a phase export empty rather than a placeholder label.
 _PHASE_EXPORT_LABELS = {
     code: label for code, label in phases.SOUS_PHASE_LABELS.items() if code
 }

@@ -1,17 +1,8 @@
-"""Templatize a finished .docx: literal case values → ``{{placeholders}}``
-(plan lot 2B, step 1).
+"""Templatize a finished ``.docx`` by replacing literal case values with ``{{placeholders}}``.
 
-A lawyer's real letter carries the names, file numbers and addresses of the
-matter it was written for. Turning it into a gabarit means replacing each of
-those literals by the ``{{placeholder}}`` the fill engine resolves — without
-disturbing a single byte of the letterhead Word must reopen without repair.
-``utils.docx_fill`` cannot do it: its ``_normalize_runs`` merges runs only on
-identical formatting or across a ``{{`` bridge, so a literal Word split
-across a language or bold change (``Jean`` | ``Tremblay``, the spell-check
-split) would silently never match. This module is the engine; the MCP tools
-(``preview_templatize``, and ``create_template`` given ``substitutions`` —
-``mcp/handlers.py``, lot 2B step 2) and the leak scan
-(``utils.docx_leak_scan``, run on the OUTPUT) sit on top of it.
+Pure except ``defusedxml`` parsing and ``utils.docx_fill`` / ``utils.template_fields``
+(no Firestore, no Flask, no logging, no ``python-docx``/``docxtpl``). French
+messages never quote literal case values.
 
 API::
 
@@ -19,117 +10,30 @@ API::
     analyse(docx_bytes, substitutions)    -> TemplatizeResult   # .data = None
     check_request(substitutions)          -> tuple[str, ...]    # no document
 
-Both return the SAME report — per substitution: its classification
-(auto / manual / passthrough, from ``utils.template_fields``), the count it
-substituted per part, and every occurrence it deliberately did NOT
-substitute (field results, data-bound content controls, markup inside the
-literal, a ``{{…}}`` span the source already carries, parts the fill engine
-never reads). ``templatize`` refuses — returns
-``data=None`` with the reason — unless every substitution's substituted
-count EQUALS its ``expected_occurrences`` (the ``import_invoice``
-expected-total doctrine): there is never a partial output. An invalid
-substitution (a bad name, a duplicate literal) is an error of the REQUEST,
-never a reason to stop counting the valid ones — their reports are real
-counts on both entry points, and nothing is written while an error stands.
+Rewrites only ``docx_fill`` target parts (``word/document.xml``, ``header*.xml``,
+``footer*.xml``) while counting (never substituting) ``footnotes``, ``endnotes``,
+``comments``, and ``docProps/*.xml``; all other zip entries copy byte-identical.
+``templatize`` refuses (``data=None``) unless every substitution matches its
+``expected_occurrences`` and all output checks pass (valid zip/``testzip``,
+``defusedxml`` well-formedness, ``validate_template``, exact normalized placeholder
+delta).
 
-What is rewritten, and what is only reported
---------------------------------------------
-* TARGET parts — exactly the ones ``fill_docx`` rewrites (``docx_fill``'s
-  ``_TARGET_RE``: ``word/document.xml``, ``header*.xml``, ``footer*.xml``).
-  A placeholder planted anywhere else would never be filled.
-* REPORTED parts — ``word/footnotes.xml``, ``endnotes.xml``, ``comments.xml``
-  and every ``docProps/*.xml``: their occurrences are COUNTED, never
-  substituted, so the caller knows what stays behind.
-* Every other entry is copied byte-identical (the ``fill_docx`` ``ZipInfo``
-  loop), and so is every target part the call does not edit.
-
-How a target part is read — a streaming lexer, not a parser
------------------------------------------------------------
-One pattern, ``_TOKEN_RE`` (a tag, or a run of text), walks each part; a
-position it cannot tokenize (a stray ``<``) REFUSES the source, never skips
-it. A stack keeps the tags balanced (a mismatch refuses too), and a tag whose
-quotes do not pair up — a ``>`` inside an attribute value cut it short — is
-refused. The lexer is NOT a parser, though (it reads no attribute syntax: an
-unquoted value or a raw control character goes through it), so every target
-part is ALSO parsed with defusedxml before anything else, and one that does
-not parse refuses the source by name. From the tokens a single character
-STREAM per part is built from the ``<w:t>`` text nodes, each character
-remembering its text node (a *segment*):
-
-* Transparent — runs, bookmarks, proofing marks, hyperlinks, smart tags and
-  every property subtree (``w:rPr``/``w:pPr``/…): a literal Word split
-  across runs of different formatting, language or rsid reads back whole.
-* Hard boundaries (U+FFFF in the stream — no match can cross one):
-  paragraph edges (paragraphs nest in text boxes), ``w:tab``/``w:br``/
-  ``w:cr``, drawings, objects, field characters, footnote references,
-  content-control and ``mc:AlternateContent`` edges, and any element this
-  module does not know — the conservative direction.
-* ``w:softHyphen`` — an invisible in-word mark: a boundary too (the edit
-  never removes an element), but an occurrence it interrupts is REPORTED as
-  ``blocked_by_markup``; so is one containing a ``w:noBreakHyphen``, which
-  draws a visible ``-``.
-* Not editable — text inside a field (between ``fldChar`` begin and end,
-  or inside ``w:fldSimple``: Word regenerates results on update) and inside
-  a content control bound to ``customXml`` (``w:dataBinding``: Word
-  re-populates it). Matched, counted, never substituted.
-* Refused sources — tracked changes (``w:ins``/``w:del``/``w:moveFrom``/
-  ``w:moveTo`` and every other revision element: deleted text is invisible
-  but present), comment anchors or any ``w:comment``, Strict Open XML, a
-  part not declaring ``w:`` as WordprocessingML, a non-UTF-8 target part,
-  and more than :data:`MAX_VISIBLE_CHARS` characters of text.
-* ``mc:AlternateContent`` — Word stores a text box twice, a ``mc:Choice``
-  and a ``mc:Fallback`` copy. Both are edited identically; per substitution
-  and per AlternateContent the branch counts must be EQUAL or the call is
-  refused. Logical counts (compared with ``expected_occurrences``) count the
-  first branch only — the one Word shows.
-
-How a literal matches
----------------------
-On a folded copy of the stream — NBSP, U+202F, U+2007, U+2009 → space;
-’ ‘ ʼ → ``'``; U+2010, U+2011 → ``-`` — ONE character for ONE, so every
-position still maps to its segment; the literal is folded the same way. The
-fold is for MATCHING only: the text Word keeps is edited, never re-folded.
-Case-SENSITIVE (an ALL-CAPS heading gets its own substitution with an
-ALL-CAPS placeholder, the catalog's upper-casing convention); whole-word by
-Unicode category (letters, digits, marks, ``_``), looking through soft
-hyphens; the LONGEST literal first, each accepted occurrence masking its
-range; existing ``{{…}}`` spans are masked before anything, so a literal can
-never land inside a placeholder or break one — an occurrence there is
-COUNTED (``in_existing_placeholders``), never silently skipped.
-
-How it edits
-------------
-The placeholder is written into the FIRST segment of an occurrence at its
-start offset and the literal's remaining characters are deleted from the
-following segments: the element structure is never added to or removed from
-— only text-token contents change, plus ``xml:space="preserve"`` on a
-modified ``<w:t>`` whose new text needs it. Untouched tokens are re-emitted
-verbatim.
-
-Checks on the output (templatize) — the archive re-opens with ``zipfile``
-and passes ``testzip``; every rewritten part parses with defusedxml (no
-tree is built: well-formedness only); ``docx_fill.validate_template``
-reports no error, every inserted name among its placeholders and none among
-its split-run suspects; and in every rewritten part, the fill engine's own
-normalized view (one normalization per part, whatever the number of names)
-holds exactly the source's count of each inserted name plus what was
-inserted. Any failure refuses (``data=None``).
-
-Linearity (CWE-1333) — every pattern here is a character class, a literal
-or a bounded repetition: no ``.`` outside a class, no ``DOTALL``, no nested
-unbounded quantifier, and no pattern is ever built from data (literals are
-found with ``str.find``). Tripwire: ``tests/test_docx_templatize.py`` derives
-the check over every compiled pattern of this module and spies on
-``re.compile`` during a run. The candidate budget
-(:data:`MAX_CANDIDATES`) bounds the Python-level work a literal that
-matches everywhere but never as a whole word could otherwise cost.
-
-Pure: standard library, ``defusedxml`` (a pinned, pure-Python direct
-dependency — the parse gate), the fill engine's caps and the field catalog —
-no Firestore, no Flask, no logging, no I/O, no ``python-docx``/``docxtpl``.
-Messages
-are French and never quote a literal (they name the substitution by its
-number, and the caller's own placeholder name).
+Reading & matching invariants:
+* Streaming lexer + ``defusedxml`` parse gate per target part; refuses tracked
+  changes/revisions, comments, Strict Open XML, non-WordprocessingML parts,
+  non-UTF-8 XML, or > :data:`MAX_VISIBLE_CHARS` text.
+* Runs/bookmarks/proofing/``rPr``/``pPr`` are transparent; paragraphs, tables,
+  line/tab breaks, fields, content controls, and ``mc:AlternateContent`` edges act
+  as U+FFFF boundaries (``mc:Choice`` and ``mc:Fallback`` branches must match
+  identically; logical count reflects the first branch). Text inside Word fields
+  or ``w:dataBinding`` controls is counted as blocked, never substituted.
+* Case-sensitive, whole-word matching on a 1-to-1 character fold (spacing/quotes/
+  hyphens), longest literal first, masking accepted ranges and pre-existing
+  ``{{…}}`` placeholders; edits modify text nodes only (adding
+  ``xml:space="preserve"`` when needed).
+* CWE-1333 linearity: regexes contain no ``.``, ``re.DOTALL``, or nested
+  unbounded quantifiers; literals search via ``str.find`` bounded by
+  :data:`MAX_CANDIDATES`.
 """
 
 from __future__ import annotations
@@ -191,11 +95,8 @@ MAX_EXPECTED_OCCURRENCES = 10_000
 MAX_VISIBLE_CHARS = 1_000_000
 # Occurrences examined, accepted or not, all substitutions together.
 MAX_CANDIDATES = 200_000
-# XML tokens (tags and text runs) lexed, every part read together. The
-# character cap above never sees markup without text: 100 MB of empty runs
-# (the fill engine's total cap) lexed in 14 s and templatized in 23 s on a
-# workstation, which an F2 instance and the leak scan after it would push
-# past gunicorn's 60 s. A long real letter holds ~100 000 tokens.
+# XML tokens (tags + text runs) cap across all read parts; guards empty-run
+# archives that stay under MAX_VISIBLE_CHARS within gunicorn's 60 s timeout.
 MAX_TOKENS = 3_000_000
 
 CLASSIFICATIONS = ("auto", "manual", "passthrough")
@@ -1355,9 +1256,9 @@ def check_request(substitutions: Sequence[Substitution], *,
     (``require_expected=True``) or :func:`analyse` (``False``) would report
     them, without reading a document.
 
-    For a caller that must refuse before it downloads anything (lot 2B's
-    ``create_template``): the same :func:`_prepare` both entry points run,
-    so the two can never disagree. ``()`` = the request is valid."""
+    For callers refusing invalid inputs before downloading (e.g.
+    ``create_template``): runs the same :func:`_prepare` check as both entry
+    points. ``()`` means valid."""
     _check_input(b"", substitutions)
     return tuple(_prepare(substitutions, dry=not require_expected)[1])
 
@@ -1560,9 +1461,7 @@ def _write_archive(zf: zipfile.ZipFile, rewritten: dict[str, bytes]) -> bytes:
 
 
 def _name_counts(xml_bytes: bytes) -> Counter:
-    """Every placeholder name of a part, as the fill engine sees it — ONE
-    normalization per part, whatever the number of names (normalizing once
-    per NAME cost 84 s for 50 substitutions in a part at the token cap)."""
+    """Count normalized placeholder names in a part in a single pass regardless of substitution count."""
     xml = _normalize_runs(xml_bytes.decode("utf-8", errors="replace"))
     return Counter(m.group(1) for m in PLACEHOLDER_RE.finditer(xml))
 

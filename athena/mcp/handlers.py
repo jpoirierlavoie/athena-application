@@ -1,132 +1,12 @@
-"""The MCP tool handlers — the reads, plus the writes of mcp.tools.WRITE_TOOLS.
+"""MCP tool handlers: read queries and :data:`mcp.tools.WRITE_TOOLS` mutations.
 
-Each handler takes the validated ``arguments`` dict and returns a
-JSON-serializable payload; the endpoint wraps it in the MCP envelope.
-Handlers call EXISTING model/util functions only. Nothing here may assume a
-Flask request context.
-
-**Read handlers must never write to Firestore.** Only the handlers named in
-:data:`mcp.tools.WRITE_TOOLS` mutate anything. Their families — and the
-counts — live in ONE place, :data:`mcp.disclosure.FAMILIES` (which
-``WRITE_TOOLS`` is derived from); the promises the connector makes about
-what it can NEVER do live beside them in :data:`mcp.disclosure.NEVERS`, each
-backed by a sweep of this module's syntax tree (tests/test_mcp_disclosure).
-Restating either here is how they drifted before. The writable collections
-are ``notes`` (with their write-once ``revisions`` subcollection, lot 1b),
-``tasks``, ``hearings``, ``protocols`` (with their ``steps`` subcollection,
-lot 1b), ``timeentries``, ``expenses`` (since lot 3b also MOVED to another
-dossier while un-invoiced — ``models/billing_move``), ``parties``,
-``invoices`` (with its ``lineitems`` subcollection, and the ``invoiced``
-flips import_invoice and — since lot 3b — create_invoice cause on the two
-billing collections, which a void releases), ``documents`` (since lot 2A T7
-its filing fields — display name, date, tags, folder and a PRESUMED
-category set outside any analysis —, plus its ``analyse`` cache, the
-DERIVED ``category`` and an append-only ``analyses`` journal entry; and
-since lot 2A T8 NEW documents — a filled gabarit, a Markdown text printed
-on the active note template, a copy within its own dossier — with their
-bytes in Storage, written through ``services/gabarits`` and
-``models/document`` (a new object, create-only); never an existing
-document's file, never ``notes_internes``; since lot 2A T9 an uploaded
-file, filed as a NEW document under the id its ticket reserved; since lot
-3b an invoice's note d'honoraires, through ``services/note_honoraires``),
-``folders`` (lot 2A T7: created, renamed, moved — never a system folder;
-T8: « Projets » created on first use by a generation; since 2026-09-30 the
-default tree of a dossier ``create_dossier`` creates, and « Factures »
-under « Mandat » for an invoice note), ``doc_templates``
-(lot 2A T9 through the upload ticket, T10 from a stored document —
-``create_template``/``update_template``: a template created, its metadata
-corrected, or a NEW version of its file with its write-once ``versions``
-entry — never its « actif » designation; lot 2B: ``create_template`` given
-``substitutions`` stores a TEMPLATIZED copy of the stored document, whose
-own record and object are only read), ``mcp_upload_tickets`` (the
-ticket's own record) and
-``dossiers`` (since lot 4b also its STATUS — through
-``services/dossier_dav.run_status_transition``, which tombstones or
-un-tombstones the dossier's DAV members in ``dav_sync`` exactly as the web
-form's save does — one party link's roles or lawyer, its DETACHMENT and
-the party-name snapshots). Since lot 4b ``parties`` gains its
-``mandataires`` entries (added, corrected, detached — one at a time) and
-an identity or conflict check INSCRIBED as presumed
-(``update_kyc_status(source="mcp")`` — never confirmed here), and a
-detached link is journaled in ``audit_events`` by the MODEL that
-commits it (``dossier_party`` / ``mandataire`` — no handler calls
-``record_deletion``). Storage is written only by those creators — and, for the
-upload ticket, by ``models/upload_ticket``, which holds every Storage verb
-on its staging object (the session opened for the sandbox's PUT; the
-object consumed once the ticket settles). ``begin_upload``'s ``upload_url``
-is the ONE capability URL any output carries (plan D4 — never stored:
-its persist hook strips it from ``mcp_idempotency``). ONE path reaches
-outside the practice's own stores:
-``decide_rendez_vous``'s refusal, through ``services/rendez_vous``, cancels
-the Outlook meeting of a pending Bookings request (Graph ``/cancel``, with
-the service's fixed text) — and a « never » of the registry forbids any
-other. (An edited event's copy in the lawyer's own Outlook calendar follows
-through the Outlook mirror cron — every 10 minutes during office hours —
-never through this code.)
-
-The versioned-drafts family (``save_draft``/``revise_draft``/``get_draft``/
-``list_drafts``) LEFT this connector on 2026-09-02 with the internal chat
-client it was built for: the practice moved to a Claude for Work account
-under a data-processing agreement, so the reason the chat existed — keeping
-privileged material out of a consumer product — no longer holds. Nothing
-was ever stored in ``chat_drafts``; the feature never saw use.
-**NOTHING is ever deleted** — a detached party or mandataire is a LINK
-leaving an array, the contact staying, and a reopened dossier's DAV
-tombstones are sync bookkeeping, not records —, no handler writes a
-payment itself and no invoice is ever marked « payée » by a status change
-(``mcp.disclosure.NEVERS`` — the sweep would catch a handler reaching a
-payment writer). Since lot 5b a payment exists only as a REGISTER entry
-(under ``athena:write`` since 2026-10-05, when the lawyer removed the
-separate ``athena:comptabilite`` grant): an administration
-encaissement or a trust fee payment, whose model writes the invoice's
-payment in the entry's own transaction (which may turn the invoice payée)
-— the ACCOUNTING handlers reach it through ``services/comptabilite``
-alone, and no other handler reaches a register writer (derived:
-``tests/test_mcp_accounting.py``). Since lot 3b (BILL) an invoice IS created from real
-unbilled sources — consuming the year's next number, allocated inside the
-model's transaction —, corrected while a brouillon, promoted (envoyée,
-en_retard) and voided, and a budget version is appended: the ``budgets``
-collection and the two ``counters`` (``invoices-{year}``,
-``budget-{dossier_id}``) are written, through their models only. And a
-READ handler writes nothing at all — that is why, for example,
-``list_protocol_steps`` derives overdue status by date comparison instead
-of calling ``check_overdue_steps``, which writes. (Note the request path itself does
-write outside the tool path: ``bearer.stamp_token_last_used``,
-``oauth.touch_client``, and ``mcp/write_support.py``'s idempotency
-records.)
-
-**Every note write MUST bump the dossier's CTag, and every contact write
-the addressbook's.** ``models/note.py`` and ``models/partie.py`` never bump
-— bumping lives in the caller (``routes/notes.py``, ``routes/parties.py``,
-``dav/dossier_collections.py``). A tool path that writes and skips
-``bump_ctag(f"dossier:{dossier_id}")`` — or, for a contact, the address
-book's one door ``services/carnet.apres_ecriture_contact`` (it also keeps a
-supplier off the phone) — leaves the record visible in the web UI while
-DavX5 silently never re-syncs it: nothing errors, and only the phone is
-wrong.
-
-**A dossier write must resolve every party id BEFORE the model sees it.**
-``dossier._rebuild_party_mirrors`` subscripts ``c["id"]`` raw, so an entry
-without an id raises an uncaught ``KeyError`` — an HTTP 500, not a
-validation error — and ``_validate`` never checks for the key.
-
-**Guards run in the HANDLER, ahead of the model.** An invoiced entry, a
-missing name, an unknown id are refused here, in French, before any model
-function is reached. That started as a `dry_run` obligation — a preview
-that skipped them announced successes the live call refused — and the
-preview is gone since 2026-08-27, but the guards stay: refusing early with
-a message that names the field beats refusing late with a model error.
-
-Serialization rules (§10.1):
-* money → ``<field>_cents`` (int) + ``<field>_display`` (fr-CA string);
-* date-only fields stored at midnight UTC (timeentries/expenses ``date``,
-  invoice ``date``/``due_date``, task ``due_date``, protocol
-  ``start_date``/``end_date``/step ``deadline_date``, dossier
-  ``opened_date``/``closed_date``/``prescription_date``) → the UTC
-  calendar date as YYYY-MM-DD via :func:`mcp.tools.date_str` — NEVER
-  through ``to_mtl``;
-* true timestamps → ISO 8601 in America/Montreal via
-  :func:`mcp.tools.iso_mtl`.
+Handlers run without Flask request context, call existing model/util doors, validate/refuse
+in French ahead of models, and never quote sensitive content in spans or refusal logs.
+Writable collections and non-capabilities derive from :mod:`mcp.disclosure`; DAV-exposed writes
+must bump CTags (``bump_ctag(collection_for(...))`` or ``services/carnet.apres_ecriture_contact``),
+and dossier writes must resolve all party IDs before passing records to ``models/dossier``.
+Money uses ``_cents`` + ``_display``; date-only fields use UTC midnight via :func:`mcp.tools.date_str`;
+true instants use America/Montreal ISO-8601 via :func:`mcp.tools.iso_mtl`.
 """
 
 import base64
@@ -187,8 +67,7 @@ from services import financial_statements as statements_service
 from services import gabarit_champs as gabarit_service
 from services import gabarits as gabarit_writer
 from services import note_honoraires as note_honoraires_service
-# The receipt's dossier copy after a connector attach, and the copy status a
-# receipt read reports (2026-11-10: the lawyer opened receipts to Claude).
+# Receipt copy metadata and copy status returned on receipt reads.
 from services import pieces_justificatives as pieces_service
 from services import protocoles as protocol_service
 from services import rendez_vous as rendez_vous_service
@@ -273,7 +152,6 @@ _FETCH_CAP = 200
 _UTC_MIN = datetime.min.replace(tzinfo=timezone.utc)
 _NOTE_PREVIEW_CHARS = 280
 _UNBILLED_ROW_CAP = 50
-# ── Shared serialization helpers ────────────────────────────────────────
 
 def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
     if isinstance(value, datetime) and value.tzinfo is None:
@@ -281,9 +159,7 @@ def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
     return value
 
 
-#: The model's error for a stored amount that cannot be read as integer
-#: cents, its message the FIELD NAME alone (2026-11-12): one class for
-#: every reader, balance_of's included — models.invoice.UnreadableAmount.
+#: Error raised on unreadable stored cent amounts (carries field name only).
 UnreadableAmount = invoice_model.UnreadableAmount
 
 
@@ -325,15 +201,7 @@ def _limit_arg(args: dict, default: int) -> int:
 
 
 def _filter_updated_since(rows: list[dict], args: dict) -> list[dict]:
-    """Keep rows whose updated_at is on/after the caller's cutoff.
-
-    Offered ONLY on the fully-materialized tools (tasks, notes, documents,
-    parties) — on the 200-doc windowed tools (dossiers, hearings) a filter
-    inside the window would silently miss older rows touched recently, so
-    they deliberately do not take the argument. Accepts YYYY-MM-DD (a
-    Montréal calendar day) or a full ISO-8601 timestamp; a naive value is
-    read as Montréal local time.
-    """
+    """Keep rows with ``updated_at`` on/after cutoff (only offered on fully-materialized lists)."""
     raw = args.get("updated_since")
     if not raw:
         return rows
@@ -362,14 +230,7 @@ def _offset_arg(args: dict) -> int:
 
 
 def _offset_page(rows: list, args: dict, limit: int) -> tuple[list, bool, Optional[int]]:
-    """Slice a fully-materialized result by offset (G07).
-
-    Correct ONLY because these tools receive the complete, deterministically
-    sorted list before slicing — the windowed tools (dossiers, hearings)
-    page by cursor instead. NOT snapshot-stable: the list is re-derived per
-    request, so a row completed between two pages shifts the following ones.
-    Returns (page, truncated, next_offset — None on the last page).
-    """
+    """Slice a fully-materialized list by offset (windowed tools page by cursor instead)."""
     offset = _offset_arg(args)
     page = rows[offset:offset + limit]
     truncated = len(rows) > offset + limit
@@ -377,15 +238,7 @@ def _offset_page(rows: list, args: dict, limit: int) -> tuple[list, bool, Option
 
 
 def _freshen_dossier_labels(rows: list[dict], live: dict[str, dict]) -> list[dict]:
-    """Overwrite stale creation-time dossier labels with live values.
-
-    dossier_file_number/dossier_title are snapshots frozen at each row's
-    last full write — they survived a renumbering migration and every
-    intitulé correction, so the audit saw file numbers that no longer
-    exist and one dossier under three different titles (PA-D04). The
-    STORED snapshot stays the fallback: *live* fails open to {} on a read
-    blip, and a deleted dossier's rows keep the only label they have.
-    """
+    """Overlay live dossier file numbers/titles onto snapshot rows (fails open to stored labels)."""
     if not live:
         return rows
     out = []
@@ -404,11 +257,7 @@ def _freshen_dossier_labels(rows: list[dict], live: dict[str, dict]) -> list[dic
 
 
 def _live_dossiers(*row_lists: list[dict]) -> dict[str, dict]:
-    """ONE batched get_all over the distinct dossier ids of every list.
-
-    Document-ID lookups need no index; the read cost is the number of
-    DISTINCT dossiers on the page. get_dossiers_bulk fails open to {}.
-    """
+    """Batched ``get_all`` over distinct dossier IDs on a page (no index needed; fails open to ``{}``)."""
     ids = sorted({
         r.get("dossier_id")
         for rows in row_lists
@@ -421,17 +270,7 @@ def _live_dossiers(*row_lists: list[dict]) -> dict[str, dict]:
 
 
 def _phase_pair(doc: dict) -> dict:
-    """The Phase O classification, code AND bare label.
-
-    The connector WRITES phase/sous_phase on time entries, expenses and tasks
-    and, until this shipped, no row builder read them back: it recorded a
-    classification it could not verify. The label comes from
-    ``phases.PHASE_LABELS`` / ``SOUS_PHASE_LABELS``, which are bare
-    («&nbsp;Contestation&nbsp;») — never ``phases.sous_phase_label``, which
-    renders « Libellé [CODE] » and would repeat the code the row already
-    carries. An unclassified row reads « Non renseignée », which is the
-    vocabulary's own name for that state, not an invention.
-    """
+    """Litigation phase code and bare label (uses ``PHASE_LABELS`` to avoid duplicating ``[CODE]``)."""
     phase = doc.get("phase", "") or ""
     sous_phase = doc.get("sous_phase", "") or ""
     return {
@@ -443,19 +282,7 @@ def _phase_pair(doc: dict) -> dict:
 
 
 def _stamps(doc: dict) -> dict:
-    """The stamps every row carries: when, and — since 2026-09-25 — by
-    which path, plus the concurrency token.
-
-    created_at/updated_at (PA-G05) are stored on every entity (Architecture
-    Rule 7) — the gap was emission-only. True instants → iso_mtl, nullable
-    for pre-Rule-7 legacy docs. Note updated_at is NOISY: DAV round-trips,
-    protocol-step syncs and bulk folder moves all re-stamp it without
-    content changing.
-
-    etag is the stored concurrency token ('' on a legacy doc that never had
-    one). created_via/updated_via/mcp_updated_at are what the models stamp
-    (models/provenance.py): '' / null on a document not written since
-    provenance existed — never a guess."""
+    """Created/updated timestamps (Montréal ISO-8601, nullable on legacy rows), provenance stamps, and ``etag``."""
     return {
         "created_at": iso_mtl(_as_utc(doc.get("created_at"))),
         "updated_at": iso_mtl(_as_utc(doc.get("updated_at"))),
@@ -467,12 +294,7 @@ def _stamps(doc: dict) -> dict:
 
 
 def _reminder_minutes(h: dict) -> Optional[int]:
-    """The stored reminder as an integer, ``None`` when unusable.
-
-    The web form and the connector store one of VALID_REMINDER_MINUTES, but
-    a phone VALARM may carry any duration (``vevent_to_hearing``), and a
-    legacy document may lack the key — in which case the VEVENT serializer
-    applies 1440, which is therefore what the phone shows."""
+    """Stored reminder minutes as int, or None (VALARM imports may store non-standard values)."""
     value = h.get("reminder_minutes", 1440)
     if isinstance(value, bool):
         return None
@@ -483,9 +305,7 @@ def _reminder_minutes(h: dict) -> Optional[int]:
 
 
 def _hearing_row(h: dict, *, pending: bool = False) -> dict:
-    """One calendar event. *pending* (the bookings "pending" mode of
-    list_hearings, lot 1b L7) adds the requester and the contact a
-    confirmation would link — never on an ordinary agenda row."""
+    """Serialize a calendar event (``pending`` adds Bookings requester/contact fields only in pending mode)."""
     all_day = bool(h.get("all_day"))
     start = _as_utc(h.get("start_datetime"))
     end = _as_utc(h.get("end_datetime"))
@@ -526,9 +346,7 @@ def _hearing_row(h: dict, *, pending: bool = False) -> dict:
 
 
 def _task_row(t: dict, *, today: Optional[date] = None) -> dict:
-    # A closed task is never overdue, whatever its due date says, and an
-    # undated one cannot be late. `today` is threaded from the handler so
-    # every row of one response shares a single clock read.
+    # Closed or undated tasks are never overdue; share single clock read across rows.
     status = t.get("status", "")
     is_overdue = status not in ("terminée", "annulée") and deadlines.is_past_due(
         t.get("due_date"), today=today or deadlines.today_mtl()
@@ -553,19 +371,7 @@ def _task_row(t: dict, *, today: Optional[date] = None) -> dict:
 
 
 def derive_step_status(stored: str, deadline, *, today: date) -> str:
-    """The step status a fresh read of the deadline implies.
-
-    The STORED status is a fossil: ``check_overdue_steps`` is its only writer
-    of ``en_retard``, it has no branch that ever CLEARS one, and it runs only
-    when a browser loads the protocol page. A step stamped by the pre-2026-07-30
-    wall-clock rule (which fired at 00:00 UTC — 20:00 the previous evening in
-    Montréal) therefore carries ``en_retard`` for ever, and no read handler may
-    repair it (writing from a read path is forbidden and pinned by a test).
-
-    So the connector derives instead. ``complété`` is authoritative and never
-    re-derived — completion is a fact, not a computation. Everything else
-    follows the deadline against the Montréal calendar day.
-    """
+    """Derive current step status against Montréal day (reads never write back ``en_retard``)."""
     if stored == "complété":
         return "complété"
     if deadlines.is_past_due(deadline, today=today):
@@ -584,9 +390,7 @@ def _step_row(
     deadline = _as_utc(s.get("deadline_date"))
     stored = s.get("status", "")
     status = derive_step_status(stored, deadline, today=today)
-    # Consistent BY CONSTRUCTION: both come from the same predicate, so the
-    # « status: en_retard + is_overdue: false » pair the audit found can no
-    # longer be emitted.
+    # Status and is_overdue share the same predicate so they cannot contradict.
     is_overdue = status == "en_retard"
     badge = protocol_model.resolve_step_actor_badge(s, dossier)
     return {
@@ -601,9 +405,7 @@ def _step_row(
         "status_differs": status != stored,
         "mandatory": bool(s.get("mandatory")),
         "deadline_locked": bool(s.get("deadline_locked")),
-        # The template offset the deadline was computed from (days after
-        # the protocol's start date) — a step that has one follows a new
-        # start date; null on a custom step, which never moves by itself.
+        # Template day offset relative to protocol start date (null for custom steps).
         "deadline_offset_days": s.get("deadline_offset_days"),
         "date_confirmed": bool(s.get("date_confirmed")),
         "completed_date": iso_mtl(_as_utc(s.get("completed_date"))),
@@ -614,18 +416,14 @@ def _step_row(
         "actor": str(s.get("actor") or ""),
         "actor_label": (badge or {}).get("label", ""),
         "key_milestone": str(s.get("key_milestone") or ""),
-        # Lot 1b (L6): the phase the step carries — the defaults a new
-        # time entry or task on the dossier is offered — read back, since
-        # update_protocol_step and add_protocol_step now write it.
+        # Step default phase/sous_phase.
         **_phase_pair(s),
         **_stamps(s),
     }
 
 
 def _dossier_row(d: dict) -> dict:
-    # WP13: the list-level status fixes the interrompue-vs-échue blindness
-    # (a past prescription_date used to be indistinguishable from a blown
-    # deadline without one get_dossier call per row).
+    # Surface derived prescription_status at list level to distinguish active vs expired deadlines.
     derived = dossier_model.derive_prescription(d)
     return {
         "id": d.get("id", ""),
@@ -649,24 +447,15 @@ def _dossier_row(d: dict) -> dict:
     }
 
 
-#: What a read refused over an unreadable amount says it could not do — and
-#: that it answers nothing rather than a row without its balance.
+#: Refusal emitted when a read hits an unreadable stored amount.
 _UNREADABLE_READ = (
     "son solde et son retard ne peuvent pas être lus, et rien n'est rendu")
-#: What ``update_invoice`` refused over one says — before any write.
+#: Refusal emitted when update_invoice hits an unreadable stored amount.
 _UNREADABLE_WRITE = "son solde ne peut pas être lu, et rien n'a été écrit"
 
 
 def _refuse_unreadable_amount(invoice: dict, consequence: str) -> None:
-    """Refuse BY NAME an invoice whose balance the model cannot read
-    (``invoice.unreadable_balance_field``, the strictest read of its stored
-    amounts): its number and the amount's French name, never the value
-    (2026-11-12). Every invoice payload of this module reads both amounts,
-    the balance and the lateness; ``int()``'s error quoted the stored value,
-    which the endpoint's catch-all logged in its traceback — and, after
-    ``update_invoice``'s commit, its answer failed on a write that had
-    landed. A read refuses its whole answer, never a row short of its
-    balance; ``update_invoice`` refuses before any write."""
+    """Refuse unreadable invoice balance by field name (never logs or raises raw cent values)."""
     field = invoice_model.unreadable_balance_field(invoice)
     if field is None:
         return
@@ -678,11 +467,7 @@ def _refuse_unreadable_amount(invoice: dict, consequence: str) -> None:
 
 
 def _invoice_balance(invoice: dict) -> int:
-    """``invoice.balance_of``, or :class:`UnreadableAmount` naming the field
-    it cannot read — never ``int()``'s error, which quotes the value. The
-    callers refuse an unreadable invoice by name first
-    (:func:`_refuse_unreadable_amount`, or the model's own refusal before a
-    commit); this keeps a traceback field-only if one ever slips through."""
+    """Read invoice balance via ``invoice.balance_of`` or raise :class:`UnreadableAmount` (field name only)."""
     field = invoice_model.unreadable_balance_field(invoice)
     if field is not None:
         raise UnreadableAmount(field)
@@ -690,27 +475,7 @@ def _invoice_balance(invoice: dict) -> int:
 
 
 def _invoice_row(inv: dict, *, today: date) -> dict:
-    """One invoice line. SHARED with get_billing_snapshot.outstanding_invoices
-    — one row shape must not drift between the register and the snapshot, so
-    every key added here appears in both.
-
-    The dossier/client labels are the SNAPSHOT taken at issuance, deliberately
-    not freshened: an invoice is an accounting artifact, and it must read as
-    what was actually sent to the client, not as the file's current title.
-
-    ``is_overdue`` / ``days_overdue`` (2026-11-11) are the MODEL's lateness
-    (``invoice.is_overdue``) on *today*, the caller's one Montréal day
-    (``deadlines.today_mtl``) — never a comparison of the raw due date here.
-
-    An invoice whose balance the model cannot read is REFUSED by name
-    (2026-11-12): the read answers nothing, rather than a raw failure whose
-    traceback quoted the stored value.
-
-    ``written_off`` (lot 3a) is what stands written off the invoice
-    (« radiation », taxes included — ``invoice.written_off_of``), the third
-    term of ``balance``; a malformed array of write-offs is one more thing
-    the refusal above names (``write_offs``).
-    """
+    """Serialize one invoice row (shared with ``get_billing_snapshot``); preserves issuance snapshots and model lateness."""
     _refuse_unreadable_amount(inv, _UNREADABLE_READ)
     row = {
         "id": inv.get("id", ""),
@@ -725,11 +490,7 @@ def _invoice_row(inv: dict, *, today: date) -> dict:
             inv.get("status", ""), inv.get("status", "")
         ),
         "paid_date": date_str(_as_utc(inv.get("paid_date"))),
-        # « recorded » only once the accounting module posted an amount
-        # (since 2026-08-17 it is the single writer). A balance
-        # equal to the total must never be read as « nothing was paid » when
-        # it means « nothing was RECORDED » — the distinction the payment
-        # field was added to make sayable.
+        # Null paid_cents means nothing recorded in accounting (distinct from 0 balance).
         "payment_basis": "recorded" if int(inv.get("amount_paid", 0)) else "none",
         "is_overdue": invoice_model.is_overdue(inv, today=today),
         "days_overdue": invoice_model.days_overdue(inv, today=today),
@@ -743,30 +504,16 @@ def _invoice_row(inv: dict, *, today: date) -> dict:
 
 
 def _prescription_row(d: dict, today: date) -> dict:
-    # WP13: the countdown runs on the EFFECTIVE date (a reconnaissance or
-    # suspension event may have pushed it later); the raw prescription_date
-    # stays emitted beside it as provenance. list_prescription_alerts
-    # attaches the derived pair; a row reaching this builder without them
-    # (unit tests, direct calls) falls back to the raw date.
+    # Countdown uses effective prescription date when available, falling back to raw date.
     effective = _as_utc(
         d.get("prescription_date_effective") or d.get("prescription_date")
     )
     days_remaining: Optional[int] = None
     last_action: Optional[str] = None
-    # last_action_day is INCLUSIVE (on-or-before): when the deadline already
-    # falls on a juridical day, last_action_date EQUALS the deadline and
-    # differs is False. The web dashboard only shows the date in the differs
-    # case; the MCP emits both plus the boolean so a client can do the same
-    # instead of reading the duplicate as a data bug (PA-D02).
+    # last_action_day is inclusive (equals deadline on juridical days); expose both + differs flag.
     last_action_differs = False
     if effective:
-        # Countdown against the user's (Montréal) calendar date — UTC
-        # "today" runs ahead of the user's evening by up to 5 hours. Floored
-        # at 0: an already-blown deadline reads 0, and prescription_status
-        # carries the distinction.
-        # CIVIL calendar for the countdown (a prescription date, art. 2879
-        # C.c.Q.); last_action_day is PROCEDURAL on purpose — the last day
-        # the demande can be FILED (art. 2892 C.c.Q., art. 82 C.p.c.).
+        # Countdown uses Montréal civil calendar (floored at 0); last_action_day is procedural.
         days_remaining = max(
             0,
             deadlines.days_until(
@@ -802,32 +549,7 @@ def get_agenda(args: dict) -> dict:
     # response can never straddle two calendar days.
     today = deadlines.today_mtl()
 
-    # The window covers whole CIVIL days, `from` through `to`. It opened at
-    # the instant `now` first (a 09:00 hearing vanished at 09:01), then at
-    # midnight Montréal — after the midnight-UTC start of every all-day
-    # hearing of the day, so the 07:00 briefing never listed TODAY's. The
-    # read now starts at the earlier of the day's two instants
-    # (hearing_model.civil_day_floor) and each row is judged by its civil
-    # day (occurrence_day: the UTC date for an all-day hearing, the Montréal
-    # date for a timed one) — which also drops the previous evening's timed
-    # hearings the widened read brings back, and an all-day hearing of the
-    # day after `to`.
-    #
-    # The LAST day is whole too (finitions, sync-5). The read used to stop
-    # at the instant `cutoff`, so the payload reported `to` = that day while
-    # dropping every timed hearing of it later than the current time of day
-    # (the 07:00 briefing lost a 09:30 hearing on `to`). It stops at
-    # civil_day_ceiling(window_to) — midnight Montréal after it, the month
-    # view's bound — and the occurrence_day filter keeps the rest honest.
-    # Tasks and steps carry DATE-ONLY deadlines (midnight UTC): bounded by
-    # the instant `cutoff`, the evening band (20:00-24:00 Montréal, already
-    # the next UTC day) let in a deadline of window_to + 1. They are bounded
-    # by the LAST instant of window_to's UTC calendar day — the day their
-    # rows report (date_str) —, so the three lists agree with the window the
-    # payload reports. Not its midnight: a task a jtx client gave a TIME
-    # (vtodo_to_task keeps a DATE-TIME DUE as is) is due later that same
-    # day, and a bound at midnight dropped it from the day it is listed
-    # under (review of the finitions).
+    # Cover whole Montréal civil days [from, to] (widened floor/ceiling + occurrence_day) and whole UTC deadline days for tasks/steps.
     window_to = cutoff.astimezone(MTL).date()
     raw_hearings = [
         h
@@ -850,9 +572,7 @@ def get_agenda(args: dict) -> dict:
     raw_tasks = task_model.list_urgent_tasks(deadline_bound, limit=50)
     raw_steps = protocol_model.list_urgent_steps(deadline_bound, limit=50)
 
-    # PA-D04: one batched join over every distinct dossier on the page so
-    # the briefing never cites a renumbered file or an inverted intitulé.
-    # Steps join through their parent protocol's dossier id.
+    # Batch-join live dossier labels (protocol steps join via parent protocol dossier_id).
     live = _live_dossiers(
         raw_hearings, raw_tasks,
         [{"dossier_id": s.get("_dossier_id", "")} for s in raw_steps],
@@ -870,13 +590,7 @@ def get_agenda(args: dict) -> dict:
             **_step_row(s, today, dossier=live.get(s.get("_dossier_id") or "")),
             "protocol_id": s.get("_protocol_id", ""),
             "protocol_title": s.get("_protocol_title", ""),
-            # The id, not just the number. A caller acting on a step — the
-            # briefing minting a follow-up task — needs the dossier_id every
-            # OTHER agenda row already carries (_hearing_row, _task_row,
-            # _prescription_row); without it a file NUMBER is all it has, and
-            # create_task refuses a number where it wants a UUID. It is in
-            # hand three lines below for the label join, so emitting it costs
-            # nothing and removes a per-candidate get_dossier call.
+            # Include dossier_id on step rows for downstream tool calls without extra get_dossier reads.
             "dossier_id": s.get("_dossier_id", ""),
             # The protocol doc's own snapshot is DOUBLY stale (copied from
             # the dossier at protocol creation) — prefer the live label.
@@ -900,8 +614,7 @@ def get_agenda(args: dict) -> dict:
         "unbilled_hours": unbilled.get("hours", 0.0),
     }
     _money(stats, "unbilled", unbilled.get("amount", 0))
-    # Same PA-G09 gap as the billing snapshot, fixed in the same commit —
-    # two contradictory firm-wide unbilled figures would be worse than one.
+    # Align unbilled totals semantics with get_billing_snapshot.
     _money(
         stats,
         "unbilled_expenses",
@@ -932,18 +645,12 @@ def list_dossiers(args: dict) -> dict:
     query = (args.get("query") or "").strip().lower()
     limit = _limit_arg(args, 20)
 
-    # G07: the model cursor was already in hand and thrown away. The
-    # request's `cursor` resumes the server scan; the emitted next_cursor
-    # is minted from the LAST ROW WE RETURN, so nothing between `limit` and
-    # the 200-doc fetch window is ever skipped — a continuation re-scans
-    # (over-fetches, never loses) the remainder of the window.
+    # Mint next_cursor from last returned row so 200-doc window remainders are never skipped.
     rows, window_cursor = dossier_model.list_dossiers_page(
         status_filter=status, limit=_FETCH_CAP, cursor=args.get("cursor")
     )
     if query:
-        # The sommaire is where the SUBSTANCE lives (« litige successoral »,
-        # party circumstances…) — matching only labels made every
-        # subject-matter search fail (§7 Q6 of the MCP audit).
+        # Include sommaire in search text so subject-matter queries match.
         rows = [
             d
             for d in rows
@@ -984,14 +691,7 @@ def get_dossier(args: dict) -> dict:
         )
 
     if file_number:
-        # A keyed query, not a scan of the 200 most recently OPENED dossiers:
-        # the oldest files in the base — a historical import's, by
-        # construction — sat outside that window and read as « absent ».
-        # This branch also fails CLOSED where the dossier_id branch below
-        # swallows a read error into found: false. The asymmetry is
-        # deliberate: « is there already a dossier numbered X? » is the
-        # question asked right before creating one, and a false « no » there
-        # mints a duplicate nothing can delete.
+        # Keyed query avoids 200-doc open window limit and fails closed so callers do not duplicate dossiers.
         d = dossier_model.get_dossier_by_file_number(file_number)
     else:
         d = dossier_model.get_dossier(dossier_id)
@@ -1017,30 +717,17 @@ def get_dossier(args: dict) -> dict:
             "palais_de_justice": d.get("palais_de_justice", ""),
             "district_judiciaire": d.get("district_judiciaire", ""),
             "is_administrative_tribunal": bool(d.get("is_administrative_tribunal")),
-            # Forum: "judiciaire" (a Québec judicial court, file number
-            # parsed), "administratif"/"federal" (body named in `tribunal`,
-            # file number unparsed), or "prejudiciaire" (nothing filed —
-            # court_file_number reads « Préjudiciaire »). Legacy "autre" is
-            # migrated on read by the model.
+            # Forum metadata (legacy « autre » migrated on read).
             "forum_type": d.get("forum_type", "judiciaire"),
             "mandate_type": d.get("mandate_type", ""),
             "fee_type": d.get("fee_type", ""),
             "fee_notes": d.get("fee_notes", ""),
             "closed_date": date_str(_as_utc(d.get("closed_date"))),
-            # Recours & prescription. prescription_date (= "date pour agir") is
-            # already in the base row; these are its source fields. domaine /
-            # domaine_label are on the base row too.
+            # Recourse & prescription source fields.
             "action": d.get("action", ""),
             "action_label": taxonomie.action_label(d.get("action", "")),
             "action_precision": d.get("action_precision", ""),
-            # The taxonomy's own guidance for this action. delai is the
-            # SUGGESTED delay verbatim, never a computed one; delai_types
-            # lists its legal nature(s) as tokens of the closed § 4
-            # vocabulary (PE/PA/D/DR/A/R/N/I/S/V/F), delai_types_label the
-            # joined French rendering, a_valider a qualification still to be
-            # confirmed at the sources, and avis the structured prior-notice
-            # obligations. ref_delai cites the source of the DELAY,
-            # ref_fondement the seat of the right of action.
+            # Verbatim taxonomy guidance (indicative delay, legal nature tokens, prior-notice rules, citations).
             "delai": action_obj.delai if action_obj else "",
             "delai_types": list(action_obj.delai_types) if action_obj else [],
             "delai_types_label": taxonomie.delai_types_label(
@@ -1067,15 +754,9 @@ def get_dossier(args: dict) -> dict:
             # Confirmed avis préalable date — manual, optional; date-only
             # (midnight UTC), so date_str, never iso_mtl.
             "date_avis": date_str(_as_utc(d.get("date_avis"))),
-            # Acte interruptif posé (art. 2892 C.c.Q.). Renseignée, elle
-            # retire aussi le dossier des prescription_alerts de get_agenda —
-            # sans quoi l'assistant continuerait d'avertir d'un délai qui ne
-            # court plus. Date seule : date_str, jamais iso_mtl.
+            # Interruptive act date (art. 2892 C.c.Q.); date-only UTC midnight, suppresses prescription alert when set.
             "prise_action_date": date_str(_as_utc(d.get("prise_action_date"))),
-            # WP13: the event register + its derived projection. The RAW
-            # prescription_date (base row) is never recomputed — provenance;
-            # prescription_status/date_effective already computed by
-            # _dossier_row via the one derivation seam.
+            # Prescription event register; raw prescription_date stays untouched beside derived fields.
             "prescription_events": [
                 {
                     "id": ev.get("id", ""),
@@ -1092,10 +773,7 @@ def get_dossier(args: dict) -> dict:
                 if isinstance(ev, dict)
             ],
             "prescription_notes": d.get("prescription_notes", ""),
-            # WP14: service of process, one entry PER PARTY (arts. 145/147
-            # delays run per party). superseded_by handles the second-PV
-            # case — the OPERATIVE service is the one no sibling
-            # supersedes. Réponse-deadline derivation is a later phase.
+            # Service-of-process register per party (arts. 145/147 C.p.c.); superseded_by chains corrected PVs.
             "significations": [
                 {
                     "id": sig.get("id", ""),
@@ -1113,8 +791,6 @@ def get_dossier(args: dict) -> dict:
                 for sig in (d.get("significations") or [])
                 if isinstance(sig, dict)
             ],
-            # get_dossier bypassed _stamps until 2026-09-25, so the record
-            # update_dossier edits carried no etag and no provenance.
             **_stamps(d),
             "conflict_check": d.get("conflict_check", kyc.NON_VERIFIE),
             "conflict_check_presumed": kyc.is_presumed(d, kyc.FIELD_CONFLICT),
@@ -1175,10 +851,7 @@ def get_dossier(args: dict) -> dict:
         invoice_out, "total_outstanding", invoice_summary.get("total_outstanding", 0)
     )
 
-    # Both summaries take the Montréal day so their overdue counts agree
-    # with the derived rows this connector emits elsewhere. Their DEFAULTS
-    # (omitted argument) are the historical rules, which is what keeps the
-    # web dashboard byte-identical.
+    # Thread Montréal today so derived overdue counts match agenda rows.
     today = deadlines.today_mtl()
     return {
         "found": True,
@@ -1223,9 +896,7 @@ def list_tasks(args: dict) -> dict:
 
 # ── 5. list_hearings ────────────────────────────────────────────────────
 
-# The arguments of the DATE-WINDOW mode, which the two selection modes
-# (serie_id, bookings) refuse rather than silently ignore — a caller that
-# sends both is told which one applies.
+# Date-window arguments (rejected in serie and bookings modes).
 _HEARING_WINDOW_ARGS = ("date_from", "date_to", "dossier_id")
 
 
@@ -1236,11 +907,7 @@ def _hearing_key(h: dict) -> tuple:
 
 
 def _hearing_selection(args: dict) -> tuple[list[dict], str]:
-    """The rows of the serie / bookings modes, and the mode's name.
-
-    Both are STRICT reads: a failure is a refusal, never an empty list —
-    « aucune demande en attente » or « cette série est vide » over a
-    Firestore outage would be a false statement a caller acts on."""
+    """Strict read for ``serie``/``bookings`` modes (errors propagate so outages never appear empty)."""
     if "bookings" in args and "serie_id" in args:
         raise ToolArgumentError(
             "`bookings` et `serie_id` s'excluent : un seul mode par appel."
@@ -1321,23 +988,13 @@ def list_hearings(args: dict) -> dict:
     if (date_to - date_from).days > 366:
         raise ToolArgumentError("The date span must be at most 366 days")
 
-    # Fetch a widened UTC window, then filter per-hearing: all-day events
-    # live at midnight UTC (a UTC calendar date), while timed hearings are
-    # true instants the user reads in Montreal time — a 22h00 hearing on
-    # date_to is stored past midnight UTC and must not fall off the edge.
-    # +30h covers Montreal's worst-case UTC offset (EST, UTC-5).
+    # Fetch widened UTC window (+30h) then filter by occurrence_day so late-evening Montréal events stay included.
     start_dt = datetime.combine(date_from, dtime.min, tzinfo=timezone.utc)
     end_dt = datetime.combine(date_to, dtime.min, tzinfo=timezone.utc) + timedelta(
         hours=30
     )
 
-    # Cursor without an index. `hearings` carries ZERO composite indexes, so
-    # there is no server-side (start_datetime, id) ordering to resume from.
-    # Instead the cursor RAISES THE LOWER BOUND on start_datetime — a range
-    # filter on the very field the query already orders by, which the
-    # automatic single-field index serves — and the exact position inside
-    # that instant's tie group is then resolved in Python. Re-reading one
-    # tie group per page is the whole cost.
+    # Paging shifts start_datetime lower bound on single-field index and filters tie group in Python.
     resume = decode_cursor(args.get("cursor"))
     resume_key: Optional[tuple] = None
     if resume and len(resume) == 2 and isinstance(resume[0], datetime):
@@ -1388,15 +1045,7 @@ def list_hearings(args: dict) -> dict:
 
 
 def _resolve_scope(args: dict, *, default: str, allowed: tuple) -> str:
-    """Resolve and VALIDATE the search scope; refuse every contradiction.
-
-    ``dossier`` is implicit as soon as ``dossier_id`` is present, so the
-    common call needs no scope at all and the historical behaviour is the
-    default. Every incoherent combination is refused loudly rather than
-    resolved by precedence: silently preferring one of two contradictory
-    arguments is how a caller ends up believing it searched the whole firm
-    when it searched one file (the defect this lot exists to remove).
-    """
+    """Resolve and validate search scope (``dossier`` implicit when ``dossier_id`` is given; contradictions refuse)."""
     scope = args.get("scope")
     dossier_id = (args.get("dossier_id") or "").strip()
 
@@ -1440,12 +1089,7 @@ def _resolve_scope(args: dict, *, default: str, allowed: tuple) -> str:
             "`cursor` is only available with `scope=\"cabinet\"`; the other "
             "scopes page with `offset`."
         )
-    # The mirror image, and the one that actually bites: cabinet scope pages
-    # by cursor, so an `offset` here would be accepted, validated, and then
-    # silently dropped — every page identical to the first. A caller keeping
-    # its offset habit would walk the firm, see the same rows, and conclude
-    # the corpus is that small: the very failure this lot exists to remove.
-    # Truthiness, so offset: 0 stays a harmless no-op.
+    # Reject offset in cabinet cursor mode (offset: 0 is harmless truthy no-op).
     if args.get("offset") and scope == "cabinet":
         raise ToolArgumentError(
             "`offset` does not page `scope=\"cabinet\"` — follow "
@@ -1460,19 +1104,7 @@ def _resolve_scope(args: dict, *, default: str, allowed: tuple) -> str:
 
 
 def _dossier_status_filter(args: dict) -> Optional[set]:
-    """Ids of the dossiers matching `dossier_status`, or None for no filter.
-
-    ONE query — a single-field equality, served by the automatic index, so
-    no composite index is introduced. Deliberately NOT the paged variant:
-    that reads one page (200) and hands back a cursor, and discarding it
-    would silently drop every row filed past the 200th matching dossier
-    while `truncated` still read false. The id set is one string per
-    dossier; completeness costs nothing worth saving here.
-
-    The set can also come back empty because the READ FAILED — the model
-    swallows a Firestore error into ``[]`` — which is why callers publish
-    the match count rather than letting a zero-row answer pass for fact.
-    """
+    """Single-equality query for matching dossier IDs; callers publish match count because model fails open to ``[]``."""
     wanted = args.get("dossier_status")
     if not wanted:
         return None
@@ -1485,17 +1117,7 @@ def _dossier_status_filter(args: dict) -> Optional[set]:
 def _cabinet_page(
     rows: list[dict], args: dict, limit: int, key=None
 ) -> tuple[list[dict], Optional[str], bool]:
-    """Page a cabinet-wide result set by KEYSET on (created_at, id).
-
-    Cabinet scope is a NEW mode, so it gets a sound ordering rather than
-    inheriting the model's (pinned first, created_at DESC): `pinned` is a
-    one-click toggle, and a mutable component in a cursor key can move a row
-    across the page boundary. `created_at` and `id` are never rewritten.
-
-    The other scopes keep the model's ordering and their `offset` paging
-    UNCHANGED — the two scheduled jobs read those, and a reordered page is a
-    behaviour change however harmless it looks.
-    """
+    """Keyset-page cabinet-wide results on immutable ``(created_at, id)`` (keeps offset scopes unchanged)."""
     def _default_key(row: dict) -> tuple:
         return (_as_utc(row.get("created_at")) or _UTC_MIN,
                 str(row.get("id") or ""))
@@ -1508,20 +1130,14 @@ def _cabinet_page(
         try:
             ordered = [r for r in ordered if tuple(_key(r)) < cut]
         except TypeError:
-            # A foreign cursor (another tool's key types) must degrade to
-            # page 1 — the documented contract — never crash and never
-            # position the reader somewhere arbitrary.
+            # Foreign cursors degrade cleanly to page 1.
             pass
     page = ordered[:limit]
     truncated = len(ordered) > limit
     next_cursor = None
     if truncated and page:
         when, ident = _key(page[-1])
-        # Mint it even when `when` is the _UTC_MIN floor (a legacy row with
-        # no created_at): datetime.min round-trips through the codec, and
-        # `id` already orders the undated block, so the resume lands inside
-        # it. Refusing to mint here stranded the whole tail behind
-        # truncated: true with no handle to reach it.
+        # Allow _UTC_MIN floor in cursors so undated legacy blocks remain resumable.
         if ident:
             next_cursor = encode_cursor([when, ident])
     return page, next_cursor, truncated
@@ -1536,27 +1152,17 @@ def list_notes(args: dict) -> dict:
     )
     matched_dossiers: Optional[int] = None
     dossier_id = args.get("dossier_id")
-    # category + query are pure model passthrough (models/note.py already
-    # filters both, Python-side over its fetch — PA-G08); the enum at the
-    # schema gate matters, because the model silently NO-OPS on an unknown
-    # category value instead of erroring.
+    # Model ignores unknown categories silently, so schema enum guards category.
     category = args.get("category")
     search = args.get("query")
-    # include_analyse=True: the MCP read paths EXPOSE the « Théorie de la
-    # cause » note (written only through edit_analyse since lot 1b —
-    # append_to_note and update_note refuse it). The model's default would
-    # silently hide it from Claude.
+    # Expose « Théorie de la cause » (edited via edit_analyse) on MCP reads.
     if scope == "dossier":
         notes = note_model.list_notes(
             dossier_id=dossier_id, category=category, search=search,
             include_analyse=True,
         )
     else:
-        # The model has no "no dossier" query, so BOTH remaining scopes read
-        # the same firm-wide set and differ only in the Python filter after
-        # it — « général » keeps the notes attached to nothing, « cabinet »
-        # keeps them all. The read cost was already being paid on the
-        # général path; cabinet simply stops throwing the rest away.
+        # Both firm-wide scopes read the same set and filter post-read in Python.
         notes = note_model.list_notes(
             category=category, search=search, include_analyse=True
         )
@@ -1573,9 +1179,7 @@ def list_notes(args: dict) -> dict:
         want = bool(args["pinned"])
         notes = [n for n in notes if bool(n.get("pinned")) == want]
     if args.get("date_from") or args.get("date_to"):
-        # created_at is a true instant; the argument is a Montréal calendar
-        # date — compare in MTL (the list_hearings boundary precedent),
-        # never date_str/UTC, or an evening note lands on the wrong day.
+        # Compare created_at instant against Montréal calendar date.
         lo = (
             _parse_iso_date(args["date_from"], "date_from")
             if args.get("date_from") else None
@@ -1604,10 +1208,7 @@ def list_notes(args: dict) -> dict:
         # jobs already read.
         page, truncated, next_offset = _offset_page(notes, args, limit)
 
-    # PA: the row carried NONE of the three dossier fields, so a note found
-    # firm-wide could not be attributed to a file without one get_note call
-    # each. Added in EVERY scope (the gap was never scope-specific), and
-    # freshened from the live dossier the way get_note already does.
+    # Always populate and freshen dossier labels across all scopes.
     page = _freshen_dossier_labels(page, _live_dossiers(page))
     items = [
         {
@@ -1627,11 +1228,7 @@ def list_notes(args: dict) -> dict:
     payload = _list_payload(items, truncated)
     payload["scope"] = scope
     payload["next_cursor"] = next_cursor
-    # How many dossiers the dossier_status filter matched (null when no
-    # filter was asked for). Zero rows with zero matched dossiers is a
-    # filter that selected nothing — or a swallowed read error; either way
-    # the caller can see WHY the answer is empty instead of reading it as
-    # « the firm holds no such note ».
+    # Expose matched_dossier_count when filtered by dossier_status so empty/failed reads stay explicit.
     payload["dossier_status_matched"] = matched_dossiers
     if next_offset is not None:
         payload["next_offset"] = next_offset
@@ -1644,8 +1241,7 @@ def get_note(args: dict) -> dict:
     note = note_model.get_note(args["note_id"])
     if note is None:
         return {"found": False, "note_id": args["note_id"]}
-    # PA-D04: freshen the stale creation-time dossier labels (one keyed
-    # read; the stored snapshot survives a failed lookup).
+    # Freshen creation-time dossier labels best-effort.
     (note,) = _freshen_dossier_labels([note], _live_dossiers([note]))
     return {
         "found": True,
@@ -1659,9 +1255,7 @@ def get_note(args: dict) -> dict:
             "category": note.get("category", ""),
             "pinned": bool(note.get("pinned")),
             "is_analyse": bool(note.get("is_analyse")),
-            # The théorie's zones, so an edit_analyse operation can be aimed
-            # without re-parsing the Markdown by eye; null for an ordinary
-            # note (always emitted — the key is required).
+            # Analyse zone positions for edit_analyse targeting (null for ordinary notes).
             "structure": (
                 _analyse_structure(note.get("content", "") or "", headings=True)
                 if note.get("is_analyse") else None
@@ -1673,11 +1267,7 @@ def get_note(args: dict) -> dict:
 
 @functools.lru_cache(maxsize=1)
 def _seed_bodies() -> dict:
-    """zone key → the stripped body the seeded théorie carries there.
-
-    Parsed ONCE from ``models/note.ANALYSE_SEED`` — the text the note is
-    created with — so « is_seed » compares against the real template,
-    never a copy of it."""
+    """Zone key to stripped seed body parsed from ``models/note.ANALYSE_SEED``."""
     seed = note_model.ANALYSE_SEED
     parsed = analyse_blocs.parse(seed)
     bodies = {analyse_blocs.ENTETE: parsed.entete.body(seed).strip()}
@@ -1687,11 +1277,7 @@ def _seed_bodies() -> dict:
 
 
 def _analyse_structure(content: str, *, headings: bool) -> dict:
-    """Where the théorie's zones stand (``utils/analyse_blocs.parse``).
-
-    *headings* only on the READ path (get_note): a write result carries
-    letters, sizes and flags, never the note's text — it is stored 24 h
-    in mcp_idempotency."""
+    """Analyse zone structure; *headings* emitted on reads only (never cached in write idempotency)."""
     parsed = analyse_blocs.parse(content)
     seed = _seed_bodies()
 
@@ -1721,13 +1307,7 @@ def _analyse_structure(content: str, *, headings: bool) -> dict:
 
 
 def _analyse_note_ref(dossier_id: str) -> tuple[Optional[str], str]:
-    """``(analyse_note_id, state)`` for get_dossier — STRICT lookup.
-
-    Through ``find_analyse_note_strict``, never the fail-open display
-    helper: a swallowed read error must read « unreadable », not
-    « absent » — a caller told « absent » would call edit_analyse to create
-    one, and the model refuses that too, but a report saying the analysis
-    does not exist would still be false."""
+    """Strict lookup of dossier analyse note (``find_analyse_note_strict``) so outages read unreadable, never absent."""
     try:
         note = note_model.find_analyse_note_strict(dossier_id)
     except note_model.AnalyseDuplicateError:
@@ -1748,14 +1328,7 @@ FOLDER_READ_ERROR = (
 
 
 def _folder_walk(folders: list[dict]) -> list[tuple[dict, str]]:
-    """``(folder, « Parent / Enfant »)`` depth-first by name, over ONE read.
-
-    Never per-row breadcrumb walks: get_folder_breadcrumb costs one doc
-    read per ancestor (≤5), which per row would turn a 25-row listing into
-    ~100 reads. The tree is built from the dossier's flat folder list (a
-    single dossier_id== query). A folder in a parent cycle (never created
-    by the application — move_folder refuses one) is reachable from no root:
-    it follows the walk with an empty path rather than vanishing."""
+    """Depth-first folder tree built from one ``dossier_id`` read (handles cycles without vanishing)."""
     out: list[tuple[dict, str]] = []
     seen: set[str] = set()
 
@@ -1778,10 +1351,7 @@ def _folder_paths(folders: list[dict]) -> dict[str, str]:
 
 
 def _folder_tree_rows(folders: list[dict], roles: dict[str, str]) -> list[dict]:
-    """The dossier's folders as ``include_folders`` returns them — ids,
-    names, the stored parent, the resolved path, the SYSTEM role and the
-    etag the folder edits will expect. Nothing else: no counts (they would
-    cost the documents read the row listing already filtered)."""
+    """Folder tree payload for ``include_folders`` (metadata, resolved path, role, etag)."""
     return [
         {
             "id": f.get("id", ""),
@@ -1807,19 +1377,7 @@ def _document_folder_role(doc: dict, roles: Optional[dict[str, str]]) -> Optiona
 
 
 def _analyse_apercu(doc: dict) -> dict:
-    """L'état d'analyse d'un document, pour une LIGNE de liste.
-
-    Étroit à dessein : de quoi décider s'il reste du travail, pas de quoi
-    dispenser d'ouvrir le document. Le résumé, l'extrait et les motifs
-    restent hors de l'index — les recopier par ligne ferait d'une liste de
-    cinquante documents une charge que le plafond ne tiendrait pas, et
-    l'appelant a `get_document_text` pour le fond.
-
-    `analysee` est le prédicat que le modèle lit : « ce document a-t-il
-    déjà été qualifié ? ». `category_presumee` porte la mention que
-    l'écran affiche, pour que le connecteur ne présente jamais une
-    supposition avec l'autorité d'une détermination.
-    """
+    """Compact document-analysis summary for list rows (omits full summary/excerpts; preserves presumed flag)."""
     a = doc.get("analyse") or {}
     sous_nature = str(a.get("sous_nature") or "")
     return {
@@ -1831,23 +1389,16 @@ def _analyse_apercu(doc: dict) -> dict:
         "privileges": list(a.get("privileges") or []),
         "analyse_confirmee": bool(a.get("confirme")),
         "divergence_protection": bool(a.get("divergence_protection")),
-        # D25 : la catégorie stockée — celle du juriste, qu'une analyse
-        # garde — diffère de celle que la sous-nature dérive
-        # (`nature_detectee`). Lue sur l'état COURANT, par la même règle que
-        # la fiche du document.
+        # Compare against live stored lawyer category using document fiche rules.
         "divergence_categorie": bool(
             document_model.analysis_category_divergence(doc)),
-        # « analyse » ou « mcp » = présumée (D15 : une catégorie que Claude
-        # a posée reste présumée jusqu'au « Confirmer » du juriste, comme
-        # celle d'une analyse) ; absente ou « juriste » = déterminée.
+        # « analyse » or « mcp » categories remain presumed until confirmed in UI.
         "category_presumee": _category_source(doc) in ("analyse", "mcp"),
     }
 
 
 def _category_source(doc: dict) -> str:
-    """Who posed the document's category — « juriste » for a legacy
-    document (and for any value the model never writes), so the enum of
-    the output schema is always honoured."""
+    """Category provenance normalized for schema compatibility (legacy entries default to « juriste »)."""
     source = str(doc.get("category_source") or "juriste")
     return source if source in ("analyse", "mcp") else "juriste"
 
@@ -1857,11 +1408,7 @@ def list_documents(args: dict) -> dict:
     # Every document belongs to a dossier, so there is no « général » scope
     # here — only one file or the whole firm.
     scope = _resolve_scope(args, default="dossier", allowed=("dossier", "cabinet"))
-    # The schema no longer marks dossier_id required (relaxing `required` is
-    # additive on the wire), but _resolve_scope above still demands it
-    # outside cabinet scope — so an omitted dossier_id stays a loud refusal
-    # instead of silently becoming a firm-wide scan. Re-checking it here
-    # would be dead code: the scope resolver has already raised.
+    # _resolve_scope enforces dossier_id outside cabinet scope.
     dossier_id = (args.get("dossier_id") or "").strip()
     include_folders = bool(args.get("include_folders"))
     if include_folders and scope == "cabinet":
@@ -1871,9 +1418,7 @@ def list_documents(args: dict) -> dict:
             "dossier_id."
         )
     if include_folders and dossier_model.get_dossier(dossier_id) is None:
-        # A mistyped id has no folder either: answered unresolved, the tree
-        # would read « this dossier has no folder » — the one statement
-        # include_folders promises never to make without knowing.
+        # Verify dossier exists before returning folders so missing dossier never renders empty tree.
         raise ToolArgumentError(
             "`dossier_id` : aucun dossier lisible ne porte cet identifiant — "
             "prenez-le dans list_dossiers (ou réessayez : une lecture a pu "
@@ -1892,16 +1437,11 @@ def list_documents(args: dict) -> dict:
         kwargs["folder_id"] = folder_id
     docs = document_model.list_documents(**kwargs)
     if folder_id and args.get("query"):
-        # The model skips the folder filter when a search term is present
-        # (search spans all folders) — re-apply it so folder_path stays
-        # truthful.
+        # Re-apply folder_id filter in Python because model search skips it.
         docs = [d for d in docs if d.get("folder_id") == folder_id]
 
     if args.get("date_from") or args.get("date_to"):
-        # Filter on the document's EFFECTIVE date: its own document_date
-        # (date-only midnight UTC) when set, else the upload instant's
-        # Montréal calendar date — so legacy docs without the new field
-        # stay findable by period.
+        # Filter by document_date (UTC date-only) with fallback to created_at Montréal date.
         lo = (
             _parse_iso_date(args["date_from"], "date_from")
             if args.get("date_from") else None
@@ -1933,15 +1473,7 @@ def list_documents(args: dict) -> dict:
             matched_dossiers = len(keep)
             docs = [d for d in docs if d.get("dossier_id") in keep]
 
-    # The dossier's folders: ONE query — resolving them firm-wide would be a
-    # query per row, so in cabinet scope folder_path is "" (the key stays
-    # required; the description says so) and a filed document's
-    # folder_system_role is null (not resolved). The read FAILS CLOSED
-    # (list_dossier_folders propagates): with include_folders an outage is
-    # refused — never an empty tree — and without it the rows degrade to
-    # the old "" paths and a null role, never to « ordinary folder ».
-    # (get_folder_tree, the reader this used, fails open to [] and made an
-    # unreadable store indistinguishable from a dossier without folders.)
+    # Read dossier folders strictly in one query (cabinet scope leaves folder_path "" and role None).
     folders: Optional[list[dict]] = None
     if scope != "cabinet":
         try:
@@ -1971,11 +1503,9 @@ def list_documents(args: dict) -> dict:
                 "dossier_title": doc.get("dossier_title", ""),
                 "display_name": doc.get("display_name", ""),
                 "category": doc.get("category", ""),
-                # Who posed the category — the edit tools' D15 « présumée »
-                # rule, readable before any edit is attempted.
+                # Category provenance (« analyse »/« mcp » stay presumed until confirmed).
                 "category_source": _category_source(doc),
-                # D18: true = the lawyer chose or confirmed it — the one
-                # category update_document never replaces.
+                # True when lawyer-chosen or confirmed (update_document never overwrites).
                 "category_set_by_lawyer": document_model.category_set_by_lawyer(doc),
                 "file_type": doc.get("file_type", ""),
                 "file_size": size,
@@ -1985,26 +1515,15 @@ def list_documents(args: dict) -> dict:
                 # Resolved per row from the one-query map — "" = dossier
                 # root (folder_id null) or a dangling folder reference.
                 "folder_path": paths.get(doc.get("folder_id") or "", ""),
-                # « projets » / « portail » = a SYSTEM folder (renaming or
-                # moving it is refused); "" = ordinary or root; None = not
-                # resolved (cabinet scope, or the folders were unreadable).
+                # System folders (« projets », « portail ») cannot be renamed/moved; None when unresolved.
                 "folder_system_role": _document_folder_role(doc, roles),
                 "document_date": date_str(_as_utc(doc.get("document_date"))),
-                # Les DEUX textes du document. `description` était un
-                # troisième champ qui recopiait le résumé; il a été retiré
-                # le 2026-08-31. `notes_internes` est le texte du juriste —
-                # il paraît ici parce que c'est SON système, et qu'une note
-                # « pièce D-4, à coter » est précisément ce qu'un appelant
-                # doit voir avant de proposer un classement.
+                # Expose resume and notes_internes (concise listing metadata).
                 "resume": str((doc.get("analyse") or {}).get("resume") or ""),
                 "notes_internes": doc.get("notes_internes", ""),
                 "genere_depuis": doc.get("genere_depuis", ""),
                 "tags": doc.get("tags", []),
-                # L'état de l'analyse — sans quoi un appelant ne peut pas
-                # savoir ce qui a DÉJÀ été qualifié, et refait le travail à
-                # chaque reprise (le défaut qui a tué le premier lot réel).
-                # Une liste blanche étroite : le résumé, les motifs et
-                # l'extrait vivent dans le document, pas dans un index.
+                # Include analysis status so callers see what is already qualified.
                 **_analyse_apercu(doc),
                 **_stamps(doc),
             }
@@ -2028,29 +1547,14 @@ def list_documents(args: dict) -> dict:
 
 # ── 8b. list_templates ──────────────────────────────────────────────────
 
-# The arguments of each mode — the other mode's are REFUSED, never ignored:
-# a kind filter silently dropped on a detail call (or a dossier_id on a
-# list) would answer a question the caller did not ask.
+# Reject arguments belonging to the other mode rather than ignoring them.
 _TEMPLATE_LIST_ARGS = ("kind", "category", "query", "offset", "limit")
 _TEMPLATE_DETAIL_ARGS = ("dossier_id", "client_id", "adverse_id", "destinataire_id")
 # Versions shown in detail mode, newest first (versions_truncated says more).
 _TEMPLATE_VERSIONS_SHOWN = 20
 TEMPLATE_READ_ERROR = "Lecture des gabarits impossible — réessayez dans un moment."
 _SLOT_ENTRIES_FR = {"client_id": "clients", "adverse_id": "parties adverses"}
-# The namespaces a SPECIAL kind's own flow fills: utils/note_docx for
-# « note » (note.*), utils/invoice_docx for « note_honoraires » (facture.*,
-# and the h./d./p. fields of its repeated rows — p. since 2026-11-08, the
-# payments) and for « note_credit » (nc.* and a few facture.* fields, lot
-# 3d). The gabarit classifier knows none of them and files them under
-# passthrough — reported as « blocs to write » they would send a caller
-# composing the invoice total by hand. One table since lot 3d, in the field
-# catalogue's module (utils/template_fields.FLOW_PREFIXES / is_flow_field),
-# which the gabarit page reads too; tests/test_mcp_template_reads.py pins it
-# against the builders.
-# Each flow runs on BOTH surfaces — the application's button and the
-# connector's create_document (lot 2A: source « markdown »; lot 3b: source
-# « invoice_note ») — so neither is named alone. The credit note (lot 3d)
-# has the application's button alone: no tool generates it.
+# Special-kind flow placeholders come from utils/template_fields.FLOW_PREFIXES / is_flow_field.
 _FLOW_SOURCES_FR = {
     "note": (
         "une note — « Imprimer (Word) » dans l'application, ou "
@@ -2075,15 +1579,7 @@ _FLOW_SOURCES_FR = {
         "les champs facture.* de sa facture, le destinataire de son client"
     ),
 }
-# The party slots each SPECIAL kind's own flow fills — and no other:
-# utils/invoice_docx.build_invoice_context passes the invoice's dossier and
-# its client as the DESTINATAIRE, with client=None and adverse=None;
-# utils/note_docx.build_note_context passes the note's dossier alone. A
-# preview on the gabarit resolution (first client by default) would report
-# client.* « resolved » where the flow prints « [CHAMP MANQUANT : …] », and
-# destinataire.* missing where the invoice fills it. Pinned against both
-# builders by tests/test_mcp_template_reads.py. The credit note (lot 3d)
-# reads the invoice's dossier and client as the note d'honoraires does.
+# Special kinds only fill flow-specific party slots (destinataire for invoices; dossier only for notes).
 _FLOW_SLOTS = {
     "note": ("dossier",),
     "note_honoraires": ("dossier", "destinataire"),
@@ -2096,9 +1592,7 @@ _FLOW_ORIGIN_FR = {"note": "la note imprimée", "note_honoraires": "la facture",
 _SLOT_ARGS = (("client_id", "client"), ("adverse_id", "adverse"),
               ("destinataire_id", "destinataire"))
 
-# True when the special kind's own flow fills a name (case-insensitive, as
-# that flow matches — note_docx lowers its lookups): one rule, the
-# catalogue's.
+# Case-insensitive match against special-kind flow namespaces.
 _is_flow_field = is_flow_field
 
 
@@ -2109,9 +1603,7 @@ def _template_placeholders(template: dict) -> list[str]:
 
 
 def _template_row(template: dict) -> dict:
-    """One gabarit, as both modes show it — see output_schemas
-    ``_template_summary``: metadata and counts, NEVER the filename, the
-    original filename (a client's name may be in it) or the storage path."""
+    """Template summary row (metadata and counts only; omits filenames and storage paths)."""
     names = _template_placeholders(template)
     classification = classify_placeholders(names)
     kind = template.get("kind") or "gabarit"
@@ -2140,12 +1632,7 @@ def _template_row(template: dict) -> dict:
 def _gabarit_refusal(
     exc: "gabarit_service.GenerationRefused", *, dossier_id: str,
 ) -> ToolArgumentError:
-    """A slot resolution refused by the service, in the CONNECTOR's words.
-
-    The service's messages are the popup's (« rouvrez la fenêtre ») — the
-    connector has no window, so it phrases its own from the stable
-    ``reason`` and ``field``, naming the tool that gives the right id. Never
-    a value: the ids themselves are not echoed either."""
+    """Translate UI slot-resolution errors into headless French connector refusals."""
     field, reason = exc.field, exc.reason
     if reason == "dossier_not_found":
         return ToolArgumentError(
@@ -2185,9 +1672,7 @@ def _version_row(entry: dict, current: int) -> dict:
     return {
         "version": version,
         "current": version == current,
-        # A version entry's created_at/_via are its INSTALLATION: write-once
-        # records, never edited — named for what they are, so no reader
-        # mistakes them for an editable record's stamps.
+        # Version stamps reflect write-once installation metadata.
         "installed_at": iso_mtl(_as_utc(entry.get("created_at"))),
         "installed_via": str(entry.get("created_via") or ""),
         "restored_from": (
@@ -2256,10 +1741,7 @@ def _template_detail(args: dict) -> dict:
             "(list_templates sans template_id)."
         )
     if "/" in template_id:
-        # No template id holds a slash (UUIDv4). Handed to the client, one
-        # would address a DEEPER document — `{id}/versions/{n}` reads a
-        # version entry as if it were a template — or fail as a malformed
-        # path, which the strict read would report « réessayez ». Absence.
+        # Reject slashed IDs before reading so subcollection paths cannot be addressed.
         return {"mode": "detail", "found": False, "template_id": template_id}
     try:
         template = doc_template_model.get_template(template_id, strict=True)
@@ -2274,9 +1756,7 @@ def _template_detail(args: dict) -> dict:
     # name — the preview must never ask for what no fill will use.
     modele = doc_template_model.is_modele(template)
     if flow_slots is not None:
-        # A special kind is filled by ITS flow, which never reads some
-        # slots: an id for one of them would preview a resolution the
-        # application never makes — refused, never ignored.
+        # Refuse unused slot IDs on special-kind templates rather than ignoring them.
         for key, slot in _SLOT_ARGS:
             if key in args and slot not in flow_slots:
                 raise ToolArgumentError(
@@ -2285,10 +1765,7 @@ def _template_detail(args: dict) -> dict:
                     f"sans jamais ce créneau. Retirez `{key}`."
                 )
 
-    # The SAME resolution a fill makes — strict: a slot that is not on the
-    # dossier is refused, never swapped for the first party, and a slot the
-    # template reads must be NAMED when the dossier offers several (the
-    # preview must promise nothing a fill would then refuse).
+    # Match fill resolution strictly (never default multi-party slots or unknown IDs).
     classification = classify_placeholders(template["placeholders"])
     dossier_id = str(args.get("dossier_id") or "").strip()
     try:
@@ -2305,17 +1782,13 @@ def _template_detail(args: dict) -> dict:
     except gabarit_service.GenerationRefused as exc:
         raise _gabarit_refusal(exc, dossier_id=dossier_id)
     if flow_slots is not None:
-        # resolve_slots defaults an omitted client/adverse slot to the
-        # dossier's first entry; the special flows fill NEITHER, and pass no
-        # party documents to the role blocks — mirror them exactly, so each
-        # flag says what the application would print.
+        # Special flows pass no client/adverse slots to role blocks; mirror fill behaviour.
         slots = dataclasses.replace(
             slots, client=None, client_id="", adverse=None, adverse_id="",
             parties={},
         )
     resolved = gabarit_service.resolve_auto_values(template, slots)
-    # Flags only — the resolved VALUES stay here (SPEC H.4 D5): an address
-    # or an email has no business in the model's context for this question.
+    # Emit slot availability flags only (no resolved PII values).
     inventory = gabarit_service.field_inventory(template, slots, resolved=resolved)
 
     auto_fields = [
@@ -2375,8 +1848,7 @@ def _template_detail(args: dict) -> dict:
             "rapportés non résolus. Passez dossier_id pour les résoudre."
         )
     if "destinataire" in usable and not slots.destinataire_id:
-        # A special flow that reads the destinataire — the note d'honoraires
-        # and the credit note (lot 3d) — takes it from the invoice's client.
+        # Invoice/credit-note flows read destinataire from the invoice client.
         warnings.append(
             "Les champs destinataire.* viennent du client de la facture (à "
             "défaut, de son adresse de facturation) : passez destinataire_id "
@@ -2452,10 +1924,7 @@ def list_parties(args: dict) -> dict:
             "type": p.get("type", ""),
             "contact_role": p.get("contact_role", ""),
             "is_organization": p.get("type") == "organization",
-            # The SELECTED address block, not address_city: an organization's
-            # address lives in work_address_* (the form hides the personal
-            # block for a company), so reading the personal city reported
-            # every organization as city-less.
+            # Read selected address block (organizations store addresses under work_address_*).
             "city": selected_address(p).get("city", ""),
             **_stamps(p),
         }
@@ -2470,17 +1939,7 @@ def list_parties(args: dict) -> dict:
 # ── 10. get_partie ──────────────────────────────────────────────────────
 
 def _addr_str(value: Any) -> str:
-    """Coerce a stored address component to the string the schema declares.
-
-    The CardDAV PUT path can store a LIST here: vobject parses an ADR
-    component with an unescaped comma (a well-known bug in non-DavX5
-    clients — RFC 6350 requires ``\\,``) as a Python list, and
-    ``models/partie`` sanitizes only str values, so the list is committed
-    silently. Without this coercion, every later ``get_partie`` for that
-    contact would emit an array where the declared outputSchema promises a
-    string — a strict client would reject the contact forever, with
-    nothing anywhere saying why.
-    """
+    """Coerce stored address component to string (non-DavX5 clients can store unescaped ADR commas as lists)."""
     if isinstance(value, list):
         return ", ".join(str(v) for v in value)
     return value or ""
@@ -2505,10 +1964,7 @@ def get_partie(args: dict) -> dict:
 
     dossier_refs = []
     for d in dossier_model.list_dossiers_for_partie(partie_id):
-        # Three ways a contact can be referenced by a dossier since July
-        # 2026: as a client, as an opposing party, or as a PARTY'S LAWYER
-        # (avocat_ids mirror). Order matters: a lawyer who is also a party
-        # reports the party relation.
+        # Contact can appear as client, opposing party, or party lawyer (party relation wins tie).
         if partie_id in d.get("client_ids", []):
             relation = "client"
         elif partie_id in d.get("opposing_party_ids", []):
@@ -2569,10 +2025,7 @@ def get_partie(args: dict) -> dict:
         "conflict_check": p.get("conflict_check", ""),
         "conflict_check_date": iso_mtl(_as_utc(p.get("conflict_check_date"))),
         "conflict_check_notes": p.get("conflict_check_notes", ""),
-        # D7 (lot 4b): WHO decided each check. « mcp » = inscribed by this
-        # connector — PRESUMED until the lawyer confirms it in the fiche;
-        # record_kyc_status refuses to touch a check that is not presumed
-        # but decided (the lawyer's attestation).
+        # Compliance provenance (« mcp » remains presumed until confirmed in UI; decided checks reject connector writes).
         **{
             f"{field}_{key}": value
             for field in kyc.FIELDS
@@ -2586,9 +2039,7 @@ def get_partie(args: dict) -> dict:
         "kyc_document_ids": p.get("kyc_document_ids", []),
         "mandataires": p.get("mandataires", []),
         "notes": p.get("notes", ""),
-        # Fiche fournisseur (1d) : servie seulement si le rôle courant est
-        # un rôle payé (PAYEE_ROLES) ; un dossier dormant d'un ancien
-        # fournisseur devenu client reste caché, comme sur la fiche web.
+        # Supplier panel only exposed when current role is in PAYEE_ROLES.
         **{
             field: (
                 val
@@ -2600,8 +2051,6 @@ def get_partie(args: dict) -> dict:
             )
             for field in partie_model.SUPPLIER_RECORD_FIELDS
         },
-        # Same gap as get_dossier: the card update_partie edits now carries
-        # its etag and provenance.
         **_stamps(p),
     }
     return {"found": True, "partie": card, "dossiers": dossier_refs}
@@ -2610,17 +2059,7 @@ def get_partie(args: dict) -> dict:
 # ── 11. get_billing_snapshot ────────────────────────────────────────────
 
 def _unbilled_by_dossier() -> tuple[list[dict], bool]:
-    """Group the firm's unbilled work by dossier (PA-G09).
-
-    Two bounded indexed reads (invoiced==False, date DESC — the /temps
-    indexes) grouped in Python on the denormalized dossier labels; no
-    per-dossier queries. The `non_facture` filter means « not yet
-    invoiced » and INCLUDES non-billable time rows (their amount is zeroed
-    at write) — hours re-apply `billable` so the breakdown matches
-    get_unbilled_totals' semantics. The truncation flag is honest: past
-    _FETCH_CAP unbilled rows, the breakdown can disagree with the exact
-    aggregate totals beside it.
-    """
+    """Aggregate unbilled work per dossier from bounded indexed reads (notes when truncated)."""
     time_rows, time_cursor = time_entry_model.list_time_entries_page(
         billable_filter="non_facture", limit=_FETCH_CAP
     )
@@ -2685,23 +2124,14 @@ def get_billing_snapshot(args: dict) -> dict:
             "unbilled_hours": unbilled.get("hours", 0.0),
         }
         _money(payload, "unbilled", unbilled.get("amount", 0))
-        # Unbilled DISBURSEMENTS were absent from the firm-wide figure
-        # entirely (PA-G09) — the aggregation + its index already existed
-        # for the /temps tab and simply was never called here.
+        # Include unbilled disbursements in firm-wide totals.
         expense_unbilled = expense_model.get_filtered_expense_totals(
             billable_filter="non_facture"
         )
         _money(
             payload, "unbilled_expenses", expense_unbilled.get("amount", 0)
         )
-        # Le total vient des MÊMES lignes que `outstanding_invoices`, et de
-        # leur solde vivant : appeler get_outstanding_total ici referait la
-        # lecture pour rien, et surtout laisserait deux mécanismes se
-        # contredire dans une seule charge. La somme porte sur TOUTES les
-        # lignes, jamais sur les 50 affichées — un total tronqué serait faux.
-        # Une facture dont le solde ne se lit pas est refusée par son nom
-        # AVANT la somme (2026-11-12) : jamais un total sans elle, jamais
-        # l'erreur de int() qui citait la valeur.
+        # Sum all live balances (refuse unreadable balances by field name before summing).
         for inv in outstanding_rows:
             _refuse_unreadable_amount(inv, _UNREADABLE_READ)
         _money(payload, "outstanding",
@@ -2781,12 +2211,7 @@ def get_billing_snapshot(args: dict) -> dict:
 # ── 11b. list_time_entries / list_expenses ─────────────────────────────
 
 def _billing_window(args: dict) -> tuple[Optional[datetime], Optional[datetime]]:
-    """Parse the optional date_from/date_to arguments into UTC midnights.
-
-    `date` on timeentries/expenses is date-only midnight UTC, so plain UTC
-    calendar boundaries are exact — the Montréal widened-window treatment
-    (list_hearings) applies to true instants only, not here.
-    """
+    """Parse optional date_from/date_to into UTC midnights (billing dates are date-only)."""
     out: list[Optional[datetime]] = []
     for key in ("date_from", "date_to"):
         raw = args.get(key)
@@ -2803,22 +2228,7 @@ def _billing_rows(
     date_from: Optional[datetime], date_to: Optional[datetime],
     cursor: Optional[str] = None,
 ) -> tuple[list[dict], bool]:
-    """Fetch a bounded window of time entries/expenses, routing around the
-    one combination the server-side indexes don't cover.
-
-    dossier_id + billable_filter TOGETHER is explicitly unsupported by
-    `_filtered_query` (each pairing would need its own composite index) —
-    and the page functions swallow the FAILED_PRECONDITION into an empty
-    list, so passing both through would silently return nothing. That
-    combination fetches by dossier_id + dates and applies the flag filter
-    in Python over the ≤200-row window instead.
-
-    The incoming `cursor` resumes the SERVER scan. The window cursor the
-    model hands back is deliberately NOT returned: in the Python-filtered
-    branch it points past rows this function dropped, so minting the next
-    page from it would skip them silently. Callers mint from the last row
-    they actually return instead (see `_billing_page`).
-    """
+    """Fetch bounded billing rows; filters ``billable`` in Python with ``dossier_id`` (unsupported composite index)."""
     if dossier_id and billable_filter:
         rows, window_cursor = page_fn(
             dossier_id=dossier_id, date_from=date_from, date_to=date_to,
@@ -2840,15 +2250,7 @@ def _billing_rows(
 def _billing_page(
     rows: list[dict], limit: int, window_full: bool
 ) -> tuple[list[dict], Optional[str], bool]:
-    """Slice a billing window to `limit` and mint the next cursor.
-
-    The key is (date, id) — the model's own server-side ordering, so a
-    resumed scan lands exactly where this page stopped. A legacy row missing
-    either component cannot mint a handle: rather than emit a cursor that
-    would mis-position the reader, we return None and let `truncated` say
-    there is more. Silent mis-positioning in a billing statement is worse
-    than an honest dead end.
-    """
+    """Slice billing window and mint ``(date, id)`` cursor (omits cursor if legacy row lacks components)."""
     page = rows[:limit]
     has_more = len(rows) > limit or window_full
     next_cursor = None
@@ -2860,12 +2262,7 @@ def _billing_page(
 
 
 def list_time_entries(args: dict) -> dict:
-    """Firm-wide or dossier-scoped time entries — billed AND unbilled.
-
-    The gap this closes (PA-G04): an invoiced entry used to vanish from the
-    connector permanently, and reconstructing a week firm-wide cost one
-    get_billing_snapshot call per dossier.
-    """
+    """List firm-wide or dossier-scoped time entries (both billed and unbilled)."""
     limit = _limit_arg(args, 25)
     date_from, date_to = _billing_window(args)
     rows, window_full = _billing_rows(
@@ -2938,20 +2335,7 @@ def list_expenses(args: dict) -> dict:
 # ── 11c. list_deletions ─────────────────────────────────────────────────
 
 def list_deletions(args: dict) -> dict:
-    """The append-only deletion trail (PA-G06) — newest first.
-
-    Closes the vanishing-deadline hole: a hard-deleted task used to leave
-    NO trace anywhere, so a briefing could not distinguish a deliberate
-    withdrawal from an accidental deletion. The trail records deletions
-    from the moment it shipped — silence about anything earlier, and an
-    empty answer past the 200-event window means « not in the recent
-    window », never « never deleted ».
-
-    D7: the rows of ``audit_event.CONNECTOR_HIDDEN_ENTITY_TYPES`` (a proof
-    of identity erased from a contact's fiche) never reach the connector —
-    dropped right after the read, BEFORE the date filter and the
-    ``truncated`` count, so neither a row nor its count leaks.
-    """
+    """List append-only deletion audit events newest-first (filters hidden identity-proof deletions)."""
     limit = _limit_arg(args, 25)
     rows = audit_event_model.list_recent(
         entity_type=args.get("entity_type"),
@@ -2987,37 +2371,20 @@ def list_deletions(args: dict) -> dict:
     return _list_payload(items, truncated)
 
 
-# ── Invoice register (lot 4) ────────────────────────────────────────────
-#
-# « Impayé » is EXACTLY what get_outstanding_total sums server-side. The two
-# definitions must stay identical, or the register and the billing snapshot
-# disagree about money — the one contradiction a billing tool may never ship.
+# Invoice unpaid filter must match get_outstanding_total server-side semantics.
 _INVOICE_UNPAID = ("envoyée", "en_retard")
 
 
 
 def _order_invoices(rows: list[dict]) -> list[dict]:
-    """Sort exactly as the model does server-side: date DESC, then id ASC.
-
-    The MIXED directions are why this cannot use ``pagination.keyset_page``,
-    whose single ``descending`` flag would order id DESC: a resumed page
-    would then skip or repeat rows INSIDE a same-date group, and several
-    invoices sharing one date is the normal case at month end. Two stable
-    passes reproduce the server order — id ascending first, then date
-    descending, which preserves the id order within each date.
-    """
+    """Reproduce server sort ``(date DESC, id ASC)`` stably so resumed cursor pages never skip/repeat rows."""
     by_id = sorted(rows, key=lambda r: str(r.get("id") or ""))
     return sorted(by_id, key=lambda r: _as_utc(r.get("date")) or _UTC_MIN,
                   reverse=True)
 
 
 def _invoice_after_cursor(inv: dict, marker: Optional[tuple]) -> bool:
-    """True when *inv* falls strictly after *marker* under date DESC, id ASC.
-
-    Mirrors Firestore's ``start_after({"date": …, "id": …})`` on the same
-    ordering, so the dossier-scoped (Python-paged) branch and the firm-wide
-    (server-paged) branch consume and mint the SAME cursor token.
-    """
+    """True when *inv* falls strictly after *marker* under ``(date DESC, id ASC)``."""
     if marker is None:
         return True
     marker_date, marker_id = marker
@@ -3038,21 +2405,7 @@ def _invoice_cursor(inv: dict) -> Optional[str]:
 
 
 def list_invoices(args: dict) -> dict:
-    """The invoice register — issued invoices, newest first.
-
-    Routing is by argument, and the asymmetry is deliberate:
-
-    * ``dossier_id`` given → the model's single-equality read (served by the
-      automatic index) plus Python paging. Complete for any one file.
-    * no ``dossier_id`` → ``list_invoices_page``, whose ``(date DESC, id ASC)``
-      and ``(status, date DESC, id ASC)`` composite indexes are already
-      deployed. Exact at any register size.
-
-    ``status_group="impayée"`` runs TWO status-filtered queries and merges
-    them, never a Firestore ``in`` + ``order_by`` + ``start_after``: that
-    combination raises FAILED_PRECONDITION, which the model swallows into an
-    empty list — a silently blank billing statement.
-    """
+    """List issued invoices newest-first; unpaid filter merges two equality queries to avoid composite-index traps."""
     limit = _limit_arg(args, 25)
     dossier_id = (args.get("dossier_id") or "").strip()
     status = args.get("status")
@@ -3107,9 +2460,7 @@ def list_invoices(args: dict) -> dict:
 
 
 def _line_item_row(item: dict) -> dict:
-    """One invoice line. Descriptions are rendered VERBATIM — they are what
-    printed on the client's invoice, and paraphrasing one would misquote an
-    accounting document."""
+    """Serialize invoice line item verbatim (preserves accounting document wording)."""
     row = {
         "id": item.get("id", ""),
         "type": item.get("type", ""),
@@ -3134,12 +2485,7 @@ def _line_item_row(item: dict) -> dict:
 
 
 def _write_off_row(event: dict) -> dict:
-    """One write-off event of an invoice (lot 3a) — a « radiation » of its
-    remainder, or the « contre_passation » that cancels one —, as the model
-    validated it (``invoice.write_off_events``). Its reason is the lawyer's
-    own text, served as stored; its stamps stay out. Since lot 3b, a
-    radiation's credit note number — ``''`` on a contre_passation, which
-    takes none."""
+    """Serialize write-off/reversal event without internal stamps."""
     row = {
         "id": event["id"],
         "kind": event["kind"],
@@ -3156,15 +2502,7 @@ def _write_off_row(event: dict) -> dict:
 
 
 def get_invoice(args: dict) -> dict:
-    """One invoice with its totals and its line items.
-
-    Never the retired ``payment_terms`` (« Conditions », 2026-11-11 —
-    ``models/invoice.py``), which an older invoice still stores.
-
-    Since lot 3a, how a « payée » was settled (``settlement_label``,
-    ``invoice.settlement_label``) and every write-off event in stored
-    order (``write_offs``) — read once the row has refused an invoice whose
-    events cannot be read."""
+    """Return invoice totals, settlement label, write-offs, and line items (omits retired ``payment_terms``; refuses unreadable amounts)."""
     invoice_id = args["invoice_id"]
     invoice, items = invoice_model.get_invoice_with_items(invoice_id)
     if invoice is None:
@@ -3185,9 +2523,7 @@ def get_invoice(args: dict) -> dict:
         _money(record, key, invoice.get(key, 0))
 
     line_items = [_line_item_row(i) for i in items]
-    # The mandate's « la somme des postes égale son total » really concerns
-    # the SUBTOTAL — `total` carries the taxes on top. Emitted as a flag so a
-    # drift is visible to the reader instead of being silently re-added.
+    # Flag subtotal vs line-sum drift instead of recalculating silently.
     lines_total = sum(int(i.get("amount") or 0) for i in items)
     record["line_items"] = line_items
     _money(record, "line_items_total", lines_total)
@@ -3197,17 +2533,13 @@ def get_invoice(args: dict) -> dict:
 
     warnings: list[str] = []
     if not items and int(invoice.get("subtotal", 0)) != 0:
-        # get_invoice_with_items swallows a subcollection read failure into
-        # [], and create_invoice refuses to mint an invoice with no line —
-        # so an empty list on a non-zero invoice is ALWAYS a read failure,
-        # never data. Saying so beats rendering a plausible empty invoice.
+        # Non-zero invoice with empty line items indicates failed subcollection read; refuse.
         warnings.append(
             "Les postes de cette facture n'ont pas pu être lus : le total "
             "n'est pas nul mais aucun poste n'est revenu. Vérifiez la "
             "facture dans l'application avant de vous fier à ce détail."
         )
     record["warnings"] = warnings
-    # Lot 3b: what update_invoice needs, from the read that fed it.
     record["etag"] = concurrency.etag_of(invoice)
     record["connector_transitions"] = _connector_transitions(invoice, today=today)
     record["void_reason"] = (
@@ -3235,9 +2567,7 @@ def _protocol_payload(p: dict, today: date, dossier: Optional[dict]) -> dict:
         "inscription_variation": variation,
         "inscription_variation_label": var_info.get("label", ""),
         "court": p.get("court", ""),
-        # The mismatch flag surfaces protocols created BEFORE the regime
-        # gate (PA-D03) — a cq_simplifié tracking arts. 535.x on a Superior
-        # Court file is a litigation risk the payload must not hide.
+        # Surface protocol/tribunal regime mismatches clearly.
         "dossier_tribunal": (dossier or {}).get("tribunal", ""),
         "regime_mismatch": protocol_model.regime_mismatch(
             p.get("protocol_type", ""), dossier
@@ -3245,10 +2575,7 @@ def _protocol_payload(p: dict, today: date, dossier: Optional[dict]) -> dict:
         "start_date": date_str(_as_utc(p.get("start_date"))),
         "end_date": date_str(_as_utc(p.get("end_date"))),
         "notes": p.get("notes", ""),
-        # WHO took it out of « actif » (lot 1a): « auto » = the completion
-        # of its last step — the one closure reopening a step undoes by
-        # itself; « web » / « mcp » / … = a deliberate status change; '' =
-        # actif, or closed before the field existed.
+        # Track closure provenance (« auto » step completion vs explicit manual closure).
         "closed_by": p.get("closed_by") or "",
         "closed_at": iso_mtl(_as_utc(p.get("closed_at"))),
         "steps": [_step_row(s, today, dossier=dossier) for s in p.get("steps", [])],
@@ -3261,8 +2588,7 @@ def list_protocol_steps(args: dict) -> dict:
     include_history = bool(args.get("include_history", False))
     today = deadlines.today_mtl()
 
-    # Derived-only overdue status (never calls check_overdue_steps, which
-    # writes to Firestore — see Phase I non-goals).
+    # Derive overdue status in read handler without calling check_overdue_steps (writes forbidden on reads).
     active = protocol_model.get_protocol_for_dossier(dossier_id, active_only=True)
     dossier = dossier_model.get_dossier(dossier_id)
 
@@ -3325,10 +2651,7 @@ def compute_judicial_deadline(args: dict) -> dict:
                 "(l'art. 83 al. 3 C.p.c. vise les délais prospectifs ; "
                 "vérifier le texte ou l'ordonnance applicable pour ce délai à rebours)"
             )
-        # The extension can ALSO pass over a weekday 26 December / 2 January
-        # (raw on 25 Dec or 1 Jan, a Saturday before them…). Named, or a
-        # reader sees a Friday skipped with no stated cause and « corrects »
-        # the date back. Weekend art. 82 days need no mention: skipped anyway.
+        # Report Dec 26 / Jan 2 weekday extensions explicitly so shifted dates look intentional.
         step = 1 if direction == "after" else -1
         skipped_82 = [
             day
@@ -3362,9 +2685,7 @@ def parse_court_file_number(args: dict) -> dict:
     result = reference.parse_court_file_number(args["court_file_number"])
     greffe = result.get("greffe") or {}
     juridiction = result.get("juridiction") or {}
-    # An alpha prefix (TAL-594531…) resolves to a _FORUMS entry — its name
-    # fills the same nullable `tribunal` key the judicial path uses, so a
-    # client asking « which tribunal » gets the answer either way (PA-D09).
+    # Map alpha tribunal prefixes (e.g. TAL-...) via _FORUMS so tribunal stays populated.
     forum = result.get("forum") or {}
     out = {
         "greffe_number": result.get("greffe_number"),
@@ -3440,13 +2761,7 @@ def list_trust_transactions(args: dict) -> dict:
     journal. date / cleared_date are date-only via date_str; never emits the
     bank transit or account number (spec §9.4)."""
     limit = _limit_arg(args, 25)
-    # NEWEST FIRST (G07 companion): the model orders by sequence ASCENDING,
-    # so `limit=limit+1` used to return the 25 OLDEST register movements —
-    # the exact opposite of « what's the current trust posture ». A bare
-    # account_id rides the DESC composite index (list_transactions_page,
-    # correct at any register size); every other shape has ASC-only indexes,
-    # so it fetches a bounded window and re-sorts in Python — honest only
-    # up to the window, hence the widened fetch + truncation flag.
+    # Return newest first (uses DESC composite index for bare account_id; bounded Python re-sort otherwise).
     plain_account = bool(
         args.get("account_id")
         and not args.get("dossier_id")
@@ -3461,11 +2776,7 @@ def list_trust_transactions(args: dict) -> dict:
         )
         truncated = next_cursor is not None
     else:
-        # No cursor on the filtered shapes, deliberately: their indexes are
-        # ASC-only, so resuming newest-first would need a new composite one
-        # — forbidden for an MCP-only query. Emitting a cursor that silently
-        # walked the register the wrong way round would be worse than
-        # admitting the window is all there is. The description says so.
+        # Omit cursor on filtered shapes (ASC-only indexes cannot resume newest-first without new indexes).
         next_cursor = None
         rows = trust_model.list_transactions(
             account_id=args.get("account_id"),
@@ -3500,9 +2811,7 @@ def list_trust_transactions(args: dict) -> dict:
             "balance_after_client_cents": int(r.get("balance_after_client", 0)),
         }
         _money(item, "amount", r.get("amount", 0))
-        # What the trust writes record and the clearing matches against the
-        # statement (finitions, contracts-3) — the accounting entity's own
-        # builder, so the read and the write results name them alike.
+        # Include clearing/matching fields aligned with trust write outputs.
         register = _trust_register_row(r)
         item.update({k: register[k] for k in _TRUST_LIST_EXTRA})
         out.append(item)
@@ -3518,14 +2827,7 @@ def list_trust_transactions(args: dict) -> dict:
 
 
 def get_trust_snapshot(args: dict) -> dict:
-    """Firm-wide trust picture (mirrors get_billing_snapshot). Emits account
-    name + institution but NEVER the transit or account number (spec §9.4).
-
-    Reconciliation state is per account (a reconciled account no longer
-    masks a never-reconciled sibling), outstanding cheques are LISTED with
-    their dates (stale-cheque monitoring sits in the same regulation as the
-    monthly reconciliation), and by_dossier answers « which files hold
-    trust money » without one get_trust_balance call per dossier."""
+    """Firm-wide trust snapshot (per-account reconciliation state, stale cheques, and by-dossier totals; omits bank numbers)."""
     snap = trust_model.get_firm_trust_snapshot()
     accounts = []
     for a in snap.get("accounts", []):
@@ -3591,35 +2893,16 @@ def get_trust_snapshot(args: dict) -> dict:
     return payload
 
 
-# ════════════════════════════════════════════════════════════════════════
-# WRITE TOOLS — the only handlers below this line mutate Firestore.
-# Both write the `notes` collection and nothing else, and both MUST bump
-# the dossier's DAV CTag (see the module docstring).
-# ════════════════════════════════════════════════════════════════════════
+# ── WRITE TOOLS ────────────────────────────────────────────────────────
 
-# Markdown autolinks Word-processor-free research text is full of. They are
-# converted to inline-link syntax BEFORE storage because security.sanitize
-# deletes every `<…>` run: `<https://canlii.ca/t/abc>` would otherwise be
-# silently erased, taking the citation with it.
+# Rewrite autolinks before storage so security.sanitize does not strip <...> runs.
 _AUTOLINK_URL_RE = re.compile(r"<((?:https?|ftp)://[^<>\s]+)>")
 _AUTOLINK_MAILTO_RE = re.compile(r"<mailto:([^<>\s]+)>")
-# The bare-address autolink (`<jean@exemple.ca>`) is recognised by a LINEAR
-# scan, never a regex (finitions, robustness-2). The pattern it replaces,
-# `<([^<>\s@]+@[^<>\s@]+\.[^<>\s@]+)>`, was QUADRATIC — the class after
-# « @ » also matches « . », so `<a@` + `b.`×n with no closing « > » tried
-# every split point and rescanned the tail: the normalize_email ReDoS
-# (utils/validators.py), in a new home. Harmless while its callers were capped at 20 000
-# characters (~0,8 s); update_note and edit_analyse (99 000) and
-# create_document (60 000) pass far longer text through it — 20 s holding
-# the GIL for one call, every thread of the gunicorn worker frozen.
-# _email_autolinks recognises the identical language in one pass.
+# Linear scan for bare <email> autolinks (avoids CWE-1333 quadratic regex backtracking).
 
 
 def _is_email_autolink(inner: str) -> bool:
-    """True for the text between « < » and « > » of a bare-address autolink
-    — exactly the language of the retired regex: no whitespace (its
-    backslash-s class, i.e. ``str.isspace``), no « < » / « > », ONE « @ », a
-    non-empty local part, and a « . » strictly inside the domain."""
+    """True when inner text matches bare email autolink syntax without backtracking."""
     if not inner or any(ch.isspace() or ch in "<>" for ch in inner):
         return False
     local, at, domain = inner.partition("@")
@@ -3627,12 +2910,7 @@ def _is_email_autolink(inner: str) -> bool:
 
 
 def _email_autolinks(text: str) -> str:
-    """Rewrite every `<addr@domain.tld>` as `[addr@domain.tld](mailto:…)`,
-    scanning left to right like ``re.sub`` (leftmost, non-overlapping). Each
-    « < » is a candidate ending at the FIRST « > » after it — another « < »
-    before that « > » moves the candidate there. The next « > » is found
-    once and reused while the scan stays before it, so the whole pass is
-    linear in the text."""
+    """Linear left-to-right rewrite of ``<addr@domain.tld>`` autolinks to mailto Markdown."""
     out: list[str] = []
     kept = 0
     close = -1
@@ -3661,11 +2939,7 @@ _PROVENANCE_SEPARATOR = "\n\n---\n\n"
 
 
 def _general_scope() -> dict:
-    """« Général » as a dossier-shaped dict: no labels, always DAV-visible.
-
-    Its collection has no lifecycle, so it is never drained the way a closed
-    dossier is — a general note always reaches the phone.
-    """
+    """Dossier-shaped dict for « Général » scope (never drained from DAV)."""
     return {"id": "", "file_number": "", "title": "", "status": "actif"}
 
 
@@ -3675,11 +2949,7 @@ def _today_mtl() -> date:
 
 
 def _normalize_markdown(text: str) -> str:
-    """Rewrite Markdown autolinks into inline-link syntax.
-
-    Purely additive to the text's meaning: `<https://x>` and `[https://x](https://x)`
-    render identically, but only the second survives the tag stripper.
-    """
+    """Rewrite Markdown autolinks into inline links so tag sanitization preserves them."""
     text = _AUTOLINK_URL_RE.sub(lambda m: f"[{m.group(1)}]({m.group(1)})", text)
     text = _AUTOLINK_MAILTO_RE.sub(
         lambda m: f"[{m.group(1)}](mailto:{m.group(1)})", text
@@ -3688,20 +2958,11 @@ def _normalize_markdown(text: str) -> str:
 
 
 def _survives_storage(text: str, limit: int) -> bool:
-    """True when ``security.sanitize`` would store *text* byte-identically.
-
-    Checked with the REAL sanitizer rather than a re-implementation of its
-    regex: the whole point is that the handler's prediction cannot drift
-    from what actually happens on the way to Firestore.
-    """
+    """True when ``security.sanitize`` leaves *text* unchanged."""
     return sanitize(text, max_length=limit) == text
 
 
-# Deliberately free of any excerpt of the note. The message is returned to
-# the client AND recorded on the `mcp.tool.*` span by `span()`'s
-# record_exception, so an excerpt here would ship privileged legal research
-# to Cloud Trace. Claude already holds the text it sent and can re-read the
-# stored note with get_note, so a description beats a sample.
+# Omit note excerpts from error text (exported onto Cloud Trace spans).
 _CHEVRON_ADVICE = (
     "Réécrivez sans chevrons : utilisez [texte](url) pour les liens et "
     "« inférieur à » / « supérieur à » pour les comparaisons."
@@ -3709,13 +2970,7 @@ _CHEVRON_ADVICE = (
 
 
 def _clean_note_text(raw: str, field: str) -> str:
-    """Normalize autolinks, then refuse anything the sanitizer would eat.
-
-    ``security.sanitize`` deletes every ``<…>`` run, so `a < b et b > c`
-    loses « < b et b > » with no error and no signal — the caller would
-    believe the research was saved intact. Normalization rescues autolinks;
-    whatever still would not survive is refused LOUDLY.
-    """
+    """Normalize autolinks and reject text that ``security.sanitize`` would silently strip."""
     cleaned = _normalize_markdown(raw)
     if not _survives_storage(cleaned, note_model.CONTENT_MAX_LENGTH):
         raise ToolArgumentError(
@@ -3732,24 +2987,7 @@ def _dav_resync(
     new_dossier_id: Optional[str],
     created: bool,
 ) -> tuple[bool, bool]:
-    """Tell DavX5 about one committed write; return ``(new_ok, old_ok)``.
-
-    Runs ``dav.sync.relocation_plan`` — the ONE statement of the order
-    (tombstone old → bump old → un-tombstone new → bump new on a move;
-    un-tombstone + bump on a creation; a bump otherwise), shared with
-    ``dav.sync.relocate_resource`` — through THIS module's primitives, so
-    a test that patches ``handlers.bump_ctag`` sees every step.
-
-    Each step runs in its OWN guard and every step is attempted: the write
-    is ALREADY committed when this runs, so a failure must be reported,
-    never raised — an exception escaping here would reach
-    ``endpoint._tools_call`` as a retryable error and the model would
-    write twice. It also keeps the halves independent: an old collection
-    that cannot be told the resource left must not stop the new one from
-    learning it arrived. ``new_ok`` — every step on the NEW collection
-    succeeded (the caller's ``ctag_bumped``); ``old_ok`` — every step on
-    the OLD one did (``True`` when there was no move).
-    """
+    """Run ``dav.sync.relocation_plan`` for committed writes; returns ``(new_ok, old_ok)`` without raising."""
     from utils.logging_setup import log_unexpected
 
     new_scope = collection_for(new_dossier_id)
@@ -3785,21 +3023,7 @@ def _dav_resync(
 
 
 def _bump_note_ctag(dossier_id: str, note_id: str, *, created: bool) -> bool:
-    """Bump the dossier collection's CTag; return whether it succeeded.
-
-    Deliberately swallows its own failure. The note is ALREADY committed by
-    the time this runs, and letting the exception escape would hit
-    ``endpoint._tools_call``'s blanket ``except Exception``, reporting a
-    committed write as a failure — the model would retry and duplicate the
-    note in a client's file. The caller surfaces the outcome as
-    ``dav_synced`` instead.
-
-    A write that does not move the record: :func:`_dav_resync` with the
-    same dossier on both sides — on a creation, the stale tombstone a
-    recycled id could still carry is removed first (RFC 6578 requires one
-    response per href, and the sync-collection builder skips a tombstoned
-    id).
-    """
+    """Bump dossier collection CTag post-commit; swallows errors and clears stale creation tombstones."""
     new_ok, _ = _dav_resync(
         note_id, old_dossier_id=dossier_id, new_dossier_id=dossier_id,
         created=created,
@@ -3810,27 +3034,13 @@ def _bump_note_ctag(dossier_id: str, note_id: str, *, created: bool) -> bool:
 def _write_result(
     note: dict, *, created: bool, dossier: Optional[dict],
 ) -> dict:
-    """Shared success payload for both write tools.
-
-    *dossier* is ``None`` only when the lookup itself failed (append path —
-    ``get_dossier`` swallows read errors and returns ``None``). That is NOT
-    the same as a closed dossier and must not be reported as one: the note
-    exists and carries a dossier_id, so the collection almost certainly
-    exists too. Claim nothing about visibility in that case.
-
-    The CTag bump belongs here and not to the model: ``models/note.py``
-    never imports ``dav/``, so a write that stops at the model is visible
-    in the application and never reaches the phone.
-    """
+    """Build note write result; leaves DAV visibility unstated when dossier lookup failed (``None``)."""
     dossier_id = note.get("dossier_id", "")
     bumped = _bump_note_ctag(
         dossier_id, note.get("id", ""), created=created
     )
     status = dossier.get("status", "") if dossier is not None else None
-    # The per-dossier DAV collection only exposes live resources for
-    # actif/en_attente dossiers, so a note on a closed file is stored and
-    # visible in the web UI but never reaches the phone. Say so rather than
-    # letting the user discover it.
+    # Closed dossiers remain stored in Firestore/UI without syncing to DavX5.
     dav_visible = status is None or status in ACTIVE_DOSSIER_STATUSES
     payload: dict[str, Any] = {
         "created" if created else "appended": True,
@@ -3845,9 +3055,7 @@ def _write_result(
             # The note AS WRITTEN — so the etag is the new one.
             **_stamps(note),
         },
-        # Two distinct facts, deliberately not collapsed into one: whether
-        # the sync trigger actually fired, and whether the phone will ever
-        # see the result. A closed dossier bumps fine but stays invisible.
+        # Distinguish ctag_bumped (trigger succeeded) from dav_synced (collection active/visible).
         "ctag_bumped": bumped,
         "dav_synced": bumped and dav_visible,
         "warnings": [],
@@ -3871,12 +3079,7 @@ def _write_result(
 
 
 def _coverage_dossier_view(d: dict) -> dict:
-    """The projection the pure checks consume — plain data, no model calls.
-
-    Derived values (prescription status, the taxonomy flag, valeur) are
-    resolved HERE, once, so ``mcp/coverage.py`` stays importable without a
-    Firestore client.
-    """
+    """Project resolved dossier fields into plain dicts so ``mcp/coverage.py`` imports no models."""
     action = taxonomie.get_action(d.get("action", "") or "")
     return {
         "id": d.get("id", ""),
@@ -3897,23 +3100,7 @@ def _coverage_dossier_view(d: dict) -> dict:
 
 
 def get_coverage_report(args: dict) -> dict:
-    """Firm-wide hygiene sweep — which open files are missing something.
-
-    Six round-trips for the whole firm, instead of one get_dossier per
-    dossier. Every finding is an OBSERVATION, never an instruction. Each
-    detail string points at the application and, where a connector write
-    does the same, names it beside (truth-8, finitions — the IMP-07
-    convention): the connector CAN create a protocol (``create_protocol``),
-    record a signification (``record_signification``), complete the
-    recourse (``complete_dossier`` / ``update_dossier``) and close a task
-    left open on a closed file (``complete_task``). It can only INSCRIBE an
-    identity or conflict check as PRESUMED (``record_kyc_status``), which
-    this report keeps OPEN until the lawyer confirms it in the fiche — the
-    one finding a connector write never closes. (This docstring said the
-    connector « cannot create a protocol, verify an identity or file a
-    signification » until the finitions: false since lot 1b, July 2026 and
-    lot 4b respectively.)
-    """
+    """Firm-wide hygiene sweep returning observational French findings (presumed KYC stays open until UI confirmation)."""
     status = args.get("status", "actif")
     limit = _limit_arg(args, 25)
     requested = args.get("checks")
@@ -3921,7 +3108,6 @@ def get_coverage_report(args: dict) -> dict:
     scoped = dossier_model.list_dossiers(status_filter=status)
     views = [_coverage_dossier_view(d) for d in scoped]
 
-    # ── Context, and the two guards that matter more than any check ─────
     skip: set = set()
     protocols = protocol_model.list_protocols(status_filter="actif")
     by_dossier: dict = {}
@@ -3937,18 +3123,14 @@ def get_coverage_report(args: dict) -> dict:
                     next((d for d in scoped if d.get("id") == did), None),
                 ),
             }
-    # list_protocols swallows a read failure into []. Left unguarded,
-    # PROTO_ABSENT would then fire on EVERY dossier in scope — a
-    # false-manquement storm on a compliance report, which is worse than
-    # reporting nothing.
+    # Guard against list_protocols fail-open empty list so outages never trigger false PROTO_ABSENT.
     protocol_index_complete = bool(protocols) or not views
     if not protocol_index_complete:
         skip.update({"PROTO_ABSENT", "PROTO_REGIME"})
 
     client_ids = [cid for v in views for cid in v["client_ids"]]
     parties = partie_model.get_parties_bulk(client_ids) if client_ids else {}
-    # Same reasoning, and the stake is higher: never report a client as
-    # unverified because a read failed. That is a regulatory accusation.
+    # Never emit false unverified-KYC findings when contact batch read fails.
     kyc_checked = bool(parties) or not client_ids
     kyc_reason = ""
     if not kyc_checked:
@@ -4000,9 +3182,7 @@ def get_coverage_report(args: dict) -> dict:
             "findings": findings,
         })
 
-    # ── Cross-scope: the ghost task on a closed file ────────────────────
-    # These fire on CLOSED dossiers, so under the default « actif » filter
-    # they could never appear. One unfiltered dossier read classifies them.
+    # Cross-scope checks inspect closed dossiers using a single unfiltered read.
     cross: list[dict] = []
     if "TACHE_OUVERTE_DOSSIER_FERME" not in skip or \
             "PROTO_ACTIF_DOSSIER_FERME" not in skip:
@@ -4098,12 +3278,7 @@ def create_note(args: dict) -> dict:
 
 
 def _create_note_impl(args: dict) -> dict:
-    # An ABSENT dossier_id means « Général ». A SUPPLIED one must resolve:
-    # models/note._validate no longer requires a dossier, so a hallucinated
-    # UUID would otherwise be silently downgraded to a general note instead
-    # of erroring — research filed where nobody will look for it. The
-    # refusal message (advice tail included) is byte-identical to the
-    # pre-consolidation inline block.
+    # Absent dossier_id maps to « Général »; supplied dossier_id must resolve (never silent fallback).
     dossier_id, dossier = _resolve_write_dossier(
         args,
         required=False,
@@ -4119,22 +3294,14 @@ def _create_note_impl(args: dict) -> dict:
 
     stamp = f"*Note rédigée par Claude le {format_date_fr(_today_mtl())}*"
     content = f"{stamp}\n\n{body}"
-    # Post-condition on the EXACT string that will be stored. Checking the
-    # parts is not enough: TAG_RE's `[^<>]` body matches across newlines, so
-    # a join can create a match that neither half contained.
+    # Check joined stored text because TAG_RE spans newlines across parts.
     if not _survives_storage(content, note_model.CONTENT_MAX_LENGTH):
         raise ToolArgumentError(
             "Le contenu assemblé ne peut pas être enregistré intact. "
             + _CHEVRON_ADVICE
         )
 
-    # EXPLICIT whitelist — never `**args`. models/note.create_note used to
-    # honour a caller-supplied `id` and set() the whole document, so a stray
-    # `id` overwrote an existing note outright; it discards `id` and
-    # `vjournal_uid` since lot 1a (only the DAV create's `dav_id` keyword
-    # names a document), and this whitelist stays as the belt. `created_at`
-    # is still passthrough and would corrupt the VJOURNAL (a non-datetime
-    # created_at drops CREATED, the documented jtx Board NOT-NULL crash).
+    # Explicit field whitelist (never **args) so caller cannot pass id, vjournal_uid, or raw created_at.
     data = {
         "dossier_id": dossier_id,
         "dossier_file_number": dossier.get("file_number", ""),
@@ -4168,11 +3335,7 @@ def _append_to_note_impl(args: dict) -> dict:
             f"Note introuvable : {note_id}. Utilisez list_notes pour obtenir "
             "un note_id valide."
         )
-    # The « Théorie de la cause » is written through edit_analyse ONLY: an
-    # append at the END of the note would land after bloc H — outside every
-    # bloc, where the eight-heading structure the lawyer works in cannot
-    # place it. edit_analyse's append mode completes ONE bloc instead.
-    # Message describes, never quotes (Cloud Trace).
+    # Keep « Théorie de la cause » restricted to edit_analyse (appending after bloc H breaks structure).
     if existing.get("is_analyse"):
         raise ToolArgumentError(
             "Cette note est la théorie de la cause du dossier : elle ne se "
@@ -4188,14 +3351,9 @@ def _append_to_note_impl(args: dict) -> dict:
     current = existing.get("content", "") or ""
     combined = current + block
 
-    # Length FIRST: `_survives_storage` calls sanitize, which also truncates
-    # at the cap, so an over-long note would otherwise trip the chevron
-    # guard below and report the wrong reason.
+    # Check length before sanitize so over-length trips length error, not chevron error.
     projected = len(combined)
-    # Refuse BEFORE writing. security.sanitize truncates at
-    # CONTENT_MAX_LENGTH with no exception and no flag, and update_note
-    # then set()s the truncated document — the tail of the note would be
-    # permanently lost behind a success envelope.
+    # Refuse before writing because security.sanitize truncates silently at CONTENT_MAX_LENGTH.
     if projected > note_model.CONTENT_MAX_LENGTH:
         raise ToolArgumentError(
             f"La note est trop longue : {len(current)} caractères déjà "
@@ -4204,14 +3362,7 @@ def _append_to_note_impl(args: dict) -> dict:
             "avec create_note plutôt que de tronquer celle-ci."
         )
 
-    # THE join guard. `_clean_note_text` cleared the addition in isolation,
-    # but `update_note` sanitizes `current + block` as one string, and
-    # TAG_RE (`<[^<>]*>`) matches across newlines. An unpaired « < » already
-    # sitting in the note (legal for every other write path — the web form
-    # and DAV PUT both accept it) plus any « > » in the addition — a
-    # Markdown blockquote is the obvious one — makes the regex span the
-    # join and delete the tail of the lawyer's note, the separator, and the
-    # provenance stamp. Silently, behind an "appended: true" envelope.
+    # Re-check joined current + block so unpaired '<' + '>' across lines cannot trigger TAG_RE strip.
     if not _survives_storage(combined, note_model.CONTENT_MAX_LENGTH):
         raise ToolArgumentError(
             "Ajout refusé : combinés, la note existante et votre texte "
@@ -4227,15 +3378,7 @@ def _append_to_note_impl(args: dict) -> dict:
     dossier = (
         dossier_model.get_dossier(dossier_id) if dossier_id else _general_scope()
     )
-    # Whitelist of exactly one field: a stray dossier_id in the update would
-    # move the note between dossiers — and between DAV collections, leaving
-    # the origin collection un-bumped.
-    #
-    # Compare-and-set against the note this handler READ (plan rule 3):
-    # `combined` is that read plus the block, and update_note sets the
-    # whole content — so an edit landing in between (the phone, another
-    # tab, a parallel append) used to be ERASED under a success envelope.
-    # It is now refused, and nothing is written.
+    # Whitelist content only (no dossier_id move) and compare-and-set against read content.
     note, errors = note_model.update_note(
         note_id, {"content": combined},
         expected_etag=concurrency.etag_of(existing),
@@ -4251,13 +3394,8 @@ def _append_to_note_impl(args: dict) -> dict:
     return result
 
 
-# ════════════════════════════════════════════════════════════════════════
-# WP16 — the four entity creators (create-only, never modify, never delete)
-# ════════════════════════════════════════════════════════════════════════
 
-# task/hearing _sanitize_data caps EVERY string at 2000 characters — a far
-# lower ceiling than notes' 100k, and the same silent-truncation class the
-# note pre-checks exist for.
+# Tasks/hearings sanitize strings at 2000 chars; enforce length pre-check to prevent silent truncation.
 _ENTITY_FIELD_MAX = 2000
 # models/dossier sanitizes `sommaire` at 5000, everything else at 2000.
 _SOMMAIRE_MAX = 5000
@@ -4266,13 +3404,7 @@ _SOMMAIRE_MAX = 5000
 def _clean_entity_text(
     raw: str, field: str, limit: Optional[int] = None
 ) -> str:
-    """Length-then-chevron refusal at a field's REAL storage ceiling.
-
-    *limit* exists because the ceiling is not uniform: ``models/dossier``
-    sanitizes ``sommaire`` at 5000 and everything else at 2000. Refusing a
-    3000-character sommaire « because it exceeds 2000 » would be a refusal
-    naming a limit that does not apply to it.
-    """
+    """Enforce field-specific max length and chevron survival before model sanitization."""
     ceiling = _ENTITY_FIELD_MAX if limit is None else limit
     value = (raw or "").strip()
     if len(value) > ceiling:
@@ -4292,19 +3424,7 @@ def _clean_entity_text(
 def _resolve_write_dossier(
     args: dict, *, required: bool, advice: str = ""
 ) -> tuple[str, dict]:
-    """Resolve the write target dossier; refuse an unknown id, never
-    downgrade (the create_note rule). ``required=False`` allows the
-    « Général » fallback for agenda entities; ``advice`` appends a
-    tool-specific sentence to the « introuvable » refusal (create_note's
-    « n'omettez pas… » warning).
-
-    Read STRICTLY since the fixes of lot 4 (:func:`_read_dossier_strict`):
-    through the fail-open ``get_dossier`` a Firestore blip answered
-    « Dossier introuvable » — for every creator, the billing moves,
-    complete_dossier, the two registers — and sent the caller hunting
-    for a dossier that exists, or, worse, reaching for create_dossier.
-    A read failure now refuses « Le dossier n'a pas pu être lu —
-    réessayez. » (reason ``read_unavailable``), nothing written."""
+    """Resolve write target dossier strictly (outages raise ``read_unavailable``, never ``introuvable``)."""
     dossier_id = (args.get("dossier_id") or "").strip()
     if dossier_id:
         return dossier_id, _read_dossier_strict(dossier_id, advice=advice)
@@ -4328,13 +3448,7 @@ def _write_date(args: dict, key: str, *, required: bool) -> Optional[datetime]:
 
 
 def _resolve_phase_pair(args: dict) -> tuple[str, str]:
-    """The optional Phase O pair, with the schema-documented ergonomics.
-
-    Unknown codes never reach here (schema enums). ``sous_phase`` alone
-    derives its parent from the prefix; a phase alone imputes to its ``-00``;
-    a contradictory pair is refused in French BEFORE anything is written.
-    Both omitted → ``("", "")`` = non renseignée.
-    """
+    """Resolve optional litigation phase pair (``sous_phase`` implies parent; ``phase`` defaults to ``-00``; mismatches refuse)."""
     phase, sous = phases.resolve_pair(
         args.get("phase") or "", args.get("sous_phase") or ""
     )
@@ -4347,9 +3461,7 @@ def _resolve_phase_pair(args: dict) -> tuple[str, str]:
     return phase, sous
 
 
-# « The caller did not say where the record was before this write » — the
-# default of _entity_write_result's previous_dossier_id, distinct from None
-# and "" (a record that WAS in « Général »).
+# Sentinel distinguishing "move provenance omitted" from None/"" (« Général »).
 _UNCHANGED: Any = object()
 
 
@@ -4364,44 +3476,7 @@ def _entity_write_result(
     wrote: bool = True,
     previous_dossier_id: Any = _UNCHANGED,
 ) -> dict:
-    """Success payload for the WP16 creators and WP17 recorders.
-
-    DAV-exposed entities (task, hearing) carry ctag_bumped/dav_synced with
-    the exact semantics of the note tools; time entries, expenses and
-    dossier-array additions are not DAV-exposed and deliberately do NOT
-    fake those keys.
-
-    ``wrote=False`` means the call reached a NO-OP — ``complete_task`` on
-    a task already in the requested state, and since lot 1b every agenda
-    edit whose values are all already stored (``update_task``,
-    ``update_note``, ``reopen_task``, ``update_hearing``, the protocol
-    tools, an ``edit_analyse`` that changes nothing). Nothing
-    was stored, so nothing must sync: bumping a CTag there would tell
-    DavX5 to re-fetch a collection that did not change, and the two DAV
-    warnings would describe a write that never happened. This carried on
-    ``dry_run`` until 2026-08-27, which is why removing the preview would
-    have silently started bumping on a no-op — the parameter was doing
-    two unrelated jobs under one name. It has its own name now.
-
-    A no-op still EMITS ``ctag_bumped``/``dav_synced`` (both false) on a
-    DAV-exposed entity. The declared outputSchema REQUIRES them, so
-    skipping the whole block instead of skipping only the bump would ship
-    a payload a strict client rejects with nothing said on our side —
-    exactly what ``tests/test_mcp_output_schemas.py`` exists to catch, and
-    what it did catch the day ``wrote`` replaced ``dry_run`` here.
-
-    *previous_dossier_id* — where the record was BEFORE this write — is for
-    a write that can MOVE a DAV-exposed record to another dossier (lot
-    1b's movers: ``update_task``, ``update_note``, ``update_hearing``).
-    Passed, the resync is the full
-    relocation (:func:`_dav_resync`) and the payload gains
-    ``previous_collection_cleared``: ``false`` only when the record moved
-    and the OLD collection could not be told it left — a stale copy may
-    then stay on the phone in the old dossier. A tool that passes it must
-    declare the key (``output_schemas._entity_write_result(…,
-    relocates=True)``); a tool that does not never emits it, and
-    ``tests/test_mcp_dav_resync.py`` derives the pairing.
-    """
+    """Build write result payload (``wrote=False`` skips CTag bump on no-op edits while keeping required DAV keys)."""
     payload: dict[str, Any] = {
         verb: True,
         "entity_type": entity_type,
@@ -4455,12 +3530,6 @@ def _entity_write_result(
 
 
 # ── 34. get_reference_vocabulary (read) ─────────────────────────────────
-# Les vocabulaires que les modèles VALIDENT mais n'énumèrent jamais dans
-# leurs refus : « Domaine invalide. » ne dit pas quels domaines existent, et
-# rien parmi les outils de lecture n'exposait la taxonomie. Sans cette
-# fenêtre, la colonne « classification » du tableur ne pouvait qu'être
-# devinée — puis refusée. Toutes les sources sont des modules PURS ou des
-# tables en mémoire : aucune lecture Firestore, aucun littéral recopié.
 
 _VOCAB_CAP = 200
 
@@ -4482,9 +3551,7 @@ def _vocab_actions(domaine: str) -> list[dict]:
         {
             "code": a.code,
             "label": a.libelle,
-            # Le délai est INDICATIF et le dit : la taxonomie suggère, elle
-            # ne fixe jamais. « » là où la source ne porte pas de période
-            # propre est une valeur voulue, pas une lacune.
+            # Delays remain indicative; empty string means source defines no own delay.
             "note": a.delai or "",
         }
         for a in actions
@@ -4537,22 +3604,7 @@ def _vocab_phases() -> list[dict]:
     return rows
 
 
-# ── Les vocabulaires de l'ANALYSE documentaire ──────────────────────────
-#
-# Ils manquaient. Les 42 sous-natures, les 7 privilèges et les 14 codes de
-# preuve n'existaient pour un appelant que comme énums NUES du schéma de
-# `record_document_analysis` : sans libellé, sans ancrage légal, sans
-# niveau, et sans la `reserve` que `analyse_taxonomies` désigne pourtant
-# comme « le texte que l'INTERFACE doit rendre à côté du code ».
-#
-# La compétence collée les porte, et c'est la voie normale — mais elle est
-# du texte STATIQUE dans un Skill, que rien ne relie au code et dont aucun
-# test ne détecte la dérive. Ces quatre `kind` sont l'assurance : la table
-# elle-même, atteignable au moment où le modèle en a besoin.
-#
-# Tout tient dans le contrat existant `{code, label, note}` — l'information
-# se replie dans `note` plutôt que d'élargir un schéma de sortie que 53
-# outils partagent. Dérivé, jamais recopié.
+# Evidence-law / privilege vocabularies with legal anchors and reserves from pure tables.
 
 
 def _vocab_sous_natures() -> list[dict]:
@@ -4571,13 +3623,7 @@ def _vocab_sous_natures() -> list[dict]:
 
 
 def _vocab_privileges() -> list[dict]:
-    """Le vocabulaire le plus conséquent : il porte le NIVEAU.
-
-    La règle asymétrique du domaine vit ici — sous-estimer une protection
-    est un manquement (art. 60.4 du Code des professions), la surestimer
-    fait perdre du temps. La `reserve` entre donc dans la note : elle dit
-    ce qu'un code ne garantit PAS, et la taire serait pire que l'omettre.
-    """
+    """Serialize privilege vocabulary with asymmetric protection-level reserves."""
     from utils import analyse_taxonomies as tax
 
     lignes = []
@@ -4689,12 +3735,7 @@ def _legacy_label(entity_type: str, doc: dict) -> str:
 
 
 def find_imported(args: dict) -> dict:
-    """Retrouve ce qu'une reprise a déjà écrit, par son identifiant d'origine.
-
-    La protection anti-doublon DURABLE : la clé d'idempotence expire en 24 h
-    et une reprise s'étale sur des jours. Fail CLOSED — la question posée est
-    « dois-je créer ? », et le connecteur ne peut rien supprimer.
-    """
+    """Look up already-imported records by ``legacy_ref`` (fails closed so imports never duplicate)."""
     from models import find_by_legacy_ref
 
     legacy_ref = (args.get("legacy_ref") or "").strip()
@@ -4716,18 +3757,10 @@ def find_imported(args: dict) -> dict:
     return {"legacy_ref": legacy_ref, "matches": matches, "count": len(matches)}
 
 
-# ── Lot Q — helpers partagés par les écritures de reprise ───────────────
 
 
 def _supplied(args: dict, keys) -> dict:
-    """Les seules clés que l'appelant a RÉELLEMENT fournies.
-
-    Par PRÉSENCE, jamais ``args.get(k, defaut)``. Sur un modèle qui écrit le
-    document entier (``{**existing, **data}`` puis ``set()``), injecter un
-    défaut n'est pas une commodité : c'est une SUPPRESSION. La ligne la plus
-    dangereuse de la famille serait ``args.get("billable", True)`` — elle
-    refacturerait en silence une entrée délibérément non facturable.
-    """
+    """Return only keys explicitly present in *args* (prevents injecting defaults that overwrite stored values)."""
     return {k: args[k] for k in keys if k in args}
 
 
@@ -4743,27 +3776,12 @@ _ADDRESS_REQUIRED = ("street", "city", "province", "country")
 
 
 def _require_address_bloc(args: dict, prefix: str) -> dict:
-    """Les six clés d'un bloc d'adresse, ou aucune.
-
-    ``models/partie._normalize`` appelle ``utils/validators.apply_address_
-    defaults``, qui écrit Canada / Québec / Montréal DANS le dictionnaire de
-    l'appelant dès qu'une rue est présente et que ces clés sont vides ; et
-    ``update_partie`` fusionne ``{**existing, **data}``. Un contact torontois
-    envoyé avec une rue et sans ville est donc silencieusement DÉMÉNAGÉ — sur
-    une facture que le client recevra.
-
-    La règle est délibérément plus grossière que la logique de l'injecteur :
-    elle reste correcte si cette logique change.
-    """
+    """Require all 6 address fields together so partial updates never trigger silent Montréal defaults or clear fields."""
     keys = [f"{prefix}_{k}" for k in _ADDRESS_KEYS]
     present = [k for k in keys if k in args]
     if not present:
         return {}
-    # Every one of the six must be PRESENT, not merely non-empty. The block
-    # is written whole, so a key the caller omitted would go out as "" and
-    # ERASE the stored value on a correction — losing an apartment number or
-    # a postal code from the address a client is billed at. `unit` and
-    # `postal_code` may be sent empty; they may not be left unsaid.
+    # Require key presence for all 6 address keys (unit/postal_code may be "").
     absent = [k for k in keys if k not in args]
     if absent:
         raise ToolArgumentError(
@@ -4788,21 +3806,7 @@ def _require_address_bloc(args: dict, prefix: str) -> dict:
 
 
 def _bump_parties_ctag(doc: dict) -> bool:
-    """Le carnet d'adresses après l'écriture du contact *doc* ; rend son
-    succès.
-
-    Les parties sont exposées en CardDAV et ``models/partie.py`` ne touche
-    JAMAIS le carnet — l'appelant passe par ``services/carnet.py``, la porte
-    unique, qui bumpe le CTag ET retire du téléphone un contact qu'il ne
-    porte pas (un fournisseur), ou l'y remet. Sans elle, le contact est en
-    base, visible dans l'application, et le téléphone est faux : rien
-    n'échoue.
-
-    Avale sa propre panne, pour la raison de ``_bump_note_ctag`` : le contact
-    est DÉJÀ écrit, et laisser l'exception filer jusqu'au ``except Exception``
-    de ``endpoint._tools_call`` rapporterait une écriture commise comme un
-    échec — le modèle réessaierait et créerait un doublon.
-    """
+    """Sync CardDAV addressbook via ``services/carnet`` post-commit (swallows errors; keeps suppliers off phone)."""
     try:
         carnet.apres_ecriture_contact(doc)
         return True
@@ -4814,13 +3818,7 @@ def _bump_parties_ctag(doc: dict) -> bool:
 
 
 def _derive_court_metadata(court_file_number: str) -> dict:
-    """The judicial metadata a Québec court file number carries.
-
-    Extracted verbatim from ``complete_dossier`` so the three dossier write
-    paths derive it identically: a dossier citing a number its own cards
-    cannot explain is exactly what the web form's parse step exists to
-    prevent.
-    """
+    """Derive judicial court metadata from court file number (matches web parse step)."""
     parsed = reference.parse_court_file_number(court_file_number)
     greffe = parsed.get("greffe") or {}
     juridiction = parsed.get("juridiction") or {}
@@ -4837,19 +3835,7 @@ def _derive_court_metadata(court_file_number: str) -> dict:
 
 
 def _resolve_party_entries(raw: Any, label: str) -> list[dict]:
-    """Canonical party entries, every id RESOLVED server-side.
-
-    Two reasons this cannot be a pass-through. First
-    ``dossier._rebuild_party_mirrors`` subscripts ``c["id"]`` RAW, so an entry
-    without an id raises an uncaught KeyError inside the model — an HTTP 500,
-    not a validation error, and ``_validate`` never checks for the key.
-    Second, ``name`` and ``avocat_name`` are SNAPSHOTS the caller must not be
-    able to falsify: they are what a generated procedure cites.
-
-    Junk roles are REFUSED, where the web route drops them silently — a
-    connector that quietly discards half a party's roles reports a success
-    that is not one.
-    """
+    """Resolve every party id and snapshot names server-side (refuses junk roles rather than dropping)."""
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -4911,16 +3897,7 @@ def _resolve_party_entries(raw: Any, label: str) -> list[dict]:
 
 
 def _dossier_field_updates(args: dict, *, allow_clear: bool = False) -> dict:
-    """The shared classification/financial block, coerced, BY PRESENCE.
-
-    *allow_clear* separates the two tools that share this block.
-    ``complete_dossier`` FILLS what is empty, so an empty value is nothing to
-    do and is skipped. ``update_dossier`` REPLACES what it names, so an empty
-    string must actually clear a text field — and for a field it cannot
-    safely clear (a date, an amount, whose empty form is None or a derived
-    value) it REFUSES, rather than returning « updated: true » having quietly
-    done nothing to it.
-    """
+    """Coerce classification/financial updates by presence (``allow_clear=False`` skips blanks; ``True`` clears text fields)."""
     out: dict[str, Any] = {}
     for field, kind in _COMPLETABLE_FIELDS.items():
         if field not in args:
@@ -4949,13 +3926,7 @@ def _dossier_field_updates(args: dict, *, allow_clear: bool = False) -> dict:
 
 
 def _forum_warnings(before: dict, after: dict) -> list[str]:
-    """What ``normalize_forum`` silently discarded, said out loud.
-
-    It clears ``district_judiciaire`` for an administrative or federal forum
-    and FORCES ``court_file_number`` to « Préjudiciaire » before any
-    proceedings — both correct, both invisible. The same disclosure shape the
-    recomputed prescription date already gets.
-    """
+    """Surface fields silently normalized by ``normalize_forum`` (cleared district or forced « Préjudiciaire »)."""
     warnings: list[str] = []
     if before.get("district_judiciaire") and not after.get("district_judiciaire"):
         warnings.append(
@@ -4975,8 +3946,7 @@ def _forum_warnings(before: dict, after: dict) -> list[str]:
 
 
 def _dossier_entity(doc: dict) -> dict:
-    """A dossier write's entity snapshot — shared by every dossier writer
-    (lot 4b's refresh of a dossier's names reports it alone)."""
+    """Snapshot written dossier metadata (shared across dossier write results)."""
     return {
         "id": doc.get("id", ""),
         "dossier_id": doc.get("id", ""),
@@ -4993,14 +3963,7 @@ def _dossier_entity(doc: dict) -> dict:
 def _dossier_write_result(
     doc: dict, *, verb: str, warnings: list[str]
 ) -> dict:
-    """Success payload of a dossier write.
-
-    NO ctag keys: dossiers are not a DAV collection, and faking a sync that
-    does not exist is the failure the note tools' warning text exists to
-    avoid. A dossier created « fermé » simply is never advertised — there was
-    never a collection to drain, which is why create may set a status and
-    update may not.
-    """
+    """Dossier write payload (no DAV collection keys; creation allows closed initial status)."""
     derived = dossier_model.derive_prescription(doc)
     payload: dict[str, Any] = {
         verb: True,
@@ -5014,16 +3977,7 @@ def _dossier_write_result(
 
 
 def _clean_hours(raw: Any) -> float:
-    """Hours at TWO decimals — the quarter-hour a legacy practice billed in.
-
-    ``round(hours, 1)`` was silent corruption: ``round(0.25, 1) == 0.2``, so a
-    0.25 h line at 300 $/h stored 60,00 $ where the paper invoice printed
-    75,00 $ — and the invoice then failed its own reconciliation by a gap the
-    caller could not close. Anything finer than two decimals is REFUSED, at
-    the entry where the data is, rather than rounded and discovered three
-    calls later at the invoice. (The subset validator has no ``multipleOf``,
-    so this must be a handler check.)
-    """
+    """Validate hours at <= 2 decimals (refuses finer precision rather than rounding silently)."""
     try:
         hours = float(raw or 0)
     except (TypeError, ValueError):
@@ -5041,16 +3995,7 @@ def _clean_hours(raw: Any) -> float:
 
 
 def _optional_phase_pair(args: dict) -> Optional[tuple[str, str]]:
-    """The phase pair ONLY when the caller named one; ``None`` otherwise.
-
-    ``_resolve_phase_pair({})`` returns ``("", "")``, and the models write the
-    whole document — so writing that pair on an edit that never mentioned a
-    phase would ERASE a stored classification. When either key IS present,
-    BOTH are written: the models only call ``apply_sous_phase_default``, which
-    imputes but never REPAIRS (``models.task`` has a repair path, time entries
-    and expenses do not), so a phase-only retag against a foreign stored
-    sub-code would be rejected by ``_validate``.
-    """
+    """Return phase pair only when supplied so edits without phase keys leave existing classification intact."""
     if "phase" not in args and "sous_phase" not in args:
         return None
     return _resolve_phase_pair(args)
@@ -5060,31 +4005,7 @@ def _stale_message(
     tool: str, subject: str, current: Optional[dict], *, bulk: bool = False,
     readers: Optional[tuple[str, ...]] = None,
 ) -> str:
-    """The French refusal of an outdated edit — naming WHEN, never WHAT.
-
-    The time of the last write is named (it tells the caller its read is
-    old, and by how much); the path of that write is NOT: a maintenance
-    script regenerates an etag without stamping ``updated_via``, so naming
-    the via could name the wrong writer. Content is never quoted. The
-    readers named are the tool's own ``"etag_readers"`` declaration — the
-    same ones its ``expected_etag`` description names.
-
-    The remedy names « l'enregistrement », never a pronoun: the subjects
-    differ in gender (« Ce contact », « Cette entrée de temps »), and a
-    « Relisez-le » after a feminine subject is a French error on a text
-    the caller reads. *bulk* is the per-row reason of a batch
-    reclassification: a batch item accepts no ``expected_etag`` (its schema
-    refuses one), so telling that caller to « redo it with the current
-    etag » would send it straight into a schema refusal — the remedy there
-    is to re-read the row and send it again.
-
-    A tool that accepts NO ``expected_etag`` at all (``append_to_note``,
-    ``complete_task``, the three dossier recorders) still compare-and-sets
-    against its own read (plan rule 3); its remedy is « re-read, then send
-    the call again » — never « with its current etag », an argument its
-    schema refuses — and it names its *readers* explicitly, since it
-    declares no ``"etag_readers"``.
-    """
+    """Build French optimistic-concurrency refusal naming last-write timestamp only (gender-neutral wording)."""
     when = iso_mtl(_as_utc((current or {}).get("updated_at")))
     last = f" (dernière écriture : {when})" if when else ""
     named = readers if readers is not None else (
@@ -5115,8 +4036,6 @@ def _stale_refusal(
     tool: str, subject: str, current: Optional[dict],
     readers: Optional[tuple[str, ...]] = None,
 ) -> ToolArgumentError:
-    # A LITERAL reason code, as every refusal's (test_mcp_jsonrpc sweeps it
-    # and requires it documented under `mcp_write_refused`).
     return ToolArgumentError(
         _stale_message(tool, subject, current, readers=readers),
         reason="stale_etag",
@@ -5126,20 +4045,7 @@ def _stale_refusal(
 def _expected_etag(
     args: dict, existing: dict, *, tool: str, subject: str
 ) -> str:
-    """The etag the model must commit against (plan rule 3).
-
-    * The caller named one: it must still be the stored one, or the call is
-      refused HERE — before any domain guard or payload work, because the
-      useful answer to an outdated view is « re-read », not the first field
-      error the outdated view happens to trip.
-    * The caller named none: the handler compare-and-sets against the etag
-      it has JUST read. Its guards and its payload were computed from that
-      read — the append-only party arrays, the invoiced wall, the phase
-      already carried — so a write landing between it and the commit must
-      be refused, never silently overwritten.
-
-    ``''`` is a real value: the etag of a legacy record that never had one.
-    """
+    """Verify caller ``expected_etag`` first, or compare-and-set against handler's own read."""
     current = concurrency.etag_of(existing)
     if "expected_etag" in args:
         wanted = str(args.get("expected_etag") or "")
@@ -5150,29 +4056,13 @@ def _expected_etag(
 
 
 def _raise_if_outcome_uncertain(errors: list[str], *, reread: str) -> None:
-    """Raise the model's uncertain-create answer (finitions, robustness-1)
-    as the connector's « outcome uncertain » refusal, KEEPING the
-    idempotency claim.
-
-    The creators that mint a fresh uuid4 read the id back when their write
-    raises (``concurrency.settle_failed_create``); only when that read-back
-    fails too do they answer ``WRITE_OUTCOME_UNCERTAIN_ERROR`` — the record
-    MAY exist. Raised as a plain refusal, ``run_write`` would RELEASE the
-    claim, even under the ``required`` policy, and the same-key retry the
-    protocol prescribes would write a second record under a new uuid4 — up
-    to 60 occurrences for a series, a billable row the next invoice sweeps.
-    With ``keep_claim`` the same-key retry is refused « en cours » /
-    « interrompu » instead. *reread* names the read that tells.
-    """
+    """Convert ``WRITE_OUTCOME_UNCERTAIN_ERROR`` into a ``keep_claim=True`` refusal so retries never duplicate."""
     if concurrency.is_outcome_uncertain(errors):
         raise _outcome_uncertain_refusal(reread=reread)
 
 
 def _outcome_uncertain_refusal(*, reread: str) -> ToolArgumentError:
-    """The refusal :func:`_raise_if_outcome_uncertain` raises — built here so
-    a handler that learns of the uncertainty from a SERVICE refusal (a
-    generation's ``save_uncertain``, the « incertain » lot) raises the very
-    same one, ``keep_claim`` included."""
+    """Shared ``keep_claim=True`` refusal for uncertain write outcomes."""
     return ToolArgumentError(
         "Issue INCERTAINE : " + concurrency.WRITE_OUTCOME_UNCERTAIN_ERROR
         + f" Relisez {reread} AVANT toute nouvelle tentative : si "
@@ -5188,20 +4078,7 @@ def _raise_if_stale(
     reread: Callable[[], Optional[dict]],
     readers: Optional[tuple[str, ...]] = None,
 ) -> None:
-    """Turn the model's concurrency refusal into the named French refusal.
-
-    The model refuses when a write landed between the handler's read and
-    the commit; *reread* fetches the record again, best-effort, only to name
-    the time of that write.
-
-    It also names the model's FAILED-READ refusal (finitions, sync-3):
-    ``update_hearing`` / ``update_task`` / ``update_note`` /
-    ``update_partie`` re-read strictly and answer
-    ``concurrency.READ_UNAVAILABLE_ERROR`` when that read fails — raised here
-    under reason ``read_unavailable`` (the stop-the-batch signal of
-    OBSERVABILITY.md), never the « … introuvable » their fail-open getters
-    used to report about a record that exists.
-    """
+    """Map concurrency stale/unreadable errors to named French refusals (``read_unavailable`` on failed re-reads)."""
     if concurrency.is_read_unavailable(errors):
         raise ToolArgumentError(concurrency.READ_UNAVAILABLE_ERROR,
                                 reason="read_unavailable")
@@ -5215,18 +4092,7 @@ def _raise_if_stale(
 
 
 def _refuse_if_invoiced(row: dict, kind: str) -> None:
-    """Refuse an edit on an invoiced row, before the model is reached.
-
-    The model refuses too; this pre-read exists so the refusal NAMES the
-    invoice and the way out instead of surfacing a bare model error. (It
-    was written for the `dry_run` contract, removed 2026-08-27, and is
-    kept for the message.) The remedy named is real — voiding the invoice
-    releases every source still attached to it (``void_invoice_report``
-    sets invoiced back to False), and since lot 3b the connector can void
-    it too (``update_invoice``, status annulée) — REFUSED while a payment
-    stands on the invoice (reverse it first, in the application). The
-    number is never given back.
-    """
+    """Pre-check invoiced state so refusal names the blocking invoice and void path."""
     if not row.get("invoiced"):
         return
     raise ToolArgumentError(
@@ -5245,12 +4111,7 @@ def _refuse_if_invoiced(row: dict, kind: str) -> None:
 
 
 def _apply_legacy_ref(args: dict, data: dict, collection: str) -> None:
-    """Carry the import anchor onto a create, refusing a collision.
-
-    One keyed query per create — the point of the anchor is that a resumed
-    import finds what it already wrote instead of writing it twice, and
-    detection without refusal would only report the damage after the fact.
-    """
+    """Attach import anchor ``legacy_ref`` and refuse duplicates before creating."""
     ref = _legacy_ref_of(args)
     if not ref:
         return
@@ -5259,19 +4120,13 @@ def _apply_legacy_ref(args: dict, data: dict, collection: str) -> None:
 
 
 def _legacy_ref_of(args: dict) -> str:
-    """The cleaned ``legacy_ref`` a create names, or "" when it names none.
-
-    One reading for :func:`_apply_legacy_ref` and the bulk creators' in-batch
-    duplicate check, so the two can never disagree on what « the same
-    reference » is. Raises the field's refusal (too long, chevrons)."""
+    """Normalize ``legacy_ref`` consistently for single and bulk duplicate checks."""
     if "legacy_ref" not in args:
         return ""
     return _clean_entity_text(str(args["legacy_ref"] or ""), "legacy_ref")
 
 
-# The refusal of a collision check whose query FAILED. Every caller runs the
-# check before its first write, so « rien n'a été enregistré » is true of
-# each of them.
+# Refusal emitted when legacy_ref collision query fails before writes.
 _LEGACY_REF_UNREADABLE = (
     "La vérification de la référence d'origine n'a pas pu être lue — "
     "réessayez ; rien n'a été enregistré."
@@ -5279,25 +4134,7 @@ _LEGACY_REF_UNREADABLE = (
 
 
 def _refuse_legacy_ref_collision(collection: str, legacy_ref: str) -> None:
-    """Un legacy_ref déjà pris est un doublon en préparation.
-
-    Requête à clé, donc bon marché — contrairement à un rapprochement de noms
-    qui balaierait toute la collection à CHAQUE création, soit O(N²) sur
-    l'opération même qui crée N contacts. C'est aussi la seule identité
-    EXACTE dont dispose une reprise ; ``utils/rapprochement`` propose et ne
-    tranche jamais, par doctrine.
-
-    Une requête qui ÉCHOUE refuse sous ``read_unavailable`` (2026-09-30),
-    jamais une exception brute. ``find_by_legacy_ref`` lève à dessein — une
-    erreur avalée se lirait « absent » et frapperait un doublon —, mais levée
-    telle quelle elle sortait du gestionnaire comme une erreur interne, et
-    ``run_write`` GARDE la réservation d'un outil à clé REQUISE pour toute
-    autre exception qu'un refus : la même clé était ensuite refusée « encore
-    en cours » puis « interrompu », pour un appel qui n'avait rien écrit
-    (la vérification précède toute écriture chez chacun des appelants). Le
-    refus libère la réservation, dit « réessayez », et arrête un lot sous
-    son propre motif — un créateur en lot fait jusqu'à 50 de ces requêtes.
-    """
+    """Check exact ``legacy_ref`` key (O(1)) and fail closed under ``read_unavailable`` (releases claim safely)."""
     if not legacy_ref:
         return
     from models import find_by_legacy_ref
@@ -5379,21 +4216,7 @@ def get_import_audit(args: dict) -> dict:
         items = invoice_model.list_line_items(inv.get("id", ""))
         invoice_blocks.append({"invoice": inv, "line_items": items})
 
-    # A truncated source window would make an invoice's own line items look
-    # orphaned. Suppress the two checks that compare against it rather than
-    # manufacture a « source introuvable » out of a paging boundary — the
-    # coverage report's rule: a shortened report must never pass for a clean
-    # one, and it must never accuse an import that is actually fine.
-    # Two ways the source population can be untrustworthy, and BOTH must
-    # suppress the checks that compare an invoice's line items against it.
-    # A truncated page is the obvious one. The second is a swallowed read:
-    # list_*_page fails OPEN to ([], None), so a Firestore blip is
-    # indistinguishable from « this dossier has no work » — and then every
-    # line item on every invoice looks orphaned, producing IMP-03/IMP-06
-    # manquements against an import that is perfectly fine. When the
-    # invoices themselves cite sources and the source population came back
-    # empty, the state is ambiguous, so we suppress and SAY SO rather than
-    # accuse.
+    # Suppress source-comparison checks on truncated or ambiguous empty source reads to avoid false manquements.
     cites_sources = any(
         (item.get("source_id") or "")
         for block in invoice_blocks
@@ -5466,10 +4289,7 @@ def get_import_audit(args: dict) -> dict:
 
 # ── 37. create_partie (WRITE) ───────────────────────────────────────────
 
-# Les champs d'identité que les deux outils de contact adressent. NI la
-# conformité (identity_verified*, conflict_check*, kyc_document_ids), NI les
-# mandataires, NI birth_date : une machine n'atteste pas qu'une identité a
-# été vérifiée, et un `mandataires: []` partiel effacerait la liste.
+# Addressable contact identity fields only (excludes compliance, mandataires, and birth_date).
 _PARTIE_TEXT_FIELDS = (
     "prefix", "first_name", "middle_name", "last_name", "suffix",
     "organization_name", "trade_name", "governing_law", "language", "gender",
@@ -5508,15 +4328,7 @@ def _partie_entity(doc: dict) -> dict:
 
 
 def _partie_write_result(doc: dict, *, verb: str, wrote: bool = True) -> dict:
-    """Success payload of a contact write — and its CardDAV bump.
-
-    ``wrote=False`` is a NO-OP (lot 4b: a representation or a compliance
-    status already so): nothing was stored, so nothing is bumped — a bump
-    would tell DavX5 to re-fetch an addressbook that did not change — and
-    both sync keys read ``false`` with no warning, the
-    ``_entity_write_result(wrote=)`` rule. The keys are still EMITTED: the
-    declared outputSchema requires them.
-    """
+    """Contact write result with CardDAV sync flags (``wrote=False`` skips bump while keeping required keys)."""
     payload: dict[str, Any] = {
         verb: True,
         "entity_type": "partie",
@@ -5529,9 +4341,7 @@ def _partie_write_result(doc: dict, *, verb: str, wrote: bool = True) -> dict:
         return payload
     bumped = _bump_parties_ctag(doc)
     payload["ctag_bumped"] = bumped
-    # Visibility, never the bump alone (the closed-dossier rule of
-    # _entity_write_result): a « fournisseur » is never in DavX5's address
-    # book (services/carnet.py), so the phone never sees it.
+    # Suppliers are excluded from CardDAV visibility even when CTag bumps.
     payload["dav_synced"] = bumped and contact_roles.in_address_book(doc)
     if not bumped:
         payload["warnings"].append(
@@ -5553,9 +4363,7 @@ def _create_partie_impl(args: dict) -> dict:
     data = _partie_payload(args)
     data["type"] = partie_type
 
-    # XOR miroir : le validateur du connecteur ne connaît pas oneOf, donc le
-    # contrôle vit ici. Il refuse en français, en nommant le champ, avant
-    # que le modèle ne soit atteint.
+    # Enforce mutual exclusion of personal/business names (validator lacks oneOf).
     if partie_type == "individual" and not data.get("last_name", "").strip():
         raise ToolArgumentError(
             "Un contact « individual » exige `last_name`."
@@ -5601,7 +4409,7 @@ def _update_partie_impl(args: dict) -> dict:
     partie_id = (args.get("partie_id") or "").strip()
     if not partie_id:
         raise ToolArgumentError("`partie_id` est requis.")
-    # STRICT (finitions, sync-6): an outage is never « Contact introuvable ».
+    # Strict read: outages raise read_unavailable rather than « Contact introuvable ».
     existing = _read_for_write(partie_model.get_partie_strict, partie_id,
                                unreadable=_PARTIE_UNREADABLE)
     if existing is None:
@@ -5615,10 +4423,7 @@ def _update_partie_impl(args: dict) -> dict:
     )
 
     data = _partie_payload(args)
-    # `id` n'est PAS adressable au schéma, et ne doit jamais l'être : le
-    # modèle fusionne sans le re-fixer, donc un id fourni corromprait le CHAMP
-    # id sans changer le chemin du document — ce qui casse en silence la
-    # pagination par curseur et les scans de mandataires.
+    # Reject `id` in schema/payload so cursor pagination and mandataire scans stay intact.
     data.pop("id", None)
     if not data:
         raise ToolArgumentError(
@@ -5640,18 +4445,7 @@ def _update_partie_impl(args: dict) -> dict:
     return _partie_write_result(partie, verb="updated")
 
 
-# ══════════════════════════════════════════════════════════════════════
-# Lot 4b — CONTACTS: a contact's representations, and the PRESUMED
-# compliance inscription (D7)
-# ══════════════════════════════════════════════════════════════════════
-#
-# Both write a contact through models/partie — the one-representation
-# helpers of lot 4a, and update_kyc_status with source « mcp » — whose
-# rules every path meets (the forward and reverse mandataire rules, the
-# « never over the lawyer's attestation » rule). Contacts ARE DAV-exposed
-# (CardDAV): every write bumps « parties » through _partie_write_result,
-# even though vCard carries neither mandataires nor compliance — the etag
-# moves, and without the bump DavX5's next If-Match PUT answers 412.
+# Contact mandataires and presumed KYC writes (bump CardDAV CTag so DavX5 etags stay current).
 
 _PARTIE_SUBJECT = "Ce contact a été modifié"
 _PARTIE_NOT_FOUND = (
@@ -5671,10 +4465,7 @@ _PARTIE_UNREADABLE = (
 
 
 def _read_partie_for_write(partie_id: str) -> dict:
-    """The contact, read STRICTLY — an outage is never « introuvable » (the
-    fail-open get_partie would send the caller hunting for, or re-creating,
-    a contact that exists; review of lot 4b step 3). An id that cannot name
-    one record is « introuvable », never read (see :func:`_read_for_write`)."""
+    """Read contact strictly so outages raise ``read_unavailable`` instead of « introuvable »."""
     if not document_model.is_addressable_id(partie_id):
         existing = None
     else:
@@ -5690,10 +4481,7 @@ def _read_partie_for_write(partie_id: str) -> dict:
 
 
 def _other_partie_exists(partie_id: str) -> bool:
-    """Whether the contact a link NAMES (a mandataire, a party's lawyer)
-    exists — read strictly, so an outage refuses as unreadable instead of
-    « introuvable ». An id that cannot name one record exists nowhere
-    (see :func:`_read_for_write`)."""
+    """Verify linked contact exists strictly (outages raise ``read_unavailable``)."""
     if not document_model.is_addressable_id(partie_id):
         return False
     try:
@@ -5760,8 +4548,6 @@ def _update_partie_mandataire_impl(args: dict) -> dict:
          and str(e.get("id") or "").strip() == mandataire_id), None)
 
     if action == "add":
-        # Named here, where the model would say only « Mandataire
-        # introuvable » without the way to find a valid id.
         if not _other_partie_exists(mandataire_id):
             raise ToolArgumentError(
                 f"Mandataire introuvable : {mandataire_id}. Utilisez "
@@ -5826,13 +4612,9 @@ def _update_partie_mandataire_impl(args: dict) -> dict:
     return payload
 
 
-# ── record_kyc_status (WRITE — ATTEST, PRESUMED) ─────────────────────────
-
-# The tool's check names → fields: the one mapping of utils/kyc, which the
-# registry's enum derives from too.
+# ── record_kyc_status (WRITE — PRESUMED) ───────────────────────────────
 _KYC_CHECK_FIELDS = kyc.CHECK_FIELDS
-# models/partie sanitizes every string at 2000: a combined text past it
-# would be TRUNCATED in silence — refused instead, before the model.
+# Length-check combined notes early against 2000-char model sanitization cap.
 _KYC_NOTES_CEILING = 2000
 _KYC_NOTE_MAX = 1000
 _KYC_NOT_A_CLIENT = (
@@ -5853,9 +4635,7 @@ _KYC_LAWYERS = (
 
 
 def _require_kyc_client(existing: dict, partie_id: str) -> None:
-    """The fiche shows its Conformité section to a « client » contact and
-    to any client of a dossier (routes/parties) — the connector inscribes
-    nowhere the lawyer could not see it, and so never confirm it."""
+    """Ensure contact is a client (or linked to a dossier as client) so KYC section stays visible for confirmation."""
     if existing.get("contact_role") == "client":
         return
     try:
@@ -5868,10 +4648,7 @@ def _require_kyc_client(existing: dict, partie_id: str) -> None:
 
 
 def _kyc_notes_with(existing: dict, field: str, raw: str) -> str:
-    """The check's notes with *raw* APPENDED under a dated line — the
-    STORED string, checked whole (the append_to_note lesson: TAG_RE spans
-    lines, so an unpaired « < » already stored plus a « > » in the addition
-    would delete ACROSS the join — each half survives alone)."""
+    """Append dated note line and validate combined text survival before sanitization."""
     note = raw.strip()
     if len(note) > _KYC_NOTE_MAX:
         raise ToolArgumentError(
@@ -5980,9 +4757,7 @@ def _record_kyc_status_impl(args: dict) -> dict:
             "La vérification est déjà dans cet état : rien n'a été écrit."
         )
     if presumed:
-        # Quoted as the fiche composes it (routes/parties._kyc_view): the
-        # badge « <statut> (présumé) », then « inscrit par Claude le <jour>
-        # — à confirmer » — never a wording the lawyer will not find there.
+        # Match fiche badge wording so UI confirmation matches connector wording.
         stored = kyc.stored_status(doc, field)
         inscribed = _as_utc(doc.get(kyc.date_key(field)))
         day = (format_date_fr(inscribed.astimezone(MTL).date())
@@ -6003,9 +4778,7 @@ def _record_kyc_status_impl(args: dict) -> dict:
         )
     if (wrote and status_before == "conflit_détecté"
             and kyc.stored_status(doc, field) != "conflit_détecté"):
-        # A presumed conflict is an ALARM the lawyer may not have seen yet;
-        # replacing it (with « vérifié » or a withdrawal) must never pass
-        # in silence — under-warning is the side that costs.
+        # Warn loudly when overwriting a presumed conflict.
         warnings.append(
             "Vous remplacez un CONFLIT D'INTÉRÊTS présumé que ce connecteur "
             "avait inscrit : dites-le au juriste — la fiche ne le montre plus "
@@ -6047,24 +4820,7 @@ def _billing_edit(
     tool: str,
     stale_subject: str,
 ) -> dict:
-    """Shared body of the two billing editors.
-
-    Presence-only whitelist throughout — the most dangerous line of the
-    family would be ``args.get("billable", True)``: it would silently re-bill
-    an entry deliberately marked non-billable AND rematerialise its amount,
-    the model recomputing on every save. Same for a defaulted ``taxable``,
-    which would add QST to a non-taxable disbursement.
-
-    ``dossier_id`` (lot 3b) MOVES the row, by the ONE rule of
-    ``models/billing_move`` — through *mover* (``move_time_entry`` /
-    ``move_expense``: a partial write of the dossier link and its two
-    labels, nothing else) when it is the only change, through *updater*
-    (which applies the same rule inside its own transaction) when fields
-    change with it. The « from » confirmation the move demands is the
-    dossier this handler READ; the etag it compares against is that read's,
-    so a row moved or edited since is refused, never re-filed on a stale
-    view. The target is resolved first, like every write's dossier.
-    """
+    """Shared billing edit flow (presence-only updates to avoid re-enabling billable/taxable defaults; supports dossier moves)."""
     row_id = (args.get(id_key) or "").strip()
     if not row_id:
         raise ToolArgumentError(f"`{id_key}` est requis.")
@@ -6076,11 +4832,7 @@ def _billing_edit(
     if existing is None:
         raise ToolArgumentError(f"{kind} introuvable : {row_id}.")
     stored_dossier = str(existing.get("dossier_id") or "")
-    # A call naming ONLY the dossier the row is already in is the replay of
-    # a move that succeeded — answered BEFORE the etag, like the model's own
-    # move (review of lot 3b): the move regenerated the etag, so the
-    # caller's pre-move expected_etag would otherwise read as a false
-    # conflict. Nothing is written either way.
+    # Moving to current dossier is a no-op (checked pre-etag so replays never falsely conflict).
     if ("dossier_id" in args
             and str(args.get("dossier_id") or "").strip() == stored_dossier
             and stored_dossier
@@ -6162,8 +4914,7 @@ def _billing_edit(
     if errors:
         raise ToolArgumentError("; ".join(errors))
     if target is not None and not moved:
-        # The model found the row already in the target (a concurrent move
-        # to the same dossier): it wrote nothing, and says so.
+        # Concurrent move already landed in target dossier.
         return _entry_unmoved(row, kind, entity_type, entity_builder)
     return {
         "updated": True,
@@ -6171,8 +4922,7 @@ def _billing_edit(
         "entity": entity_builder(row),
         "moved": moved,
         "previous_dossier_id": stored_dossier if moved else None,
-        # Judged on the row AS WRITTEN: a rate or a phase changed in the
-        # same call is the one the warnings must speak of.
+        # Compute warnings from post-write row.
         "warnings": (_move_warnings(row, target, entity_type,
                                     phase_changed="phase" in data)
                      if moved else []),
@@ -6181,7 +4931,7 @@ def _billing_edit(
 
 def _entry_unmoved(row: dict, kind: str, entity_type: str,
                      entity_builder) -> dict:
-    """The row is already filed in the dossier asked for — nothing written."""
+    """No-op payload when billing row is already in target dossier."""
     return {
         "updated": True,
         "entity_type": entity_type,
@@ -6194,11 +4944,9 @@ def _entry_unmoved(row: dict, kind: str, entity_type: str,
 
 def _move_warnings(row: dict, target: dict, entity_type: str, *,
                    phase_changed: bool = False) -> list[str]:
-    """What a billing row's move changes beyond its dossier — said, never
-    silently absorbed. *row* is the row as WRITTEN."""
+    """Report cross-dossier budget/invoice impacts of a billing move from written *row*."""
     out: list[str] = []
-    # A non-billable time entry counts in no budget (aggregate_actuals
-    # skips it): saying both budgets change would be false.
+    # Non-billable entries do not affect dossier budgets.
     if entity_type != "time_entry" or row.get("billable"):
         out.append(
             "Le budget des deux dossiers change : la consommation de cette "
@@ -6302,20 +5050,8 @@ def update_expense(args: dict) -> dict:
     )
 
 
-# ── 44-47. set_*_phase (+_bulk) (WRITE — reclassement de phase) ─────────
-#
-# The ONLY writes in the connector that pass the `invoiced` wall, and the
-# reason they may is that the wall protects the invoice's MONEY figures
-# while `phase`/`sous_phase` appear on NO invoice: line items are
-# independent copies with no phase field, no gabarit placeholder resolves
-# one, no DAV serializer emits one. They feed `budget.aggregate_actuals`,
-# which counts billed work — which is precisely why a billed entry left
-# unphased skews the dossier's budget-vs-actuals view.
-#
-# `update_time_entry` / `update_expense` keep their refusal INTACT. That is
-# not timidity: their refusal is what makes their own output schemas
-# (« invoiced: always false ») true, and it is what keeps a money field one
-# guard away from a caller that only meant to retag.
+# ── 44-47. set_*_phase (+_bulk) (WRITE) ──────────────────────────────────
+# Allowed on invoiced rows because phases never affect frozen invoice totals (line items omit phases).
 
 
 _PHASE_NO_CODE = (
@@ -6325,15 +5061,7 @@ _PHASE_NO_CODE = (
 
 
 def _phase_request_rows(items: list, id_key: str) -> list[dict]:
-    """One normalized request row per item, IN ORDER.
-
-    ``reason`` set means the item is refused before anything is read — a
-    blank id, no code at all, or a pair whose sub-code belongs to another
-    phase. These are per-ITEM refusals on purpose: they name exactly what
-    to fix and let the other rows through. The one whole-call refusal is
-    the duplicate id below, because a row named twice with two codes has no
-    single intended outcome to report.
-    """
+    """Validate/normalize bulk phase entries in order (per-item refusals except whole-call duplicate IDs)."""
     rows: list[dict] = []
     for item in items:
         row_id = str((item or {}).get(id_key) or "").strip()
@@ -6349,19 +5077,13 @@ def _phase_request_rows(items: list, id_key: str) -> list[dict]:
             rows.append(row)
             continue
         try:
-            # Same resolution as every other phased write: sous_phase alone
-            # derives its parent, phase alone imputes to « -00 », and a
-            # contradictory pair is refused BEFORE anything is written.
+            # Resolve phase pair consistently; contradictions refuse before write.
             row["phase"], row["sous_phase"] = _resolve_phase_pair(item)
         except ToolArgumentError as exc:
             row["reason"] = str(exc)
             rows.append(row)
             continue
-        # The model validates too — but `run_write` short-circuits a dry run
-        # WITHOUT calling it, so a code the schema enum happens not to cover
-        # (a direct call, a widened enum) would be previewed as « applied »
-        # and refused for real. Repeating the model's own check here is what
-        # keeps the two answers identical.
+        # Pre-check phase vocabulary so refusals identify row indices.
         invalid = phases.validate_pair(row)
         if invalid:
             row["reason"] = "; ".join(invalid)
@@ -6416,22 +5138,7 @@ def _set_phase_impl(
     tool: str,
     stale_subject: str,
 ) -> dict:
-    """Shared body of the four reclassification tools.
-
-    Every guard runs in the handler, ahead of the model, so a refusal names
-    the offending row rather than surfacing a bare model error. The bulk
-    form reports line by line in the ORDER ASKED, which is what makes a
-    reclassification pass auditable against the request that produced it.
-
-    Concurrency (plan rule 3). Every CHANGED row is compare-and-set: against
-    the caller's ``expected_etag`` on the single tool when given, otherwise
-    — and always on the bulk tools, which take no per-row token — against
-    the etag of the row this handler has just read. A row already carrying
-    the requested code is answered « unchanged » before any comparison:
-    nothing can be lost by not writing, and refusing the no-op would break
-    the replayability these tools promise. *tool* is the SINGLE tool's name
-    (its ``etag_readers`` name the re-read in a refusal), for both forms.
-    """
+    """Shared single/bulk phase reclassification (in-order per-row results; compare-and-sets every changed row)."""
     if bulk:
         items = args.get("entries") or []
         if not items:
@@ -6450,8 +5157,7 @@ def _set_phase_impl(
     _refuse_duplicate_ids(rows, id_key)
 
     readable = [r["id"] for r in rows if r["id"] and r["reason"] is None]
-    # Fails CLOSED by design (models.*.get_*_bulk propagates): degraded to
-    # {} it would manufacture « introuvable » for every single row.
+    # Fail closed on bulk read error rather than fabricating « introuvable ».
     fetched = bulk_getter(readable) if readable else {}
 
     results: list[dict] = []
@@ -6464,9 +5170,7 @@ def _set_phase_impl(
             continue
         doc = fetched.get(row["id"])
         if doc is None:
-            # The getters swallow a read error into a missing key, so the
-            # model cannot tell « absent » from « unreadable » — and saying
-            # only one of the two would be a guess.
+            # Ambiguous missing key on fail-open getters reports unknown state conservatively.
             row["reason"] = f"Ligne introuvable ou illisible : {row['id']}."
             refused += 1
             results.append(_phase_result_row(row, None, "refused"))
@@ -6478,9 +5182,7 @@ def _set_phase_impl(
             unchanged += 1
             results.append(_phase_result_row(row, doc, "unchanged"))
             continue
-        # Raises the named refusal when the single tool's caller presented
-        # an etag the row no longer carries; the bulk form has none to
-        # present, so it compares against its own read.
+        # Compare against caller etag on single calls, or against own read on bulk.
         expected = (
             _expected_etag(args, doc, tool=tool, subject=stale_subject)
             if not bulk else concurrency.etag_of(doc)
@@ -6490,10 +5192,7 @@ def _set_phase_impl(
             expected_etag=expected,
         )
         if concurrency.is_stale(errors):
-            # A write landed on this row between the read above and the
-            # commit. The single tool raises the named refusal; the bulk
-            # form reports it on the row and lets the others through. Only
-            # WHEN is named, never the content.
+            # Concurrent write landed between read and commit.
             if not bulk:
                 _raise_if_stale(
                     errors, tool=tool, subject=stale_subject,
@@ -6527,14 +5226,10 @@ def _set_phase_impl(
         )
 
     if not bulk:
-        # The single tools raise on a refusal, like every other corrector —
-        # a caller that named one row wants an error, not a report of one.
+        # Single calls raise refusals directly; bulk calls return per-row status.
         if results[0]["outcome"] == "refused":
             raise ToolArgumentError(results[0]["reason"])
-        # The entity is built from the row AS WRITTEN (the model hands back
-        # the stored document, new etag included), never from the pre-write
-        # read: its etag is what the next guarded edit must present, and the
-        # pre-write one would be refused as stale on the very next call.
+        # Build entity from post-write row so returned etag reflects new version.
         entity_source = (
             written_rows.get(rows[0]["id"])
             or fetched.get(rows[0]["id"]) or {}
@@ -6549,9 +5244,7 @@ def _set_phase_impl(
 
     from utils.logging_setup import log_mcp_event
 
-    # `mcp_write` fires from the endpoint with entity_id: None — honest, a
-    # batch has no single entity — so the audit trail gets its counts here.
-    # COUNTS ONLY: no id list, no description, no amount.
+    # Log batch counts only (no PII) since mcp_write carries entity_id=None.
     log_mcp_event(
         "mcp_phase_bulk", "success",
         entity_type=entity_type, requested=len(rows), applied=applied,
@@ -6569,10 +5262,7 @@ def _set_phase_impl(
     }
 
 
-# Named wrappers, not the model functions themselves: the model attribute is
-# read at CALL time, so a test (or a future hot patch) that replaces it on the
-# model module is honoured — a direct reference would freeze the one bound
-# when this module was imported.
+# Named wrappers resolve model functions at call time so mocks/patches apply.
 def _time_entries_bulk(ids):
     return time_entry_model.get_time_entries_bulk(ids)
 
@@ -6656,9 +5346,7 @@ def _import_invoice_impl(args: dict) -> dict:
             "sur la facture papier, en cents."
         )
 
-    # The client comes from the dossier, exactly as the web form does. A
-    # dossier whose first client no longer resolves would otherwise produce a
-    # blank address on an invoice the client already holds.
+    # Pull client snapshot from dossier (matches web form).
     clients = dossier.get("clients") or []
     client_id = clients[0].get("id", "") if clients else ""
     client_name = clients[0].get("name", "") if clients else ""
@@ -6715,10 +5403,7 @@ def _import_invoice_impl(args: dict) -> dict:
 
     adjustment = args.get("adjustment")
 
-    # Replay the model's number guards HERE so the refusal explains itself.
-    # The likeliest failure of a resumed import is a number already taken,
-    # and « ce numéro est déjà attribué » is worth far more to the caller
-    # than the model's own error surfacing through the envelope.
+    # Pre-check invoice number collision for clearer refusal.
     cleaned_number, number_errors = invoice_model._clean_imported_number(
         invoice_number
     )
@@ -6741,12 +5426,7 @@ def _import_invoice_impl(args: dict) -> dict:
                 + ". Chaque source ne peut être facturée qu'une fois."
             )
 
-    # Source pre-flight: the model refuses again under require_all_sources —
-    # this pass exists only to name each offender by reason, which the model
-    # cannot do as richly. The model's copy is the one that protects the
-    # invoice actually written (a source flipped between the two reads is
-    # never RETAINED, therefore never in source_refs, therefore invisible to
-    # _SourceConflictError).
+    # Pre-flight source eligibility (model re-enforces inside transaction).
 
     invoice, errors = invoice_model.create_invoice(
         dossier_id, entry_ids, expense_ids, data,
@@ -6803,45 +5483,25 @@ def _import_invoice_entity(invoice: dict, dossier_id: str) -> dict:
     return row
 
 
-# ── Lot 3b — BILL: preview_invoice, create_invoice, update_invoice ──────
-#
-# preview_invoice and create_invoice share EVERYTHING before the write: the
-# selection (_invoice_selection), the invoice document (_issued_invoice_data
-# → models.invoice.invoice_document_from, the ONE builder) and the model's
-# plan_invoice under create_invoice's own flags (generated, every source
-# required). The retired dry_run doubled every write and forced handlers to
-# re-implement model guards that drifted; this preview is a separate READ
-# that runs the model's computation itself, so there is nothing to drift.
-# The one difference is the total the write is TOLD (expected_total_cents):
-# it is what the preview reports.
+# ── preview_invoice / create_invoice / update_invoice ────────────────────
+# preview_invoice runs create_invoice's exact selection/builder/plan_invoice logic read-only.
 
 _INVOICE_SUBJECT = "Cette facture a été modifiée"
 _INVOICE_NOT_FOUND = (
     "Facture introuvable. Prenez son identifiant dans list_invoices."
 )
-# (current, target) — the promotions this connector makes (decision D3).
-# « payée » → « envoyée » (reopening a hand-set payée) stays the
-# application's; « annulée » is the void, never a status write.
+# Allowed status promotions (« payée » and « annulée » are handled separately).
 _CONNECTOR_STATUS_MOVES = frozenset({
     ("brouillon", "envoyée"), ("envoyée", "en_retard"),
     ("en_retard", "envoyée"),
 })
 _INVOICE_DRAFT_ARGS = ("notes", "due_date", "refresh_billing_address")
-# The YEAR COUNTER's promise (monotone: it never reissues a number) — the
-# only one create_invoice can make, since every number it takes comes from
-# that counter. An IMPORTED number is import_invoice's (its own warning).
+# Year counter never reissues voided generated invoice numbers.
 _NUMBER_IS_PERMANENT = (
     "Le numéro {number} est consommé DÉFINITIVEMENT : la numérotation de "
     "l'année ne le réattribuera jamais, même si la facture est annulée."
 )
-# create_invoice's two kinds of failure (fixups of lot 3). A refusal the
-# model is CERTAIN to have returned before any write — a refused plan, the
-# first-of-year seed, a source changed during the transaction — consumed no
-# number, and says so. The model's CREATE_OUTCOME_UNCERTAIN is the other
-# kind: its transaction raised, and a raise out of a commit does not prove
-# the invoice was not written. That one never says « no number consumed »;
-# it is raised with keep_claim, so the same idempotency_key stays reserved
-# to this call and a retry with it can never issue a second invoice.
+# Separate definite pre-write refusals from CREATE_OUTCOME_UNCERTAIN (raises keep_claim=True).
 _CREATE_REFUSED_SUFFIX = (
     " Aucune facture n'a été créée — aucun numéro n'a été consommé."
 )
@@ -6858,17 +5518,7 @@ _CREATE_OUTCOME_UNCERTAIN = (
 
 
 def _connector_transitions(invoice: dict, *, today: date) -> list[str]:
-    """The statuses update_invoice can set on *invoice* NOW — the model's
-    own authority (``available_transitions``) on *today*, the caller's one
-    Montréal day (``deadlines.today_mtl``), narrowed to the promotions this
-    connector makes. Lateness is the model's alone (2026-11-11): « en_retard »
-    only while ``invoice.is_overdue``, back to « envoyée » only while not —
-    the handler keeps no clock or due-date test of its own. Judged on the
-    invoice alone: a payment standing in the registers is re-read by the
-    void's own transaction. An amount the model cannot read raises
-    :class:`UnreadableAmount`, naming its field — never ``int()``'s error,
-    which quotes the value; its callers refuse such an invoice by name
-    first (2026-11-12)."""
+    """Valid ``update_invoice`` target statuses from model ``available_transitions`` on Montréal today."""
     field = invoice_model.unreadable_transition_field(invoice)
     if field is not None:
         raise UnreadableAmount(field)
@@ -6881,15 +5531,7 @@ def _connector_transitions(invoice: dict, *, today: date) -> list[str]:
 
 
 def _invoice_date(args: dict) -> datetime:
-    """The invoice date: the argument, else today in Montréal; never after
-    today — an invoice dated in the future would print a false date.
-
-    STRICTER than the model on purpose (the lawyer's decision, 2026-11-07):
-    ``plan_invoice`` accepts the UTC day, a day ahead of Montréal every
-    evening (``models/invoice`` docstring), while this guard keeps
-    Montréal's day and its default. Aligning it with the model would widen
-    a shipped write tool in place (Change Impact item 1) — a decision of its
-    own, never a fix."""
+    """Validate invoice date against Montréal today (never future-dated; intentionally stricter than UTC model check)."""
     today = _today_mtl()
     when = _write_date(args, "date", required=False)
     if when is None:
@@ -6904,11 +5546,7 @@ def _invoice_date(args: dict) -> datetime:
 
 
 def _invoice_selection(args: dict, dossier_id: str) -> tuple[list[str], list[str], bool]:
-    """``(time_entry_ids, expense_ids, truncated)`` — the ONE selection rule
-    of preview_invoice and create_invoice: named ids (never both named ids
-    and all_unbilled, never an id twice, at most INVOICE_SOURCES_MAX in
-    all), or every billable unbilled source of the dossier, oldest first.
-    ``truncated`` means the dossier holds more than one invoice may carry."""
+    """Resolve explicit or all-unbilled source IDs for ``preview_invoice``/``create_invoice``."""
     entry_ids = list(args.get("time_entry_ids") or [])
     expense_ids = list(args.get("expense_ids") or [])
     if args.get("all_unbilled"):
@@ -6917,11 +5555,7 @@ def _invoice_selection(args: dict, dossier_id: str) -> tuple[list[str], list[str
                 "`all_unbilled` ou des identifiants nommés — pas les deux : "
                 "une sélection doit avoir UN sens."
             )
-        # STRICT readers (review of lot 3b): the fail-open ones turn a read
-        # error into « no unbilled time » — and the invoice would then be
-        # ISSUED without it, the preview agreeing, a permanent number taken
-        # for a short invoice. A failed read refuses, both for the preview
-        # and for the write.
+        # Fail closed on source read outages so invoices are never issued short of unbilled items.
         try:
             entries = time_entry_model.get_unbilled_time_entries_strict(dossier_id)
             expenses = expense_model.get_unbilled_expenses_strict(dossier_id)
@@ -6965,13 +5599,7 @@ def _invoice_selection(args: dict, dossier_id: str) -> tuple[list[str], list[str
 
 
 def _issued_invoice_data(args: dict, dossier_id: str, dossier: dict) -> dict:
-    """The invoice document's caller data — exactly the web form's
-    (``routes/invoices.invoice_create``): the dossier's FIRST client and its
-    billing address as on file, the firm's tax numbers from the settings
-    singleton, the date and due date. A client that does not resolve, an
-    address that could not be read, a tax charged under an empty number are
-    the MODEL's refusals (plan_invoice / issuance_refusals), judged on this
-    document for the preview and the write alike."""
+    """Assemble invoice payload (first client, billing address, firm taxes, dates) matching web form."""
     clients = dossier.get("clients") or []
     client_id = str(clients[0].get("id") or "") if clients else ""
     client_name = clients[0].get("name", "") if clients else ""
@@ -7091,9 +5719,7 @@ def preview_invoice(args: dict) -> dict:
                    "name": data.get("client_name", "") or ""},
         "sources": _preview_sources(plan, entry_ids, expense_ids),
         "line_count": len(plan.line_items),
-        # The dates create_invoice would store — the due date is the plan's
-        # (the given one, else date + 1 calendar month), None when the plan
-        # refused before judging the date.
+        # Preserve calculated plan due_date (None when plan failed early).
         "date": date_str(_as_utc(data.get("date"))),
         "due_date": date_str(_as_utc(plan.due_date)),
         "number_prefix": f"{_today_mtl().strftime('%Y')}-F",
@@ -7217,10 +5843,7 @@ def _raise_invoice_errors(errors: list[str], invoice_id: str) -> None:
 
 
 def _note_on_file(invoice_id: str) -> Optional[bool]:
-    """Whether a note d'honoraires of this invoice is filed — None when the
-    lookup failed (a warning is then simply omitted, never guessed). A
-    credit note (lot 3d) carries the same invoice link: its own tag sets it
-    apart, and every other document of the link counts, as it always did."""
+    """Check whether an invoice note document exists on file (None on lookup error)."""
     try:
         return any(
             document_model.CREDIT_NOTE_TAG not in (doc.get("tags") or [])
@@ -7244,8 +5867,7 @@ def _update_invoice_impl(args: dict) -> dict:
     if invoice is None:
         raise ToolArgumentError(_INVOICE_NOT_FOUND)
     if "expected_etag" not in args:
-        # Required (plan rule 3): an invoice change is judged on the
-        # version the caller READ — there is no own-read fallback here.
+        # Require caller expected_etag on invoice edits.
         raise ToolArgumentError(
             "`expected_etag` est requis : l'etag de la facture lue par "
             "get_invoice. Rien n'a été écrit."
@@ -7286,11 +5908,7 @@ def _invoice_edit_payload(
         void_reason=(str(invoice.get("void_reason") or "")
                      if invoice.get("status") == "annulée" else None),
     )
-    # Built AFTER the commit on every applied path: each amount read here
-    # fails field-only (_money, _invoice_balance, _connector_transitions),
-    # never quoting the stored value into run_write's post-commit traceback
-    # (2026-11-12). Every path refuses such an invoice by name BEFORE its
-    # write — the model's status door, or _refuse_unreadable_amount.
+    # Post-commit payloads read amounts safely without quoting stored numbers in tracebacks.
     _money(entity, "amount_paid", invoice.get("amount_paid", 0))
     _money(entity, "balance", _invoice_balance(invoice))
     return {
@@ -7311,11 +5929,7 @@ def _invoice_edit_payload(
 
 
 def _settled_by_radiation(invoice: dict) -> bool:
-    """Whether a standing radiation settles *invoice* (lot 3a) — only to
-    choose the wording of a refusal the handler makes anyway: a radiation
-    is cancelled by the lawyer alone, in the application (the connector
-    reaches neither write-off door — mcp/disclosure). An array the model
-    cannot read reads False here: the refusal stands, in its other words."""
+    """Check whether a standing radiation settles *invoice* to tailor the refusal message."""
     try:
         return bool(invoice_model.standing_write_offs(invoice))
     except invoice_model.WriteOffsUnreadable:
@@ -7326,10 +5940,7 @@ def _set_invoice_status(args: dict, invoice: dict, target: str) -> dict:
     invoice_id = invoice.get("id") or args["invoice_id"]
     current = invoice.get("status", "")
     if current == target:
-        # Before the etag: a replay of a promotion that succeeded is a
-        # no-op, never a false conflict. Its answer reads the amounts: an
-        # invoice whose balance cannot be read is refused by name instead
-        # of int()'s raw error, which quoted the value (2026-11-12).
+        # Same-status replay short-circuits before etag; amount reads still fail field-only.
         _refuse_unreadable_amount(invoice, _UNREADABLE_WRITE)
         return _invoice_edit_payload(
             "status", invoice, previous_status=current, applied=False,
@@ -7364,11 +5975,7 @@ def _set_invoice_status(args: dict, invoice: dict, target: str) -> dict:
                 "permise ici."
             )
         raise ToolArgumentError(message, reason="invoice_refused")
-    # Lateness — « en_retard » only while overdue, « envoyée » again only
-    # while not — is judged by the MODEL, inside its transaction, on its own
-    # Montréal day; its refusal names the day lateness begins. So is an
-    # amount it cannot read, by name (montant_illisible) — since 2026-11-12
-    # the send's too —, so a committed move's answer reads every amount.
+    # Model validates lateness and readable amounts inside transaction.
     wanted = _stale_invoice(args, invoice)
     written, errors = invoice_model.update_status_report(
         invoice_id, target, expected_etag=wanted)
@@ -7392,8 +5999,7 @@ def _set_invoice_status(args: dict, invoice: dict, target: str) -> dict:
             ("gst_amount", "gst_number", "TPS"),
             ("qst_amount", "qst_number", "TVQ"),
         ):
-            # Field-only on failure (_cents): after the commit, a traceback
-            # never quotes a stored amount (2026-11-12).
+            # Raise UnreadableAmount (field name only) on post-commit reads.
             if _cents(amount_key, written.get(amount_key)) > 0 and not str(
                     written.get(number_key) or "").strip():
                 warnings.append(
@@ -7421,8 +6027,7 @@ def _void_invoice(args: dict, invoice: dict) -> dict:
     if reason_errors:
         raise ToolArgumentError("; ".join(reason_errors))
     if current == "annulée":
-        # Its answer reads the amounts: refused by name if it cannot
-        # (2026-11-12), as every same-status call.
+        # Validate readable amounts before repeating status result.
         _refuse_unreadable_amount(invoice, _UNREADABLE_WRITE)
         return _invoice_edit_payload(
             "void", invoice, previous_status=current, applied=False,
@@ -7440,11 +6045,7 @@ def _void_invoice(args: dict, invoice: dict) -> dict:
             "comptables : reverse_register_entry). Rien n'a été "
             "annulé.", reason="invoice_refused")
     wanted = _stale_invoice(args, invoice)
-    # The answer reads the balance, strictly; the void's own rule
-    # (invoice.unreadable_transition_field) reads only what its judgment
-    # needs — never a brouillon's amount_due, and a brouillon's None or
-    # empty amount_paid as no payment. Refused here by name, before any
-    # write — never a void committed whose answer then fails (2026-11-12).
+    # Pre-check void readability (invoice.unreadable_transition_field) before commit.
     _refuse_unreadable_amount(invoice, _UNREADABLE_WRITE)
     report, errors = invoice_model.void_invoice_report(
         invoice_id, expected_etag=wanted, reason=reason)
@@ -7454,10 +6055,7 @@ def _void_invoice(args: dict, invoice: dict) -> dict:
     written = report["invoice"]
     number = written.get("invoice_number", "")
     warnings = [
-        # « Never reassigned » is the YEAR COUNTER's promise. A number the
-        # previous system issued (import_invoice) is another matter: it is
-        # free again once the lawyer deletes the voided invoice in the
-        # application — so the sentence says which promise it makes.
+        # Distinguish generated year-counter numbers from imported legacy numbers.
         f"Le numéro {number} reste attaché à la facture annulée : la "
         "numérotation de l'année ne le réattribue jamais ; un numéro REPRIS "
         "de l'ancien système (import_invoice) ne peut être importé de "
@@ -7509,9 +6107,7 @@ def _edit_invoice_draft(args: dict, invoice: dict) -> dict:
             "Aucune modification demandée : refresh_billing_address false ne "
             "change rien."
         )
-    # The correction reads no amount, but its answer does: an invoice whose
-    # balance cannot be read is refused by name, before any write — never a
-    # correction committed whose answer then fails (2026-11-12).
+    # Pre-check amount readability before updating draft.
     _refuse_unreadable_amount(invoice, _UNREADABLE_WRITE)
     doc, errors, changed = invoice_model.update_invoice_draft(
         invoice_id, changes,
@@ -7534,12 +6130,8 @@ def _edit_invoice_draft(args: dict, invoice: dict) -> dict:
         applied=bool(changed), changed=changed, warnings=warnings)
 
 
-# ── Lot 3b — BILL: get_budget, create_budget_version ────────────────────
-#
-# A budget is APPEND-ONLY (models/budget): a « change » is a new version,
-# and the version in force is the reference the client was quoted. Both
-# tools read the history through the STRICT reader — « no budget » and
-# « unreadable » are different answers, and a new version is based on it.
+# ── get_budget / create_budget_version ───────────────────────────────────
+# Append-only budget versions; reads use strict getters so outages refuse instead of showing empty.
 
 _BUDGET_READ_ERROR = (
     "Les versions du budget de ce dossier n'ont pas pu être lues — lecture "
@@ -7630,9 +6222,7 @@ def get_budget(args: dict) -> dict:
         )
     versions = _budget_versions(dossier_id)
     latest = versions[0] if versions else None
-    # STRICT readers (review of lot 3b): read fail-open, an outage showed no
-    # consumption — every phase « ok », the 80 % alert, the deontological
-    # trigger this view exists for, silently gone. A failed read refuses.
+    # Fail closed on read outages (never mask 80% budget trigger).
     try:
         entries = time_entry_model.list_time_entries_strict(dossier_id)
         expenses = expense_model.list_expenses_strict(dossier_id)
@@ -7694,11 +6284,7 @@ def _create_budget_version_impl(args: dict) -> dict:
     if mode not in ("replace", "merge"):
         raise ToolArgumentError("`mode` doit valoir replace ou merge.")
 
-    # {sub-code: {"hours"?, "frais"?}} — by PRESENCE (review of lot 3b): in
-    # merge mode a value the line does not name keeps the stored one. Read
-    # as 0 it silently zeroed a quoted figure — a line sent to raise the
-    # hours dropped the phase's frais from the client's estimate — and a
-    # line naming only its sub-code REMOVED it.
+    # Merge mode preserves unmentioned phase hours/frais.
     requested: dict[str, dict[str, Any]] = {}
     for line in args.get("lines") or []:
         code = str(line.get("sous_phase") or "")
@@ -7759,8 +6345,7 @@ def _create_budget_version_impl(args: dict) -> dict:
     else:
         note = str((latest or {}).get("note") or "")
 
-    # Before the base check: a replay of a version already recorded is a
-    # no-op, never a false conflict.
+    # Same-version replay returns before base etag check.
     if (latest is not None and result == stored
             and rate == int(latest.get("hourly_rate") or 0)
             and note == str(latest.get("note") or "")):
@@ -7879,9 +6464,7 @@ def _create_dossier_impl(args: dict) -> dict:
             "adverse : " + ", ".join(sorted(both))
         )
 
-    # Fail CLOSED. get_dossier_by_file_number RAISES on a query failure
-    # precisely so this pre-check cannot read « absent » out of an outage and
-    # mint a duplicate nothing can delete.
+    # Fail closed on duplicate file-number check.
     if dossier_model.get_dossier_by_file_number(file_number) is not None:
         raise ToolArgumentError(
             f"Le numéro de dossier « {file_number} » existe déjà. Utilisez "
@@ -7912,9 +6495,7 @@ def _create_dossier_impl(args: dict) -> dict:
     ):
         data.update(_derive_court_metadata(data["court_file_number"]))
 
-    # normalize_forum is called by the ROUTE, never by the model. Skipping it
-    # stores an inconsistent forum block — a préjudiciaire dossier without its
-    # « Préjudiciaire » file number, so {{dossier.numero_cour}} fills blank.
+    # Apply normalize_forum before saving (model does not call it).
     before = dict(data)
     dossier_model.normalize_forum(data)
     warnings = _forum_warnings(before, data)
@@ -7950,17 +6531,7 @@ _DEFAULT_TREE_FAILED = (
 
 
 def _default_tree_warnings(dossier_id: str) -> list[str]:
-    """Give a dossier the connector just CREATED its default filing tree
-    (``models.folder.ensure_default_tree`` — the eighteen folders; the
-    engine emits its own events). Best effort, by construction: the dossier
-    is COMMITTED, so a tree that could not be written is a WARNING — never
-    a raise, which ``run_write`` would turn into « ENREGISTRÉE — NE PAS
-    RÉESSAYER » for a dossier that stands, nor a refusal, whose retry would
-    refuse the file number as taken. The engine notes its writes IDEMPOTENT
-    (``provenance.note_commit(…, idempotent=True)``): a failure of this call
-    after the tree still names only the dossier, and the button (or the
-    first document filed there) completes what a failure left out.
-    """
+    """Ensure default 18-folder tree post-commit (best effort; notes writes idempotent)."""
     try:
         _report, errors = folder_model.ensure_default_tree(dossier_id)
     except Exception:
@@ -8000,12 +6571,7 @@ def _ouverture_protocol_warnings(dossier: dict) -> list[str]:
 
 
 def _prescription_warnings(doc: dict, supplied: dict) -> list[str]:
-    """Say when the « date pour agir » was COMPUTED rather than imported.
-
-    ``_apply_prescription_deadline`` overwrites ``prescription_date`` as soon
-    as ``droit_action_date`` and a periodic ``prescription_type`` coexist —
-    silently, and the connector cannot force a historical value past it.
-    """
+    """Warn when periodic prescription calculation overrode imported ``prescription_date``."""
     if not (supplied.get("droit_action_date") and supplied.get("prescription_type")):
         return []
     if not doc.get("prescription_date"):
@@ -8031,11 +6597,7 @@ def _update_dossier_impl(args: dict) -> dict:
     if not dossier_id:
         raise ToolArgumentError("`dossier_id` est requis.")
 
-    # Tripwire. `status` is not declared, so additionalProperties: false
-    # already rejects it — this carries the REASON, so a future schema slip
-    # becomes a French refusal instead of a silent DavX5 desync: the model
-    # never runs the drain (services/dossier_dav does), so a status written
-    # here would leave the dossier's tasks, notes and hearings on the phone.
+    # Guard against schema regressions allowing raw status updates without DavX5 drain.
     if "status" in args:
         raise ToolArgumentError(
             "Le statut d'un dossier ne se change pas par update_dossier : "
@@ -8044,12 +6606,9 @@ def _update_dossier_impl(args: dict) -> dict:
             "tâches, ses notes et ses audiences sur le téléphone."
         )
 
-    # STRICT (fixes of lot 4): an outage is never « Dossier introuvable ».
+    # Strict read: outages raise read_unavailable.
     existing = _read_dossier_strict(dossier_id)
-    # A trust entry regenerates the dossier's etag too, so a movement of the
-    # client's funds since the caller's read also refuses the edit: the
-    # refusal is right (the stored record changed), and re-reading is the
-    # whole remedy.
+    # Trust entries also rotate dossier etag; stale refusals correctly force re-read.
     expected = _expected_etag(
         args, existing, tool="update_dossier",
         subject="Ce dossier a été modifié",
@@ -8068,10 +6627,7 @@ def _update_dossier_impl(args: dict) -> dict:
         if when is not None:
             data["opened_date"] = when
 
-    # Party arrays are APPEND-only. _rebuild_party_mirrors recomputes
-    # client_ids from whatever it is handed, with no diff and no warning:
-    # passing [A] to a dossier holding [A, B] would DELETE B in silence and
-    # report a success.
+    # Party arrays are append-only on update_dossier (omitted entries would otherwise delete links).
     for arg_key, field in (
         ("add_clients", "clients"),
         ("add_opposing_parties", "opposing_parties"),
@@ -8136,40 +6692,17 @@ def _update_dossier_impl(args: dict) -> dict:
     )
 
 
-# ══════════════════════════════════════════════════════════════════════
-# Lot 4b — DOSSIERS: the status (DavX5 drain / restore) and the party links
-# ══════════════════════════════════════════════════════════════════════
-#
-# Both tools write the dossier through the MODEL's rules — the drain service
-# (services/dossier_dav, the web route's own door) and the one-entry link
-# helpers of models/dossier (lot 4a), whose guards meet the web form's. The
-# handlers resolve, repeat the guards a caller can trip as named French
-# refusals, and REPORT: a dossier is not a DAV collection, but its status
-# decides whether its collection is on the phone, which is why
-# set_dossier_status reports its own `dav` block (and never the
-# ctag_bumped/dav_synced pair of a DAV-exposed record).
+# ── set_dossier_status / update_dossier_party ──────────────────────────
 
 _DOSSIER_SUBJECT = "Ce dossier a été modifié"
 _DOSSIER_NOT_FOUND = (
     "Dossier introuvable : {id}. Utilisez list_dossiers ou get_dossier pour "
     "obtenir un dossier_id valide."
 )
-# The ONE refusal of a dossier read that failed (fixes of lot 4), for every
-# write that resolves a dossier — logged under ``read_unavailable``, never
-# the « argument_refused » of a caller mistake: nothing is wrong with the
-# call, and the same call will run once the store answers.
+# Shared dossier read_unavailable refusal across all dossier mutators.
 _DOSSIER_UNREADABLE = "Le dossier n'a pas pu être lu — réessayez."
 _CLOSED_STATUSES = ("fermé", "archivé")
-# How to retry a result marked _no_replay (fixes of lot 4) — TRUE in every
-# case, not only the usual one. Such a result is never stored and its claim
-# is released, so the same key normally re-runs the call; but a release
-# that failed on a store blip leaves the claim PENDING, and the same-key
-# retry is then refused « encore en cours » for the in-flight window and
-# « interrompu » after it (mcp/write_support._refuse_pending) — a promise
-# that « the same key is fine » would strand the caller there. Both tools
-# are safe to re-run under a NEW key after a re-read: asking for the status
-# the dossier has only re-applies its visibility, and a name already
-# refreshed reads « inchangé ». {reread} completes « relisez … ».
+# Retry message for _no_replay results (handles both release and retained-pending cases).
 _NO_REPLAY_RETRY = (
     "Un résultat incomplet n'est jamais conservé : la même idempotency_key "
     "relance donc normalement l'appel. Si cette reprise est refusée comme "
@@ -8177,34 +6710,13 @@ _NO_REPLAY_RETRY = (
     "elle est refusée comme « interrompu », relisez {reread} avec une "
     "NOUVELLE clé."
 )
-# set_dossier_status takes no expected_etag (it compare-and-sets against its
-# own read), so its stale refusal names the reads that show the dossier.
+# set_dossier_status compare-and-sets against its own read.
 _DOSSIER_READERS = ("get_dossier", "list_dossiers")
 
 
 def _read_for_write(reader: Callable[[str], Optional[dict]], record_id: str,
                     *, unreadable: str) -> Optional[dict]:
-    """The record a write names, read STRICTLY (finitions, sync-6 /
-    robustness-3): ``None`` only when the store SAID it is absent; a read
-    that FAILED refuses *unreadable* under reason ``read_unavailable``, after
-    an ERROR line carrying the traceback.
-
-    The fail-open getters these writes used swallowed a blip into ``None``
-    and answered « … introuvable » — with the instruction to go look for
-    another id (« Utilisez list_notes », « Créez-le avec create_partie ») —
-    about a record that EXISTS: the path to a duplicate note, task or
-    contact (which a contact write bumps into the phone's address book).
-    Logged under ``argument_refused``, the outage was also invisible to the
-    stop-the-batch signal. *reader* is a model's ``*_strict`` getter.
-
-    An id that cannot name ONE record (``document.is_addressable_id``: empty,
-    a « / », « . », « .. », a reserved ``__x__``) is an ABSENCE and is never
-    read (review of the finitions — the rule of ``_read_dossier_strict``):
-    the store refuses such a read, and « réessayez » under
-    ``read_unavailable`` — the stop-the-batch signal — would send the caller
-    retrying a call that can never succeed; and a slashed id is re-split by
-    the client into a path that reads a record DEEPER in the tree (a note's
-    revision, read as the note)."""
+    """Read record strictly via ``*_strict`` getter (raises ``read_unavailable`` on outage; non-addressable IDs read absent)."""
     if not document_model.is_addressable_id(record_id):
         return None
     try:
@@ -8215,17 +6727,7 @@ def _read_for_write(reader: Callable[[str], Optional[dict]], record_id: str,
 
 
 def _read_dossier_strict(dossier_id: str, *, advice: str = "") -> dict:
-    """The dossier, read STRICTLY — an outage is never « introuvable ».
-
-    « Dossier introuvable » (+ *advice*) only when the store SAID so; a
-    read that failed refuses :data:`_DOSSIER_UNREADABLE` (reason
-    ``read_unavailable``), after an ERROR line carrying the traceback. One
-    exception: an id the store itself refuses (« . », « .. », a reserved
-    ``__x__``, a character a path segment cannot carry) can hold no dossier
-    — dossier ids are server-minted UUIDv4 — so its failed read is
-    « introuvable »: « réessayez » would send the caller retrying a call
-    that can never succeed (the DAV PUT path's rule for resource names,
-    ``models.dav_ids.valid_resource_id``)."""
+    """Read dossier strictly (raises ``read_unavailable`` on outage; invalid path IDs read ``introuvable``)."""
     try:
         dossier = dossier_model.get_dossier_strict(dossier_id)
     except Exception:
@@ -8241,9 +6743,7 @@ def _read_dossier_strict(dossier_id: str, *, advice: str = "") -> dict:
 
 
 def _prescription_moved_warning(before: dict, after: Optional[dict]) -> list[str]:
-    """Every dossier save re-derives the « date pour agir » from the recourse
-    fields (models/dossier._apply_prescription_deadline): even a status or a
-    link edit can MOVE it. Said, never left silent."""
+    """Warn if dossier save recomputed ``prescription_date``."""
     if after is None:
         return []
     old = date_str(_as_utc(before.get("prescription_date")))
@@ -8267,9 +6767,7 @@ def _dav_block(dav: Any) -> dict:
 
 
 def _closing_warnings(dossier_id: str, doc: dict, dav: Any) -> list[str]:
-    """What closing (fermé / archivé, from an active status) changes beyond
-    the status itself — each read FAIL-OPEN: the status is committed, and a
-    warning that cannot be computed is omitted, never guessed."""
+    """Best-effort post-commit warnings when closing or archiving an active dossier."""
     warnings: list[str] = []
     if dav.resources:
         warnings.append(
@@ -8280,9 +6778,7 @@ def _closing_warnings(dossier_id: str, doc: dict, dav: Any) -> list[str]:
     derived = dossier_model.derive_prescription(doc)
     if doc.get("prescription_date") and derived["status"] not in (
             "interrompue", "imprescriptible"):
-        # The date the alerts ANNOUNCE is the EFFECTIVE one (a reconnaissance
-        # or a suspension moves it later — derive_prescription, the seam the
-        # alerts read), not the raw prescription_date.
+        # Alert dates follow effective prescription date.
         cited = derived.get("date_effective") or doc.get("prescription_date")
         warnings.append(
             "Le dossier sort des alertes de prescription (get_agenda, "
@@ -8393,12 +6889,7 @@ def _set_dossier_status_impl(args: dict) -> dict:
     doc = transition.doc if transition.doc is not None else existing
     dav = transition.dav
     written_status = str(doc.get("status") or status)
-    # The status the phone ENDED on. After its DAV write the service re-reads
-    # the stored status and, when another writer (the application, another
-    # call) changed it meanwhile, applies THAT status's visibility instead
-    # (services/dossier_dav._settle). Reporting the status this call wrote —
-    # and « its tasks leave the phone » — would then contradict both the
-    # store and the phone (review of lot 4b step 3).
+    # Report final settled status after services/dossier_dav._settle re-read.
     now_status = str(dav.status or written_status)
     moved = now_status != written_status
     moving = dav.error == dossier_dav_service.ERR_STATUS_MOVING
@@ -8419,8 +6910,7 @@ def _set_dossier_status_impl(args: dict) -> dict:
     was_active = dossier_dav_service.is_active(old_status)
     is_active = dossier_dav_service.is_active(now_status)
     try:
-        # The transition's own consequences — only while it is still the
-        # one in force; otherwise the warning above says what happened.
+        # Emit transition warnings only while our target status remains settled.
         if moved or moving:
             pass
         elif data and was_active and not is_active:
@@ -8447,11 +6937,7 @@ def _set_dossier_status_impl(args: dict) -> dict:
     except Exception:
         log_unexpected("mcp set_dossier_status: warnings failed")
     if not dav.complete and (moved or moving):
-        # « Call again with the SAME status » would overwrite the other
-        # writer's newer status: the repair here starts with a re-read, and
-        # is ANOTHER call (other arguments) — hence a new key, which always
-        # runs, where the same key with other arguments could be refused as
-        # a conflict while this call's claim is still held.
+        # Concurrent status change requires fresh re-read and new key before retrying.
         warnings.append(
             "La mise à jour du téléphone (DavX5) est INCOMPLÈTE. Relisez "
             "d'abord le dossier (get_dossier), puis rappelez "
@@ -8486,9 +6972,7 @@ def _set_dossier_status_impl(args: dict) -> dict:
 # ── update_dossier_party (WRITE — LINKS) ─────────────────────────────────
 
 _PARTY_ACTIONS = ("update", "remove", "refresh_names")
-# The arguments each action accepts — anything else a caller sends is
-# refused by name, never ignored (a `roles` on a remove would otherwise be
-# silently dropped while the caller believed it applied).
+# Refuse extra action-inapplicable arguments explicitly rather than ignoring them.
 _PARTY_ACTION_ARGS = {
     "update": ("dossier_id", "partie_id", "side", "roles", "avocat_partie_id",
                "expected_etag"),
@@ -8530,9 +7014,7 @@ def _update_dossier_party_impl(args: dict) -> dict:
         raise ToolArgumentError(
             "Rien à modifier : donnez `roles` et/ou `avocat_partie_id`."
         )
-    # STRICT, like set_dossier_status: the fail-open get_dossier would read
-    # an outage as « Dossier introuvable » and send the caller hunting for a
-    # dossier that exists (review of lot 4b step 3).
+    # Strict dossier read.
     existing = _read_dossier_strict(dossier_id)
     expected = _expected_etag(
         args, existing, tool="update_dossier_party", subject=_DOSSIER_SUBJECT,
@@ -8540,16 +7022,10 @@ def _update_dossier_party_impl(args: dict) -> dict:
     side = args.get("side")
 
     if action == "update":
-        # The argument is `avocat_partie_id` — the name create_dossier's
-        # and update_dossier's party entries use (fixes of lot 4: it was
-        # `avocat_id`, the STORED field's name, so one lawyer went by two
-        # names across the connector); the model keyword and the result's
-        # avocat_id_before / _after keep the stored name.
+        # Accept avocat_partie_id consistently across create/update tools.
         avocat_id = args.get("avocat_partie_id")
         if avocat_id is not None:
             avocat_id = str(avocat_id).strip()
-            # Named here, where the model would only say « Avocat
-            # introuvable » without the way to find a valid id.
             if avocat_id and not _other_partie_exists(avocat_id):
                 raise ToolArgumentError(
                     f"Avocat introuvable : {avocat_id}. Utilisez list_parties "
@@ -8617,8 +7093,7 @@ def _update_dossier_party_impl(args: dict) -> dict:
 def _party_link_warnings(
     action: str, before: dict, after: dict, report: dict, partie_id: str,
 ) -> list[str]:
-    """What a link write changed beyond the entry — computed after the
-    commit, each read fail-open (the caller wraps the whole)."""
+    """Post-commit warnings for dossier-party link updates (fail-open reads)."""
     if not report.get("changed"):
         return ["Cette partie est déjà ainsi au dossier : rien n'a été écrit."]
     warnings: list[str] = []
@@ -8667,9 +7142,7 @@ def _refresh_dossier_party_names(args: dict) -> dict:
             "`partie_id` (tous les dossiers de ce contact) — exactement un "
             "des deux."
         )
-    # Resolved first, STRICTLY and by name: the model's own reads fail open,
-    # so an outage would come back « introuvable » without the way to find a
-    # valid id.
+    # Resolve party/dossier IDs strictly before writing.
     if dossier_id:
         _read_dossier_strict(dossier_id)
     else:
@@ -8739,8 +7212,7 @@ def _refresh_dossier_party_names(args: dict) -> dict:
         "warnings": warnings,
     }
     if dossier_id:
-        # The one dossier's entity (its etag AS STORED now) — best-effort:
-        # get_dossier fails open, and the rows carry each etag anyway.
+        # Best-effort post-commit dossier entity snapshot.
         stored = dossier_model.get_dossier(dossier_id)
         if stored is not None:
             payload["entity"] = _dossier_entity(stored)
@@ -8764,9 +7236,7 @@ def create_task(args: dict) -> dict:
 
 
 def _create_task_impl(args: dict) -> dict:
-    # Tasks store None for « no dossier » (notes/hearings store "") —
-    # collection_for handles all three, but the stored value must match
-    # the model's convention.
+    # Tasks store None for « Général » (notes/hearings store "").
     dossier_id, dossier = _resolve_write_dossier(args, required=False)
     title = _clean_entity_text(args.get("title") or "", "title")
     description = (args.get("description") or "").strip()
@@ -8776,10 +7246,7 @@ def _create_task_impl(args: dict) -> dict:
     due = _write_date(args, "due_date", required=False)
     phase, sous_phase = _resolve_phase_pair(args)
 
-    # EXPLICIT whitelist. `status` is PINNED to « à_faire »: a caller-
-    # supplied « terminée » would mint a completed task with a fabricated
-    # completion timestamp (models/task auto-stamps completed_date) — and
-    # create-only means creating WORK, never history.
+    # Explicit whitelist pinning status to « à_faire » on creation.
     data = {
         "dossier_id": dossier_id or None,
         "dossier_file_number": dossier.get("file_number", ""),
@@ -8840,12 +7307,7 @@ _HEARING_CREATE_STATUSES = ("à_confirmer", "confirmée")
 
 
 def _clean_conference_uri(raw: Any) -> str:
-    """The video link, refused (naming the field) unless http/https.
-
-    ``conference_uri`` is rendered as an ``<a href>`` in the application:
-    the model's whitelist (``is_safe_conference_uri``) is its only guard,
-    and it is REPEATED here so the refusal names the field instead of
-    arriving as the model's generic sentence."""
+    """Validate conference URI (http/https only via ``is_safe_conference_uri``) naming field on refusal."""
     uri = _clean_entity_text(str(raw or ""), "conference_uri")
     if not hearing_model.is_safe_conference_uri(uri):
         raise ToolArgumentError(
@@ -8857,11 +7319,7 @@ def _clean_conference_uri(raw: Any) -> str:
 
 
 def _hearing_modality_data(args: dict, *, defaults: bool) -> dict:
-    """modalite / conference_uri / reminder_minutes, by PRESENCE.
-
-    With *defaults* (a creation) the model's own defaults are written
-    explicitly, so the result echoes what was stored rather than what the
-    model would have filled in behind the handler's back."""
+    """Coerce modality, conference URI, and reminder fields by presence (or explicit creation defaults)."""
     data: dict[str, Any] = {}
     if "modalite" in args:
         _refuse_outside_vocabulary(
@@ -8890,9 +7348,7 @@ def _hearing_modality_data(args: dict, *, defaults: bool) -> dict:
 
 
 def _modality_warnings(doc: dict, args: dict) -> list[str]:
-    """A video link stored beside a modality that does not show it — said,
-    since the model keeps the link (round-trip) and the caller would
-    otherwise believe the phone and Outlook carry it."""
+    """Warn when a conference URL is stored alongside a non-video modality."""
     if not ({"modalite", "conference_uri"} & args.keys()):
         return []
     if doc.get("conference_uri") and doc.get("modalite") != "visioconférence":
@@ -8905,17 +7361,7 @@ def _modality_warnings(doc: dict, args: dict) -> list[str]:
 
 
 def _hearing_create_data(args: dict) -> tuple[dict, dict]:
-    """The model payload of a creation, and the resolved dossier.
-
-    SHARED by create_hearing and create_hearing_series — a series is N
-    copies of this one prototype, so the two tools cannot build it two
-    ways. An EXPLICIT whitelist: ``id``/``vevent_uid`` are never
-    addressable (create_hearing honoured a caller-supplied id with a set()
-    until lot 1a, which here would have overwritten an existing event; it
-    discards them now — only the DAV create's ``dav_id`` keyword names a
-    document — and this whitelist stays as the belt). ``status`` is only
-    à_confirmer (the default) or confirmée, and ``confirmation`` stays ""
-    (visible everywhere — this is not a Bookings import)."""
+    """Build validated creation payload shared by ``create_hearing`` and ``create_hearing_series`` (excludes ``id``/``vevent_uid``)."""
     dossier_id, dossier = _resolve_write_dossier(args, required=False)
     title = _clean_entity_text(args.get("title") or "", "title")
     if not title:
@@ -8941,8 +7387,7 @@ def _hearing_create_data(args: dict) -> tuple[dict, dict]:
         raise ToolArgumentError("`date` est requise (AAAA-MM-JJ).")
     day = _parse_iso_date(raw_date, "date")
     if all_day or not args.get("start_time"):
-        # All-day (or timeless) events live at midnight UTC — the
-        # date-only convention of the calendar layer.
+        # All-day events sit at UTC midnight.
         start_dt = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
         end_dt = None
         all_day = True
@@ -8984,9 +7429,7 @@ def _hearing_create_data(args: dict) -> tuple[dict, dict]:
 
 
 def _hearing_entity(doc: dict) -> dict:
-    """The event AS STORED after a write — the shape every calendar write
-    result shares (create_hearing, update_hearing). ``etag`` is the one the
-    next edit presents."""
+    """Serialize written hearing entity (includes new ``etag``)."""
     all_day = bool(doc.get("all_day"))
     start = _as_utc(doc.get("start_datetime"))
     end = _as_utc(doc.get("end_datetime"))
@@ -9024,7 +7467,7 @@ def _create_hearing_impl(args: dict) -> dict:
     return payload
 
 
-# ── create_hearing_series (WRITE, lot 1b L7) ───────────────────────────
+# ── create_hearing_series (WRITE) ────────────────────────────────────────
 
 def create_hearing_series(args: dict) -> dict:
     return run_write(
@@ -9034,14 +7477,7 @@ def create_hearing_series(args: dict) -> dict:
 
 
 def _create_hearing_series_impl(args: dict) -> dict:
-    """N linked occurrences in ONE atomic batch, through the model.
-
-    The CTag bump rides INSIDE the model's batch (``bump_ctag_in_batch``):
-    committing and then bumping would leave N events live in the
-    application that DavX5 never re-syncs. So this handler never bumps —
-    no ``_entity_write_result`` (which would bump a second time), and no
-    ``list_series`` re-read after the commit (it propagates errors, and a
-    raise there would report a committed series as a failure)."""
+    """Create linked occurrences in one atomic batch (CTag bump happens inside batch; never re-bumps or re-reads)."""
     data, dossier = _hearing_create_data(args)
     frequency = str(args.get("frequency") or "")
     if frequency not in recurrence.VALID_FREQUENCIES:
@@ -9074,11 +7510,9 @@ def _create_hearing_series_impl(args: dict) -> dict:
     occurrences, errors = hearing_model.create_hearing_series(
         data, frequency, count=count, until=until,
     )
-    # Before « Rien n'a été créé » below: that sentence is FALSE here.
     _raise_if_outcome_uncertain(errors, reread="list_hearings")
     if errors:
-        # The model's words (utils.recurrence.validate_rule — French, never
-        # a truncation: a series past the ceiling is refused whole).
+        # Recurrence cap errors come verbatim from utils.recurrence.
         raise ToolArgumentError("; ".join(errors) + " Rien n'a été créé.")
 
     first = occurrences[0]
@@ -9144,14 +7578,13 @@ def _create_hearing_series_impl(args: dict) -> dict:
             }
             for occ in occurrences
         ],
-        # The bump committed in the same batch as the occurrences.
         "ctag_bumped": True,
         "dav_synced": dav_visible,
         "warnings": warnings,
     }
 
 
-# ── update_hearing (WRITE, lot 1b L7) ──────────────────────────────────
+# ── update_hearing (WRITE) ───────────────────────────────────────────────
 
 _HEARING_SUBJECT = "Cet événement a été modifié"
 _RDV_SUBJECT = "Ce rendez-vous a été modifié"
@@ -9163,16 +7596,7 @@ _HEARING_EDIT_KEYS = (
 )
 _HEARING_TEXT_KEYS = ("location", "court", "judge")
 _HEARING_SLOT_KEYS = ("start_datetime", "end_datetime", "all_day")
-# D10 (resolved by the lawyer 2026-09-27, reversing lot 1b's « editable
-# with a warning ») — on a CONFIRMED Bookings rendez-vous the Outlook
-# meeting the CLIENT holds is the reference, and nothing here writes back
-# to it (the Outlook mirror never mirrors a Bookings source). So the
-# connector changes only what that meeting does not carry: the dossier the
-# consultation is filed under, and its notes. Anything else — its slot, its
-# status, its wording, its modality — would make Athéna disagree with the
-# client's invitation, and is refused, pointing to Outlook (the Bookings
-# sync then flags the change in Réception, where it is applied). The web
-# form is NOT restricted: the lawyer keeps his hand in the application.
+# Confirmed Bookings/portal appointments lock slot/status/modality here (only dossier and notes may edit).
 _BOOKINGS_OPEN_ARGS = frozenset({"dossier_id", "notes", "notes_append"})
 _HEARING_SLOT_ARGS = ("date", "start_time", "end_time", "all_day")
 _HEARING_CANCELLED = (
@@ -9181,23 +7605,13 @@ _HEARING_CANCELLED = (
     f"{cron_schedule.cadence_fr('outlook')}), "
     "et le téléphone le montre annulé."
 )
-# The other direction, said as loudly: a status that takes an event OUT of
-# « annulée » undoes a cancellation, and the « jamais » list promises that
-# never happens in silence (mcp/disclosure NEVERS « uncancel »).
+# Refuses moving an « annulée » event back to an active status.
 _HEARING_UNCANCELLED = (
     "L'événement n'est plus annulé : il revient dans get_agenda, le "
     "téléphone ne le montre plus annulé, et sa copie Outlook est recréée "
     "au prochain cycle."
 )
-# A confirmed Bookings rendez-vous whose Outlook meeting has since been
-# moved or cancelled (the sync records a divergence, never overwrites a
-# confirmed event): notes or a dossier filed here would build on a slot that
-# may no longer hold. Said, never blocked — Réception is where it is
-# resolved. Since D10 the MOVER is not necessarily the client: the refusal
-# below sends the lawyer to Outlook to reschedule, and the sync cannot tell
-# his move from the client's — so the sentence names the meeting, never who
-# moved it (« Le client a déplacé » would attribute his own reschedule to
-# the client).
+# Warn on diverged Outlook Bookings meetings neutrally (never attribute reschedule to client vs lawyer).
 _BOOKINGS_DIVERGENCE_UNSEEN = (
     "La réunion Outlook de ce rendez-vous a été déplacée ou annulée (par le "
     "client, ou dans Outlook même), et l'écart n'a pas encore été traité : "
@@ -9207,9 +7621,7 @@ _BOOKINGS_DIVERGENCE_UNSEEN = (
 
 
 def _read_hearing(hearing_id: str) -> dict:
-    """The event an edit is about — « introuvable » only when the store SAID
-    so (the :func:`_read_task` rule: ``get_hearing`` answers ``None`` on a
-    read error too)."""
+    """Read hearing strictly (outages raise ``read_unavailable`` instead of « introuvable »)."""
     try:
         hearing = hearing_model.get_hearing_strict(hearing_id)
     except Exception:
@@ -9227,10 +7639,7 @@ def _read_hearing(hearing_id: str) -> dict:
 
 
 def _refuse_undecided_booking(hearing: dict) -> None:
-    """A Bookings import still awaiting (or refused) is not an event of the
-    calendar: the MCP reads never show one, and ``get_hearing`` — which
-    does not filter — must not become a side door that edits it. The
-    decision has its own tool."""
+    """Refuse edits to pending/refused Bookings imports (must go through ``decide_rendez_vous``)."""
     confirmation = hearing.get("confirmation") or ""
     if confirmation == "refusée":
         raise ToolArgumentError(
@@ -9247,7 +7656,7 @@ def _refuse_undecided_booking(hearing: dict) -> None:
 
 
 def _is_confirmed_booking(hearing: dict) -> bool:
-    """A Bookings or portal appointment already confirmed (D10 lock applies)."""
+    """True when hearing is a confirmed Bookings or portal appointment."""
     return (
         hearing.get("source") in hearing_model.RDV_SOURCES
         and not (hearing.get("confirmation") or "")
@@ -9255,14 +7664,7 @@ def _is_confirmed_booking(hearing: dict) -> bool:
 
 
 def _booking_locked_args(args: dict, changed: list[str]) -> list[str]:
-    """The arguments of this call that would CHANGE a confirmed Bookings
-    rendez-vous beyond its dossier and notes (D10), in schema order.
-
-    Judged on what the call would actually change (``changed``, computed on
-    the renormalized document), never on presence alone: a value already
-    stored is no disagreement with Outlook. A slot the model renormalizes on
-    its own (a legacy event missing its end) names no argument, so it is
-    never blamed on the caller."""
+    """Return argument names that would alter locked fields on a confirmed Bookings/portal appointment."""
     changed_set = set(changed)
     slot_changed = bool(changed_set & set(_HEARING_SLOT_KEYS))
     names = []
@@ -9283,8 +7685,7 @@ def _booking_locked_args(args: dict, changed: list[str]) -> list[str]:
 def _refuse_locked_booking_change(
     args: dict, changed: list[str], *, source: str = "bookings"
 ) -> None:
-    """D10 — a confirmed Bookings or portal rendez-vous changes here only by
-    its dossier and its notes. Refused BEFORE any write, naming the arguments."""
+    """Refuse locked slot/status/modality edits on confirmed Bookings/portal appointments before writing."""
     names = _booking_locked_args(args, changed)
     if not names:
         return
@@ -9315,19 +7716,7 @@ def _refuse_locked_booking_change(
 
 
 def _hearing_slot_data(args: dict, existing: dict) -> dict:
-    """The slot keys of an edit, from date / start_time / end_time /
-    all_day — Montréal wall-clock in, UTC out.
-
-    * An omitted day keeps the stored civil day (``occurrence_day``: the
-      UTC date of an all-day event, the Montréal date of a timed one).
-    * An omitted start hour keeps the stored MONTRÉAL wall-clock hour, and
-      the instant is recomputed on the new day through ``mtl_to_utc`` — so
-      « 9 h » stays 9 h across a daylight-saving change (the series rule,
-      ``models.hearing._occurrence_slots``).
-    * An omitted end is left to the model, which keeps the stored duration
-      (``_renormalize_slot``) — or, on an all-day ↔ timed flip, the
-      default slot.
-    """
+    """Compute slot updates from date/start_time/end_time/all_day preserving Montréal wall-clock hour and stored duration."""
     if not any(k in args for k in ("date", "start_time", "end_time", "all_day")):
         return {}
     stored_all_day = bool(existing.get("all_day"))
@@ -9394,13 +7783,7 @@ def _hearing_slot_data(args: dict, existing: dict) -> dict:
 
 
 def _appended_hearing_notes(existing: dict, raw: Any) -> str:
-    """The notes AS THEY WILL BE STORED after an append — validated whole.
-
-    The length is checked FIRST (``sanitize`` truncates at 2000 with no
-    signal), then the post-condition ``sanitize(combined) == combined``:
-    an unpaired ``<`` already in the notes plus a ``>`` in the addition
-    would make the tag regex span the join and delete text — both halves
-    pass a per-field check (the append_to_note lesson)."""
+    """Validate appended hearing notes whole (checks length before chevron survival)."""
     addition = str(raw or "").strip()
     if not addition:
         raise ToolArgumentError(
@@ -9428,9 +7811,7 @@ def _appended_hearing_notes(existing: dict, raw: Any) -> str:
 def _hearing_changed_fields(
     existing: dict, data: dict, merged: dict,
 ) -> list[str]:
-    """The model fields this edit changes. The slot is judged on the
-    RENORMALIZED document (what the model will store), never on the raw
-    arguments: a new start keeps the duration, so the end moves too."""
+    """Return model fields changed by this edit based on renormalized document."""
     changed = []
     for key in _HEARING_SLOT_KEYS:
         before, after = existing.get(key), merged.get(key)
@@ -9478,10 +7859,7 @@ def _update_hearing_impl(args: dict) -> dict:
         args, "hearing_type", hearing_model.VALID_HEARING_TYPES)
     _refuse_outside_vocabulary(args, "status", hearing_model.VALID_STATUSES)
 
-    # EXPLICIT whitelist, presence-based: an absent key is left alone, a
-    # present one replaces. Never a server-owned key (source, confirmation,
-    # graph_*, the requester, partie_id): the model refuses them outside
-    # server_fields, and the series link moves only through unlink_hearing.
+    # Presence whitelist excluding server-owned source/confirmation/graph_*/series fields.
     data: dict[str, Any] = {}
     if "title" in args:
         title = _clean_entity_text(args.get("title") or "", "title")
@@ -9544,9 +7922,7 @@ def _update_hearing_impl(args: dict) -> dict:
             notes=notes_pre,
         )
 
-    # « terminée » records something that HAPPENED: never on a future day
-    # (judged on the event as it will be stored, so a reschedule into the
-    # future in the same call is caught too).
+    # Refuse marking future events « terminée ».
     if merged.get("status") == "terminée" and (
             "status" in changed or set(_HEARING_SLOT_KEYS) & set(changed)):
         day = hearing_model.occurrence_day(merged)
@@ -9562,15 +7938,12 @@ def _update_hearing_impl(args: dict) -> dict:
     target: Optional[dict] = None
     if moved:
         new_dossier, target = _resolve_move(new_dossier)
-        # The labels are re-snapshotted from the TARGET — what the phone
-        # prints and what the Outlook mirror writes as « N/R ».
+        # Refresh dossier labels from target.
         data["dossier_id"] = new_dossier
         data["dossier_file_number"] = target.get("file_number", "")
         data["dossier_title"] = target.get("title", "")
 
-    # The model re-validates the WHOLE merged document: a legacy event with
-    # an out-of-vocabulary value fails for a reason invisible in the app.
-    # Said here, before any write.
+    # Validate legacy enum values before write.
     errors = hearing_model._validate(merged)
     if errors:
         raise ToolArgumentError("; ".join(errors))
@@ -9634,9 +8007,7 @@ def _hearing_edit_payload(
     })
     warnings = payload["warnings"]
     if bookings:
-        # D10: only its dossier or its notes can have changed — neither is
-        # carried by the client's Outlook meeting, so there is no Outlook
-        # disagreement to warn about; only an unseen Outlook-side change is.
+        # Skip Outlook sync warnings on Bookings appointments (Athéna does not mirror them).
         divergence = doc.get("bookings_divergence") or {}
         if (isinstance(divergence, dict) and divergence.get("motif")
                 and not divergence.get("vu")):
@@ -9647,11 +8018,7 @@ def _hearing_edit_payload(
             and doc.get("status") != "annulée"):
         warnings.append(_HEARING_UNCANCELLED)
     if wrote and not bookings:
-        # Never on a Bookings rendez-vous: D10 lets a modality or link
-        # argument through there only when it resends the STORED value, so
-        # the sentence would describe nothing this call did — and its
-        # « transmis … à Outlook » is false for an event Athéna never
-        # mirrors (the meeting is the client's).
+        # Suppress modality-stored link warning on Bookings appointments.
         warnings.extend(_modality_warnings(doc, args))
     warnings.extend(notes)
     if not wrote:
@@ -9662,11 +8029,8 @@ def _hearing_edit_payload(
     return payload
 
 
-# ── decide_rendez_vous (WRITE, OUTBOUND — lot 1b L7) ───────────────────
-
-# The service's sentences are Réception's (« rechargez la page », « Ne
-# cliquez pas… »). The connector says the same refusals in ITS terms,
-# naming the argument that changes the outcome — never the requester.
+# ── decide_rendez_vous (WRITE, OUTBOUND) ─────────────────────────────────
+# Translates Réception messages into headless connector refusals.
 _RDV_REFUSALS = {
     rendez_vous_service.ANNULE_PAR_LE_CLIENT: (
         "Le client a annulé ce rendez-vous : il ne peut plus être confirmé. "
@@ -9699,8 +8063,7 @@ _RDV_REFUSALS = {
         "dans un moment. Rien n'a été écrit."
     ),
 }
-# The one post-cancellation sentence reworded for a caller that is a model:
-# the client HAS been notified; calling again would call Outlook again.
+# Warn that Outlook cancellation already notified the client (do not re-trigger).
 _REFUS_NON_INSCRIT_MCP = (
     "La réunion Outlook a été annulée et le client prévenu, mais le refus "
     "n'a pas pu être inscrit dans Athéna. N'appelez PAS decide_rendez_vous "
@@ -9717,8 +8080,7 @@ _NO_CONTACT_LINKED = (
     "Aucun contact n'a été lié. Le formulaire d'ouverture de dossier ne "
     "part pas du connecteur : envoyez-le depuis la Réception au besoin."
 )
-# The race the service resolves in the refusal's favour: confirmed
-# elsewhere while Outlook was being asked to cancel (lot 1b, L7 review).
+# Refusal wins race if appointment was confirmed concurrently during Outlook cancel call.
 _REFUSED_OVER_A_CONFIRMATION = (
     "Ce rendez-vous a été confirmé ailleurs (application ou autre appel) "
     "pendant ce refus : le refus l'emporte, et le rendez-vous est retiré "
@@ -9728,11 +8090,7 @@ _REFUSED_OVER_A_CONFIRMATION_STALE_PHONE = (
     "Le téléphone n'a pas pu être averti de ce retrait : une copie du "
     "rendez-vous peut y rester. Ne réessayez pas — signalez-le au juriste."
 )
-# Outlook did NOT confirm the cancellation AND the local refusal failed:
-# nothing is recorded, and a retry is the right answer — said in the
-# connector's words. The service's warnings are Réception's, written for a
-# refusal that WAS recorded (« Rendez-vous refusé, mais… »): relayed here
-# they contradicted the refusal they sat in (lot 1b, L7 review).
+# Report failed Outlook+local cancellation cleanly as retryable without misleading « refusé » warnings.
 _RDV_GRAPH_THEN_LOCAL_FAILED = {
     rendez_vous_service.ANNULATION_OUTLOOK_ECHOUEE: (
         "Outlook n'a pas pu annuler la réunion — le client n'a donc pas été "
@@ -9754,8 +8112,7 @@ _RDV_GRAPH_THEN_LOCAL_FAILED = {
 
 
 def _read_rendez_vous(hearing_id: str) -> dict:
-    """The request a decision is about, read STRICTLY — a blip must never
-    read as « introuvable » about a live reservation."""
+    """Read pending reservation strictly (outages raise ``read_unavailable``)."""
     try:
         hearing = hearing_model.get_hearing_strict(hearing_id)
     except Exception:
@@ -9782,18 +8139,7 @@ def decide_rendez_vous(args: dict) -> dict:
 
 
 def _decide_rendez_vous_impl(args: dict) -> dict:
-    """Through ``services/rendez_vous`` — the ONE place a Bookings decision
-    is taken, Réception's door too, so the two cannot decide two ways.
-
-    What the service guarantees and this handler relies on: the version is
-    compared BEFORE the Outlook call (a stale view is refused with nothing
-    done, Outlook untouched); the cancellation text is fixed
-    (``REFUS_MOTIF`` — no argument here can carry text to the client); the
-    local write after a successful cancellation is unconditional, and its
-    failure is a warned SUCCESS, never a retryable error — a retry would
-    call Outlook again on a cancelled meeting. Such a result is stored
-    under the idempotency key (required), so a same-key retry replays it
-    instead of re-contacting anyone."""
+    """Confirm or refuse a pending Bookings/portal request via ``services/rendez_vous`` (verifies etag pre-Outlook call)."""
     hearing_id = (args.get("hearing_id") or "").strip()
     if not hearing_id:
         raise ToolArgumentError("`hearing_id` est requis.")
@@ -9839,10 +8185,7 @@ def _decide_rendez_vous_impl(args: dict) -> dict:
         )
         message = " ".join(_RDV_REFUSALS.get(e, e) for e in errors)
         if report.get("graph_attempted"):
-            # Outlook was asked and did NOT confirm the cancellation, and
-            # the local write failed too: nothing is recorded, and a retry
-            # is the right answer (the service's contract). Never the
-            # service's own warning, which says « Rendez-vous refusé ».
+            # Failed cancellation left local state unchanged; keep connector retry message.
             message = _RDV_GRAPH_THEN_LOCAL_FAILED.get(
                 str(report.get("warning") or ""),
                 _RDV_GRAPH_THEN_LOCAL_FAILED[
@@ -9858,11 +8201,7 @@ def _decide_payload(action: str, doc: dict, report: dict) -> dict:
     graph_attempted = bool(report.get("graph_attempted"))
     graph_cancelled = bool(report.get("graph_cancelled"))
     local_written = changed if confirming else bool(report.get("local_written"))
-    # A refusal concerns no collection — EXCEPT when another tab confirmed
-    # the request during the Outlook call: the refusal, written after the
-    # cancellation, wins, and the service takes the event back off the
-    # phone (tombstone + bump). ctag_bumped false there said « nothing
-    # synced » about the one refusal that did (lot 1b, L7 review).
+    # Tombstoning happens only if a concurrent confirmation had synced an Outlook/Bookings event.
     confirmed_meanwhile = (not confirming) and bool(
         report.get("confirmed_meanwhile"))
     if confirming:
@@ -10161,11 +8500,7 @@ def _decide_meeting_transcript_impl(args: dict) -> dict:
 def _time_entry_create_data(
     args: dict, dossier_id: str, dossier: dict,
 ) -> dict:
-    """The model payload of ONE new time entry, every rule of
-    ``create_time_entry`` applied — and the ONE place they live:
-    ``create_time_entries_bulk`` builds each of its rows through it, so a
-    row of a batch and a single entry cannot drift. *dossier* is the
-    already-resolved target (resolved FIRST, the create_note rule)."""
+    """Build validated time-entry payload shared by single and bulk creators."""
     description = _clean_entity_text(
         args.get("description") or "", "description"
     )
@@ -10182,9 +8517,7 @@ def _time_entry_create_data(
 
     phase, sous_phase = _resolve_phase_pair(args)
 
-    # No provenance TEXT: descriptions print verbatim on invoices, and a
-    # provenance sentence would leak into a client-facing billing
-    # narrative. The stored created_via field carries it instead.
+    # Omit provenance text from descriptions because they print verbatim on client invoices.
     data = {
         "dossier_id": dossier_id,
         "dossier_file_number": dossier.get("file_number", ""),
@@ -10204,8 +8537,7 @@ def _time_entry_create_data(
 
 
 def _created_time_entry_entity(doc: dict) -> dict:
-    """The ``entity`` of a created time entry — create_time_entry's, and
-    each row of create_time_entries_bulk's ``entities``."""
+    """Build created time-entry entity snapshot."""
     row = {
         "id": doc.get("id", ""),
         "dossier_id": doc.get("dossier_id", ""),
@@ -10229,9 +8561,7 @@ def _created_time_entry_entity(doc: dict) -> dict:
 def _expense_create_data(
     args: dict, dossier_id: str, dossier: dict,
 ) -> dict:
-    """The model payload of ONE new disbursement, every rule of
-    ``create_expense`` applied — shared with ``create_expenses_bulk``, the
-    :func:`_time_entry_create_data` twin."""
+    """Build validated expense payload shared by single and bulk creators."""
     description = _clean_entity_text(
         args.get("description") or "", "description"
     )
@@ -10265,8 +8595,7 @@ def _expense_create_data(
 
 
 def _created_expense_entity(doc: dict) -> dict:
-    """The ``entity`` of a created disbursement — create_expense's, and
-    each row of create_expenses_bulk's ``entities``."""
+    """Build created expense entity snapshot."""
     row = {
         "id": doc.get("id", ""),
         "dossier_id": doc.get("dossier_id", ""),
@@ -10285,33 +8614,11 @@ def _created_expense_entity(doc: dict) -> dict:
 
 
 # ── 26b. create_time_entries_bulk / create_expenses_bulk (WRITE) ─────────
-#
-# One import made 61 separate create_time_entry calls, and create_time_entry
-# → create_time_entry was the most frequent same-tool pair in 30 days of
-# logs. The batch form writes up to ENTRY_BULK_MAX rows in ONE call, ALL OR
-# NOTHING — unlike the phase reclassifiers, whose rows are independent
-# edits reported one by one. A batch of billable rows that half-landed
-# would leave the caller to find which half — a duplicate the next invoice
-# sweeps, or a hole in the fee journal —, and no tool here can delete the
-# extra half. So every row is built FIRST, through the single tool's own
-# builder (_time_entry_create_data / _expense_create_data), and one refused
-# row refuses the whole call, each bad row named by its 0-based index
-# (`entries[3]` — the path validate_args gives an item, and
-# `entries[3].hours` one of its fields since this lot: it named a field bare
-# before, and the schema check runs FIRST on the MCP path, so the row of the
-# commonest faults — a missing field, hours out of bounds, a phase off the
-# list — went unnamed; also the `clients[i]` / `operations[i]` refusals).
-# Then ONE model call writes them in one Firestore batch. idempotency_key
-# is REQUIRED (money: a retry without it would be a second batch the next
-# invoice sweeps).
+# Atomic all-or-nothing batch creation up to ENTRY_BULK_MAX (requires idempotency_key).
 
 
 def _bulk_row_dossier(item: dict, cache: dict) -> tuple[str, dict]:
-    """A row's dossier, resolved STRICTLY and read once per distinct id.
-
-    The refusal is cached with the dossier, so fifty rows naming one
-    unknown id cost one read and carry the same message — the SAME
-    exception, re-raised, so its literal reason code travels with it."""
+    """Resolve dossier strictly once per distinct ID across bulk rows (caches refusals)."""
     dossier_id = (item.get("dossier_id") or "").strip()
     cached = cache.get(dossier_id) if dossier_id else None
     if isinstance(cached, ToolArgumentError):
@@ -10338,8 +8645,7 @@ def _create_rows_bulk_impl(
     reread: str,
     nothing_written: str,
 ) -> dict:
-    """Shared body of the two bulk creators — validate EVERY row, refuse the
-    whole call naming each bad one, then write all rows atomically."""
+    """Validate all bulk rows (naming bad indices) before committing atomically."""
     items = args.get("entries")
     if not isinstance(items, list) or not items:
         raise ToolArgumentError("`entries` doit contenir au moins une ligne.")
@@ -10357,14 +8663,7 @@ def _create_rows_bulk_impl(
         if not isinstance(item, dict):
             refusals.append((index, "chaque ligne doit être un objet."))
             continue
-        # _apply_legacy_ref queries the STORED rows; two rows of the same
-        # batch bearing one reference would both pass it. The duplicate is
-        # read off the RAW row, before its build, and the FIRST row naming a
-        # reference claims it whether or not that row builds: registered
-        # only on a successful build, a reference whose first row was refused
-        # for another reason (hours 0.333) let its later twin through
-        # unnamed — the caller fixed row 0, resent the batch, and only then
-        # learnt of row 2, against « corrigez chaque ligne nommée ».
+        # Reserve first seen legacy_ref before row build so intra-batch duplicates catch every offender.
         try:
             ref = _legacy_ref_of(item)
         except ToolArgumentError:
@@ -10382,21 +8681,17 @@ def _create_rows_bulk_impl(
             dossier_id, dossier = _bulk_row_dossier(item, dossiers)
             data = build(item, dossier_id, dossier)
         except ToolArgumentError as exc:
-            # A store that failed is not a row to fix: the whole call stops
-            # under its own reason (the stop-the-batch signal), nothing
-            # written.
+            # Store outages abort whole batch under read_unavailable.
             if exc.reason == "read_unavailable" or exc.keep_claim:
                 raise
-            # A duplicate row is still built, so its OTHER fault is named
-            # in the same refusal rather than on the next attempt.
+            # Continue building duplicate rows so all field errors report in one pass.
             refusals.append((index, str(exc)))
             continue
         if not duplicate:
             payloads.append(data)
 
     if refusals:
-        # Rows, not messages: a duplicate row that also fails its build
-        # carries two.
+        # Raise per-row failures together.
         bad_rows = len({index for index, _msg in refusals})
         raise ToolArgumentError(
             f"{nothing_written} {bad_rows} ligne(s) sur {len(items)} "
@@ -10415,10 +8710,7 @@ def _create_rows_bulk_impl(
     try:
         from utils.logging_setup import log_mcp_event
 
-        # `mcp_write` fires with entity_id: None — a batch has no single
-        # entity — so the counts live here (the mcp_phase_bulk precedent).
-        # COUNTS and ids-when-shaped only: never a description, never an
-        # amount.
+        # Emit batch counts only (no descriptions/amounts).
         distinct = {e.get("dossier_id") or "" for e in entities}
         shaped = loggable_id(next(iter(distinct))) if len(distinct) == 1 else ""
         log_mcp_event(
@@ -10468,10 +8760,7 @@ def create_expenses_bulk(args: dict) -> dict:
     )
 
 
-# ════════════════════════════════════════════════════════════════════════
-# WP17 — dossier mutators: fill-only-if-empty + append-only recorders.
-# Dossiers are NOT DAV-exposed — no CTag anywhere below.
-# ════════════════════════════════════════════════════════════════════════
+# ── Dossier fill-only and append-only mutators (non-DAV) ────────────────
 
 # The complete_dossier whitelist with each field's coercion kind.
 # NOTHING else is addressable — not status, not parties, not labels.
@@ -10495,11 +8784,7 @@ _COMPLETABLE_FIELDS: dict[str, str] = {
 }
 
 
-# Fields where 0 is a REAL value, not an unset one. A pro bono or aide
-# juridique dossier has an hourly rate of zero, and refusing it would both
-# block the import and poison every time entry created afterwards —
-# create_time_entry defaults rate_cents to the dossier's rate, so the file
-# would silently bill at the model default of 300 $/h.
+# Fields where integer 0 is valid (e.g. pro bono rate) and must not be treated as unset.
 _ZERO_MEANINGFUL = frozenset({"hourly_rate"})
 
 
@@ -10533,10 +8818,7 @@ def _is_unset(current: Any, default: Any) -> bool:
     return current == default
 
 
-# The recorders' stale subject. A trust entry regenerates the dossier's
-# etag too, so a movement of the client's funds since the read also
-# refuses a recorder — the refusal is right (the stored record changed)
-# and re-reading is the whole remedy, as for update_dossier.
+# Trust entries also bump dossier etag; stale message handles both.
 _DOSSIER_CHANGED = "Ce dossier a été modifié"
 
 
@@ -10569,11 +8851,7 @@ def _complete_dossier_impl(args: dict) -> dict:
         updates[field] = supplied
 
     if conflicts:
-        # ATOMIC refusal: a partial fill would leave the caller guessing
-        # which half happened. « Add missing fields » never overwrites —
-        # replacing a non-empty value is update_dossier's job (since lot Q;
-        # this text still sent the caller to the application until lot 1b's
-        # text sweep).
+        # Refuse atomically if any requested field is already set (use update_dossier to replace).
         raise ToolArgumentError(
             "Champs déjà renseignés (complete_dossier n'écrase jamais) : "
             + ", ".join(sorted(conflicts))
@@ -10591,10 +8869,7 @@ def _complete_dossier_impl(args: dict) -> dict:
             )
         )
 
-    # Filling the court file number mirrors the web form's parse step: the
-    # judicial metadata derives from the number, and filling one without
-    # the other would leave a dossier citing a number its own cards cannot
-    # explain. Derived fields obey the same fill-only rule.
+    # Recompute derived judicial metadata when filling court_file_number.
     if "court_file_number" in updates and (
         dossier.get("forum_type", "judiciaire") == "judiciaire"
     ):
@@ -10618,15 +8893,11 @@ def _complete_dossier_impl(args: dict) -> dict:
             "prescription_date": date_str(_as_utc(doc.get("prescription_date"))),
             "prescription_status": derived_p["status"],
             "warnings": [],
-            # The dossier's etag AS STORED (review correction, lot 0a): a
-            # following update_dossier presents it instead of re-reading.
             "dossier_etag": concurrency.etag_of(doc),
         }
 
 
-    # Compare-and-set against the dossier read above (plan rule 3): the
-    # fill-only-if-empty verdict was reached on THAT read, so a value set
-    # in between must refuse the fill, never be overwritten by it.
+    # Compare-and-set against read dossier so concurrent web fills are never overwritten.
     updated, errors = dossier_model.update_dossier(
         dossier_id, updates, expected_etag=concurrency.etag_of(dossier)
     )
@@ -10678,9 +8949,7 @@ def _record_signification_impl(args: dict) -> dict:
     known = {s.get("id") for s in existing}
     new_entry = next(s for s in cleaned if s.get("id") not in known)
     if superseded_id:
-        # « supersedes » points at the PRIOR signification this one
-        # replaces (the corrected-second-PV case) — recorded on the OLD
-        # entry as superseded_by, per the model's chain direction.
+        # Link superseded_by from prior entry to new entry.
         target = next(
             (s for s in cleaned if s.get("id") == superseded_id), None
         )
@@ -10711,10 +8980,7 @@ def _record_signification_impl(args: dict) -> dict:
             verb="recorded",
         )
 
-    # Compare-and-set against the dossier read above (plan rule 3):
-    # `cleaned` is THAT read's register plus the new entry, written back
-    # whole — two parallel calls used to each append to the same read, and
-    # the second silently erased the first one's signification.
+    # Compare-and-set whole register array against read dossier.
     updated, errors = dossier_model.update_dossier(
         dossier_id, {"significations": cleaned},
         expected_etag=concurrency.etag_of(dossier),
@@ -10819,32 +9085,13 @@ def _record_prescription_event_impl(args: dict) -> dict:
     return result
 
 
-# ── 33. complete_task (WRITE — the CLOSING status change; reopen_task reopens) ──
-
-# Terminal states plus « en_cours ». `à_faire` is refused: it is a full
-# reopen, and update_task clears completed_date on it.
+# ── 33. complete_task (WRITE) ────────────────────────────────────────────
 _COMPLETABLE_STATUSES = ("terminée", "annulée", "en_cours")
 _TERMINAL_STATUSES = ("terminée", "annulée")
 
 
 def _linked_step(task: dict) -> Optional[dict]:
-    """Best-effort lookup of the protocol step this task is linked from.
-
-    A linked task and its step share a dossier (``create_linked_tasks``
-    copies dossier_id, and since lot 1a ``models/task.update_task``
-    refuses to move a step-linked task away), so one indexed query finds
-    it — no unbounded scan, and zero cost for a « Général » task.
-    Best-effort by construction: a task moved between dossiers before that
-    rule would evade it (``protocol.find_step_for_task``'s firm-wide
-    fallback still reaches it — the MODEL's cascade uses it), which is why
-    the result is DISCLOSED as an observation and never presented as a
-    guarantee, and why the tool description says where it looks. Lot 1a
-    planned to switch this lookup to ``find_step_for_task``; lot 1b kept it
-    (the fallback streams every actif protocol of the firm, a second time
-    for each completion, and pays it for every « Général » task this
-    lookup costs nothing for) — ``reopen_task``, whose feasibility the
-    model decides BEFORE the write, is the one that reads through it.
-    """
+    """Best-effort lookup of linked protocol step within the task dossier (``reopen_task`` checks firm-wide fallback pre-write)."""
     dossier_id = task.get("dossier_id") or ""
     if not dossier_id:
         return None
@@ -10863,13 +9110,7 @@ def _linked_step(task: dict) -> Optional[dict]:
 
 
 def _reread_step(protocol_id: str, step_id: str) -> tuple[str, bool]:
-    """Re-read the step and its protocol AFTER the write; report reality.
-
-    ``_sync_protocol_step`` swallows every exception, so a PREDICTED
-    « complété » could be a lie. One keyed read is the difference between
-    reporting what happened and reporting what should have happened.
-    Returns (step_status, protocol_closed).
-    """
+    """Re-read linked step and protocol post-write to report actual cascade outcome."""
     try:
         protocol = protocol_model.get_protocol(protocol_id)
     except Exception:
@@ -10910,17 +9151,14 @@ def _complete_task_impl(args: dict) -> dict:
         )
     current = task.get("status", "")
 
-    # Already in the requested state: report it and write NOTHING. No model
-    # call, so no cascade, no CTag churn — which is what makes a scheduled
-    # job safe to replay.
+    # No-op when already in target state (safe replay; avoids cascade/CTag churn).
     if current == new_status:
         return _complete_task_payload(
             task, task, new_status, current,
             already=True, effect=_no_effect(),
         )
 
-    # Already in the OTHER terminal state: refuse. Silently converting a
-    # cancellation into a completion rewrites what the lawyer decided.
+    # Refuse flipping between « terminée » and « annulée » directly.
     if current in _TERMINAL_STATUSES and new_status in _TERMINAL_STATUSES:
         raise ToolArgumentError(
             f"Cette tâche est déjà « {current} ». La faire passer à "
@@ -10928,11 +9166,7 @@ def _complete_task_impl(args: dict) -> dict:
             "l'application si c'est voulu. Rien n'a été modifié."
         )
 
-    # Closed → « en_cours » is a REOPEN, and it cascades: the model reverts
-    # the linked protocol step (and completed_date). Reopening is its own
-    # tool since lot 1b — reopen_task, which refuses BEFORE writing when the
-    # step cannot follow and names the cancellation it would undo — so this
-    # one stays a closing tool and says where to go.
+    # Reopening from terminal state must use reopen_task.
     if current in _TERMINAL_STATUSES and new_status == "en_cours":
         raise ToolArgumentError(
             f"Cette tâche est close (« {current} ») : la remettre "
@@ -10945,17 +9179,10 @@ def _complete_task_impl(args: dict) -> dict:
     if note:
         stamp = f"\n\n*{_STATUS_STAMP[new_status]} par Claude le {_today_mtl()}*\n"
         combined = (task.get("description", "") or "") + stamp + note
-        # Checked on the COMBINED string, not on the note alone: the model's
-        # _sanitize_data truncates at the 2000-char task ceiling with no
-        # exception and no flag, so a silent cut would land on the lawyer's
-        # own earlier text.
+        # Pre-check combined description length before silent 2000-char sanitization cut.
         data["description"] = _clean_entity_text(combined, "completion_note")
 
-    # The model guard, repeated so the refusal names its field (the dry run
-    # this once served left the protocol 2026-08-27): update_task
-    # re-validates the WHOLE merged document, so a legacy task carrying an
-    # out-of-vocabulary category fails for a reason invisible in the
-    # application.
+    # Pre-check vocabulary because merged save re-validates whole document.
     preview = {**task, **data}
     errors = task_model._validate(preview)
     if errors:
@@ -10963,11 +9190,7 @@ def _complete_task_impl(args: dict) -> dict:
 
     before = _linked_step(task)
 
-    # Compare-and-set against the task read above (plan rule 3): every
-    # verdict here — same state, the other terminal state, a reopen — and
-    # the combined description were reached on THAT read. A cancellation
-    # made in the application in between used to be silently turned into a
-    # completion; it is now refused, and nothing is written (so no cascade).
+    # Compare-and-set against read task.
     updated, errors = task_model.update_task(
         task_id, data, expected_etag=concurrency.etag_of(task)
     )
@@ -11016,12 +9239,7 @@ _STATUS_STAMP = {
 
 
 def _no_effect() -> dict:
-    """The protocol_step_effect object, ALWAYS present.
-
-    Every key is emitted unconditionally (the schema auto-requires them),
-    and `checked` says whether the lookup even ran — so an absent cascade
-    is never confused with an unexamined one.
-    """
+    """Build always-complete ``protocol_step_effect`` payload (``checked`` distinguishes lookup vs skipped)."""
     return {
         "checked": False,
         "linked_step_found": False,
@@ -11085,30 +9303,8 @@ def _complete_task_payload(
     return payload
 
 
-# ════════════════════════════════════════════════════════════════════════
-# Lot 1b — the agenda edits: update_task, reopen_task, update_note,
-# edit_analyse
-# ════════════════════════════════════════════════════════════════════════
-#
-# Each REPLACES a stored value on a DAV-exposed record (tasks, notes), so
-# each reports its CTag bump through _entity_write_result — which runs the
-# full relocation (dav.sync.relocation_plan: tombstone old → bump old →
-# un-tombstone new → bump new) when the record MOVED to another dossier.
-#
-# The shared discipline, in this order:
-# * ids resolve first — an unknown task, note or dossier is refused, never
-#   downgraded (a note filed under « Général » because its dossier id did
-#   not resolve is the silent loss create_note already refuses);
-# * the model payload is built key by key, never `**args`;
-# * a call whose every value is ALREADY stored writes NOTHING — no model
-#   call, no etag churn, no CTag bump — and says so (`changed_fields: []`).
-#   It is decided before the etag check: a request that changes nothing
-#   needs no current version (the set_step_status rule), and it is what
-#   makes a replay without an idempotency_key harmless;
-# * otherwise the etag the caller names must still be the stored one, and
-#   when it names none the handler compare-and-sets on its OWN read
-#   (_expected_etag) — every payload here was computed from that read;
-# * refusals name the field and never quote content (the span rule).
+# ── Agenda edits (update_task, reopen_task, update_note, edit_analyse) ──
+# Compare-and-set edits on DAV-exposed records; identical values short-circuit pre-etag as no-ops.
 
 _TASK_SUBJECT = "Cette tâche a été modifiée"
 _NOTE_SUBJECT = "Cette note a été modifiée"
@@ -11120,10 +9316,7 @@ _TASK_EDIT_KEYS = (
 )
 _NOTE_EDIT_KEYS = ("title", "category", "pinned", "content", "dossier_id")
 
-# The dated provenance lines a REPLACEMENT opens with (plan rule 5 keeps the
-# stored `updated_via`; these say it in the text the lawyer reads). Kept as
-# (prefix, suffix) pairs so a body read back and re-sent — stamp included —
-# is recognised and the stamp REPLACED rather than stacked.
+# Leading provenance header pairs stripped before prepending fresh replacement stamps.
 _NOTE_REVISION_STAMP = (
     "*Révisée par Claude le ", " — version précédente conservée*",
 )
@@ -11133,8 +9326,7 @@ _BLOC_REVISION_STAMP = (
 _ANALYSE_REWRITE_STAMP = (
     "*Théorie révisée par Claude le ", " — version précédente conservée*",
 )
-# A stamp line is short; a longer first line that happens to start and end
-# like one is the lawyer's text, and is never removed.
+# Only strip short exact stamp lines (never genuine long prose).
 _STAMP_LINE_MAX = 160
 
 
@@ -11143,12 +9335,7 @@ def _stamp_line(kind: tuple[str, str], day: date) -> str:
 
 
 def _without_leading_stamp(text: str, kind: tuple[str, str]) -> str:
-    """*text* minus a first line that is an earlier stamp of *kind*.
-
-    So a body read back with get_note and sent again does not pile the
-    stamps up at its top. Linear — one partition, no regular expression
-    (the CWE-1333 doctrine of utils/analyse_blocs). Anything that is not
-    exactly a stamp line is left alone."""
+    """Strip matching leading provenance stamp linearly (no regex) so replacements do not stack headers."""
     body = text.lstrip("\r\n")
     first, _sep, rest = body.partition("\n")
     line = first.rstrip("\r").strip()
@@ -11160,18 +9347,14 @@ def _without_leading_stamp(text: str, kind: tuple[str, str]) -> str:
 
 
 def _dossier_for(dossier_id: Optional[str]) -> Optional[dict]:
-    """The dossier a DAV-exposed record lives in, for the closed-dossier
-    warning: « Général » when none; ``None`` when the read failed —
-    _entity_write_result then claims nothing about visibility."""
+    """Resolve dossier for DAV visibility reporting (or None if read failed)."""
     if not dossier_id:
         return _general_scope()
     return dossier_model.get_dossier(dossier_id)
 
 
 def _refuse_outside_vocabulary(args: dict, key: str, allowed) -> None:
-    """The model's vocabulary guard, repeated so the refusal names the
-    field — and made stricter: the model lets ``""`` through (« no value »),
-    which on an EDIT would erase the stored one."""
+    """Refuse out-of-vocabulary or empty replacement values before model save."""
     if key in args and args.get(key) not in allowed:
         raise ToolArgumentError(
             f"« {key} » : valeur hors vocabulaire. Valeurs admises : "
@@ -11180,10 +9363,7 @@ def _refuse_outside_vocabulary(args: dict, key: str, allowed) -> None:
 
 
 def _read_task(task_id: str) -> dict:
-    """The task an edit is about — « introuvable » only when the store SAID
-    so. ``get_task`` answers ``None`` on a read error too, and « Tâche
-    introuvable » about a task that exists would send the caller hunting
-    for an id that was right all along."""
+    """Read task strictly so outages raise ``read_unavailable``."""
     try:
         task = task_model.get_task_strict(task_id)
     except Exception:
@@ -11272,9 +9452,7 @@ def _update_task_impl(args: dict) -> dict:
     _refuse_outside_vocabulary(args, "priority", task_model.VALID_PRIORITIES)
     _refuse_outside_vocabulary(args, "category", task_model.VALID_CATEGORIES)
 
-    # EXPLICIT whitelist, presence-based: an absent key is left alone, a
-    # present one replaces. Never `status` — the non-toggle status tools
-    # own it (complete_task / reopen_task), and the schema refuses it.
+    # Presence whitelist (status belongs to complete_task/reopen_task).
     data: dict[str, Any] = {}
     if "title" in args:
         title = _clean_entity_text(args.get("title") or "", "title")
@@ -11313,17 +9491,12 @@ def _update_task_impl(args: dict) -> dict:
     target: Optional[dict] = None
     if moved:
         new_dossier, target = _resolve_move(new_dossier)
-        # Tasks store None for « Général » (notes store ""): the model's
-        # convention, which collection_for reads either way. The labels are
-        # re-snapshotted from the TARGET — what the phone and the Outlook
-        # mirror print.
+        # Tasks store None for « Général »; refresh labels from target dossier.
         data["dossier_id"] = new_dossier or None
         data["dossier_file_number"] = target.get("file_number", "")
         data["dossier_title"] = target.get("title", "")
 
-    # The model re-validates the WHOLE merged document: a legacy task with
-    # an out-of-vocabulary value fails for a reason invisible in the app.
-    # Said here, naming it, before any write.
+    # Pre-check legacy field vocabulary before merged save.
     errors = task_model._validate({**existing, **data})
     if errors:
         raise ToolArgumentError("; ".join(errors))
@@ -11335,8 +9508,7 @@ def _update_task_impl(args: dict) -> dict:
         reread=lambda: task_model.get_task(task_id),
     )
     if errors:
-        # The step-link rule lives in the MODEL (lot 1a): a task a protocol
-        # step links never changes dossier. Its words, naming the field.
+        # Protocol-linked tasks cannot move dossiers.
         if moved and any(e in (task_model.STEP_LINKED_MOVE_REFUSED,
                                task_model.STEP_LINK_CHECK_FAILED)
                          for e in errors):
@@ -11415,16 +9587,7 @@ def _reopen_no_effect() -> dict:
 def _reread_step_state(
     protocol_id: str, step_id: str
 ) -> Optional[tuple[str, str]]:
-    """``(step_status, protocol_status)`` re-read AFTER the write, or
-    ``None`` when that re-read produced nothing to report.
-
-    The cascade runs after the task commit and logs rather than raises, so
-    a predicted outcome could be false; one keyed read reports what IS.
-    ``get_protocol`` answers ``None`` on a read ERROR as well as on an
-    absence, and a step it no longer lists has no status to report: both
-    are ``None`` here, so the caller says « not re-read » instead of
-    reporting an empty status — which a reader would take for « the
-    protocol did not reopen »."""
+    """Re-read step and protocol post-write (returns None when absent or read failed)."""
     try:
         protocol = protocol_model.get_protocol(protocol_id)
     except Exception:
@@ -11470,8 +9633,7 @@ def _reopen_task_impl(args: dict) -> dict:
             "Le statut enregistré de cette tâche est hors vocabulaire : "
             "corrigez-la dans l'application. Rien n'a été modifié."
         )
-    # A cancellation is a DECISION: undoing it must be asked for in so many
-    # words — never inferred from a reopen of « a task ».
+    # Undoing a task cancellation requires explicit confirm_uncancel.
     if current == "annulée" and args.get("reopen_cancelled") is not True:
         raise ToolArgumentError(
             "Cette tâche est « annulée » — une décision. La rouvrir exige "
@@ -11486,9 +9648,7 @@ def _reopen_task_impl(args: dict) -> dict:
     if errors:
         raise ToolArgumentError("; ".join(errors))
 
-    # The before-state, for the report. The MODEL decides feasibility
-    # (require_step_follow below) — this read only lets the payload say
-    # what the cascade found and what it did.
+    # Pre-read cascade state for response reporting.
     lookup_failed = False
     try:
         before = protocol_model.find_step_for_task(
@@ -11496,10 +9656,7 @@ def _reopen_task_impl(args: dict) -> dict:
     except Exception:
         before, lookup_failed = None, True
 
-    # require_step_follow: a linked « complété » step that cannot reopen
-    # (protocol suspended, closed by hand, another protocol actif) refuses
-    # the reopen BEFORE the task is written — never a task open beside a
-    # completed step (plan catalogue, lot 1).
+    # Refuse reopening if linked completed step cannot reopen (e.g. closed/superseded protocol).
     updated, errors = task_model.update_task(
         task_id, data, expected_etag=expected, require_step_follow=True)
     _raise_if_stale(
@@ -11623,8 +9780,7 @@ def _note_changed_fields(existing: dict, data: dict) -> list[str]:
 
 
 def _tasks_left_behind(note_id: str, new_dossier: str) -> Optional[int]:
-    """How many tasks linked to this note (RELATED-TO) stay out of its new
-    collection; ``None`` when that could not be read — never a false 0."""
+    """Count tasks linked to this note remaining outside its new collection (None if read failed)."""
     try:
         linked = task_model.list_tasks_for_note(note_id)
     except Exception:
@@ -11646,9 +9802,7 @@ def _update_note_impl(args: dict) -> dict:
     if not note_id:
         raise ToolArgumentError("`note_id` est requis.")
     existing = _read_note(note_id)
-    # The théorie de la cause has its own tool, which keeps its eight
-    # headings; replaced wholesale here it could lose them. It also never
-    # moves (the MODEL refuses that on every path since lot 1a).
+    # « Théorie de la cause » edits belong strictly to edit_analyse.
     if existing.get("is_analyse"):
         raise ToolArgumentError(
             "Cette note est la théorie de la cause du dossier : elle se "
@@ -11660,8 +9814,7 @@ def _update_note_impl(args: dict) -> dict:
             "Aucun champ à modifier : nommez au moins title, category, "
             "pinned, content ou dossier_id."
         )
-    # D8: replacing prose demands the version it replaces — the revision
-    # snapshot is taken against it, in the same transaction.
+    # Content edits require expected_etag so revision snapshot matches read version.
     if "content" in args and "expected_etag" not in args:
         raise ToolArgumentError(
             "`expected_etag` est requis pour remplacer le contenu d'une "
@@ -11689,8 +9842,7 @@ def _update_note_impl(args: dict) -> dict:
                 "seule ne fait pas une note)."
             )
         content = f"{_stamp_line(_NOTE_REVISION_STAMP, _today_mtl())}\n\n{body}"
-        # Length FIRST — sanitize also truncates, so an over-long body would
-        # otherwise trip the chevron check below and report the wrong reason.
+        # Check length before sanitize so over-length trips length error, not chevron error.
         if len(content) > note_model.CONTENT_MAX_LENGTH:
             raise ToolArgumentError(
                 f"Le contenu assemblé ({len(content)} caractères, mention de "
@@ -11698,7 +9850,7 @@ def _update_note_impl(args: dict) -> dict:
                 f"{note_model.CONTENT_MAX_LENGTH} : raccourcissez-le. Rien "
                 "n'a été modifié."
             )
-        # Post-condition on the EXACT string stored (the join rule).
+        # Post-condition on exact stored string.
         if not _survives_storage(content, note_model.CONTENT_MAX_LENGTH):
             raise ToolArgumentError(
                 "Le contenu assemblé ne peut pas être enregistré intact. "
@@ -11789,13 +9941,7 @@ def _note_edit_payload(
 def _analyse_operations_text(
     current: str, operations: Any, day: date,
 ) -> tuple[str, list[dict], str]:
-    """``(new content, blocs_changed, revision field)`` of an operation list.
-
-    The locator is ``utils/analyse_blocs`` — it refuses rather than
-    guesses, and re-parses its own result (every zone but the target
-    byte-identical). A replaced bloc opens with a dated revision line; an
-    appended block gets the « Ajouté par Claude » line — never a ``---``,
-    which inside a bloc would read as a bloc boundary."""
+    """Apply block operations via ``utils/analyse_blocs`` (re-parsed; no ``---`` separator inside appended blocks)."""
     if (not isinstance(operations, list)
             or not 1 <= len(operations) <= ANALYSE_OPERATIONS_MAX):
         raise ToolArgumentError(
@@ -11847,8 +9993,7 @@ def _analyse_operations_text(
 
 
 def _analyse_rewrite_text(full: Any, day: date) -> str:
-    """The whole new théorie, validated, with its dated revision line placed
-    right after the level-one title (the start of the entête's body)."""
+    """Validate full théorie rewrite and place dated revision header under level-1 heading."""
     if not isinstance(full, str) or not full.strip():
         raise ToolArgumentError("« full » ne peut pas être vide.")
     text = _normalize_markdown(full)
@@ -11893,9 +10038,7 @@ def _edit_analyse_impl(args: dict) -> dict:
             "modifié."
         )
 
-    # No operation: the idempotent init. ensure_analyse_note fails CLOSED
-    # (a read error or a duplicate writes nothing) and says whether THIS
-    # call created the note — the only case that bumps a CTag.
+    # Empty operations list initializes analyse note idempotently (fail closed).
     if operations is None and full is None:
         note, errors, created = note_model.ensure_analyse_note(dossier_id)
         if errors:
@@ -11928,8 +10071,7 @@ def _edit_analyse_impl(args: dict) -> dict:
             "edit_analyse sans operations ni full pour la créer, puis "
             "modifiez-la avec l'etag rendu. Rien n'a été modifié."
         )
-    # The version first: every locator below works on the text this etag
-    # names, and an operation aimed from an older read must be re-aimed.
+    # Verify etag before parsing operations on target text.
     expected = _expected_etag(
         args, note, tool="edit_analyse", subject=_ANALYSE_SUBJECT)
 
@@ -11947,8 +10089,7 @@ def _edit_analyse_impl(args: dict) -> dict:
             note, dossier, mode="unchanged", wrote=False, created=False,
             blocs_changed=[], revision_id=None,
         )
-    # Length FIRST (sanitize truncates), then the post-condition on the
-    # exact string stored — the join of an insertion with its neighbours.
+    # Check length before sanitize, then check joined string survival.
     if len(new) > note_model.CONTENT_MAX_LENGTH:
         raise ToolArgumentError(
             f"La théorie de la cause atteindrait {len(new)} caractères, au-"
@@ -11962,9 +10103,7 @@ def _edit_analyse_impl(args: dict) -> dict:
             + _CHEVRON_ADVICE
         )
 
-    # Payload whitelist of ONE key: title, category, is_analyse, dateless
-    # and dossier_id are never touched here. The revision snapshot of the
-    # WHOLE replaced text commits in the same transaction (plan rule 4).
+    # Content-only payload (atomic revision snapshot runs in transaction).
     updated, errors = note_model.update_note(
         note.get("id", ""), {"content": new}, expected_etag=expected,
         revision=field,
@@ -12022,31 +10161,8 @@ def _analyse_payload(
     return payload
 
 
-# ════════════════════════════════════════════════════════════════════════
-# Lot 1b (L6) — the protocols: create_protocol, update_protocol,
-# add_protocol_step, update_protocol_step
-# ════════════════════════════════════════════════════════════════════════
-#
-# Every write goes through services/protocoles.py (lot 1a, L2) — the door
-# the web routes use too — so the rules are met where both paths meet
-# them: the one-actif rule and the C.p.c. locks (model), the non-toggle
-# step status and its cascade (model), the recompute that keeps completed
-# steps and truly-confirmed CS dates (model), the linked-task alignment and
-# its CTag bumps (service).
-#
-# A protocol and its steps are NOT DAV-exposed; the TASKS a protocol write
-# creates or moves are. Those are the syncs reported here — `ctag_bumped`
-# is about the linked tasks, and false when no task was written.
-#
-# L5's discipline, in this order: ids resolve first, STRICTLY (an
-# unreadable protocol is never called missing); the model payload is built
-# key by key; a call whose every value is already stored writes nothing and
-# says so (decided before the etag check — a request that changes nothing
-# needs no current version); the named etag must still be the stored one,
-# else the handler compare-and-sets on its own read; the model guards are
-# REPEATED so a refusal names its field; refusals never quote content.
-# Results carry ids, dates, codes, counts and etags — never a step's notes
-# or description (mcp_idempotency stores them 24 h).
+# ── Protocols (create_protocol, update_protocol, add/update_protocol_step)
+# Routes through services/protocoles; ctag_bumped reflects linked DAV tasks only.
 
 _PROTOCOL_SUBJECT = "Ce protocole a été modifié"
 _STEP_SUBJECT = "Cette étape a été modifiée"
@@ -12057,8 +10173,7 @@ _STEP_FIELD_KEYS = (
 )
 # The C.p.c. text of a template (mandatory) step — the law's.
 _STEP_LEGAL_KEYS = ("title", "description", "cpc_reference")
-# A CS template date sent back as it stands stays a SUGGESTION — said, since
-# « rien n'a été modifié » alone reads as « already confirmed ».
+# Template CS step dates remain unconfirmed suggestions until explicitly modified.
 _SUGGESTION_KEPT = (
     "La date envoyée est celle que l'étape porte déjà : elle reste une "
     "SUGGESTION du gabarit CS, qu'un changement de la date de début "
@@ -12069,8 +10184,7 @@ _SUGGESTION_KEPT = (
 
 
 def _read_protocol(protocol_id: str) -> dict:
-    """The protocol (with its steps) an edit is about — « introuvable »
-    only when the store SAID so (the _read_task rule)."""
+    """Read protocol strictly (raises ``read_unavailable`` on outage)."""
     try:
         protocol = protocol_model.get_protocol_strict(protocol_id)
     except Exception:
@@ -12100,8 +10214,7 @@ def _protocol_step(protocol: dict, step_id: str) -> dict:
 
 
 def _inactive_protocol_refusal(protocol: dict) -> ToolArgumentError:
-    """The connector's words for the model's ``protocole_non_actif``: the
-    way out is a tool here, not the web form's button."""
+    """Map inactive-protocol model errors to connector tool suggestions."""
     status = protocol.get("status", "")
     label = protocol_model.STATUS_LABELS.get(status, status).lower()
     return ToolArgumentError(
@@ -12112,10 +10225,7 @@ def _inactive_protocol_refusal(protocol: dict) -> ToolArgumentError:
 
 
 def _is_inactive_error(errors: list[str]) -> bool:
-    """The model's « protocol not actif » refusals — of a step addition or
-    field edit (every caller's rule since D17) or of a step status — in any
-    status: the protocol may have closed between the handler's read and
-    the transaction."""
+    """True when model error signals a non-active protocol."""
     messages = set()
     for status in protocol_model.VALID_STATUSES:
         messages.add(protocol_model.inactive_protocol_edit_error(status))
@@ -12124,10 +10234,7 @@ def _is_inactive_error(errors: list[str]) -> bool:
 
 
 def _bump_task_collection(dossier_id: Optional[str]) -> bool:
-    """Bump the DAV collection a protocol's linked task lives in; return
-    whether it succeeded. Guarded: the task write it announces has ALREADY
-    committed (the note-writer rule — an exception escaping here would read
-    as a retryable failure, and the retry would write twice)."""
+    """Bump DAV collection for a protocol linked task post-commit (swallows failures)."""
     from utils.logging_setup import log_unexpected
 
     try:
@@ -12139,8 +10246,7 @@ def _bump_task_collection(dossier_id: Optional[str]) -> bool:
 
 
 def _dav_visible(dossier_id: str) -> bool:
-    """Whether the dossier's DAV collection is advertised to DavX5. A
-    failed read claims nothing (visible) — the _write_result rule."""
+    """True when dossier DAV collection is visible (defaults True on read error)."""
     dossier = dossier_model.get_dossier(dossier_id) if dossier_id else None
     if dossier is None:
         return True
@@ -12148,8 +10254,7 @@ def _dav_visible(dossier_id: str) -> bool:
 
 
 def _step_brief(s: dict, today: date, protocol: dict) -> dict:
-    """A step in a WRITE result: ids, dates, codes and the etag — never
-    its notes or description."""
+    """Serialize written protocol step metadata (omits notes/description)."""
     deadline = _as_utc(s.get("deadline_date"))
     return {
         "id": s.get("id", ""),
@@ -12204,8 +10309,7 @@ def _step_entity(protocol: dict, s: dict) -> dict:
 
 
 def _date_valued_changes(before: dict, data: dict, date_keys) -> list[str]:
-    """The keys of *data* whose value differs from *before* — dates
-    compared as calendar days, strings with ``None`` read as ``""``."""
+    """Return keys of *data* differing from *before* (comparing dates by calendar day)."""
     changed = []
     for key, value in data.items():
         if key in date_keys:
@@ -12217,8 +10321,7 @@ def _date_valued_changes(before: dict, data: dict, date_keys) -> list[str]:
 
 
 def _reread_protocol(protocol_id: str) -> Optional[dict]:
-    """The protocol re-read AFTER a write, or ``None`` — best-effort: the
-    write has committed, and a failed re-read is reported, never raised."""
+    """Best-effort post-commit protocol re-read (never raises)."""
     try:
         return protocol_model.get_protocol(protocol_id)
     except Exception:
@@ -12249,8 +10352,7 @@ def _create_protocol_impl(args: dict) -> dict:
     if "notes" in args:
         notes = _clean_entity_text(args.get("notes") or "", "notes")
 
-    # The model's two refusals, repeated so each names its field and the
-    # way out (the model re-decides both inside its transaction).
+    # Pre-check exclusivity and regime compatibility for clear field refusals.
     if protocol_model.regime_mismatch(ptype, dossier):
         reasons = protocol_model._regime_errors(dossier_id, ptype) or [
             "Le régime du gabarit ne gouverne pas le tribunal de ce dossier."
@@ -12410,7 +10512,7 @@ def _update_protocol_impl(args: dict) -> dict:
         args, existing, tool="update_protocol", subject=_PROTOCOL_SUBJECT)
     new_status = data.get("status", previous_status)
     if "status" in changed and new_status == "actif":
-        # The model re-decides in its transaction; this names the field.
+        # Pre-check start_date rule for clear refusal.
         try:
             others = protocol_model._get_active_protocols_strict(
                 existing.get("dossier_id") or "",
@@ -12700,7 +10802,7 @@ def _edit_protocol_step_fields(args: dict, protocol: dict, step: dict) -> dict:
     if pair is not None:
         data["phase"], data["sous_phase"] = pair
 
-    # The model's C.p.c. locks, repeated so the refusal names the field.
+    # Pre-check C.p.c. deadline locks.
     if step.get("mandatory"):
         for key in _STEP_LEGAL_KEYS:
             if key in data and (data[key] or "") != (step.get(key) or ""):
@@ -12718,11 +10820,7 @@ def _edit_protocol_step_fields(args: dict, protocol: dict, step: dict) -> dict:
                 + protocol_model.MANDATORY_DEADLINE_REQUIRED)
 
     changed = _date_valued_changes(step, data, ("deadline_date",))
-    # A CS suggestion sent back UNCHANGED is not confirmed: the model
-    # confirms a date only when it changes (lot 1a — a notes save used to
-    # « confirm » every date it re-posted), and the connector has no
-    # confirmation flag. Silence here would let the caller believe the
-    # date is now fixed, until a new start date moves it.
+    # Sending an unchanged CS template suggestion back leaves it unconfirmed (only modified dates confirm).
     kept_suggestion = (
         "deadline_date" in data and "deadline_date" not in changed
         and protocol_model.date_needs_confirmation(protocol, step)
@@ -12765,9 +10863,7 @@ def _edit_protocol_step_fields(args: dict, protocol: dict, step: dict) -> dict:
          "ctag_bumped": entry["ctag_bumped"]}
         if entry else _no_linked_task(result)
     )
-    # Only a CS template date is a suggestion a recompute would move; the
-    # model stamps every changed deadline, and « confirmed » is news only
-    # there.
+    # Flag whether a CS suggestion just became confirmed.
     confirmed_at = result.get("date_confirmed_at")
     confirmed_now = (
         protocol.get("protocol_type") == "cs_ordinaire"
@@ -12798,8 +10894,7 @@ def _set_protocol_step_status(args: dict, protocol: dict, step: dict) -> dict:
             "« status » : « complété » ou « à_venir » seulement. Rien n'a "
             "été modifié.")
     before = step.get("status", "")
-    # The state it already has writes nothing — no etag needed, no open
-    # protocol needed, no cascade (the model's own non-toggle rule).
+    # Same status short-circuits as no-op pre-etag.
     if protocol_model._step_already_at(before, target):
         unchanged = {
             **_no_status_change(),
@@ -12820,8 +10915,7 @@ def _set_protocol_step_status(args: dict, protocol: dict, step: dict) -> dict:
     expected = _expected_etag(
         args, step, tool="update_protocol_step", subject=_STEP_SUBJECT)
 
-    # The model's gate, repeated so the refusal names the way out. The
-    # model re-decides in its transaction and stays the authority.
+    # Pre-check step status transition gates.
     if target == "complété" and protocol.get("status", "") != "actif":
         raise _inactive_protocol_refusal(protocol)
     if target == "à_venir":
@@ -12846,8 +10940,7 @@ def _set_protocol_step_status(args: dict, protocol: dict, step: dict) -> dict:
                 _reread_protocol(protocol_id) or protocol)
         raise ToolArgumentError("`status` refusé : " + " ".join(errors))
 
-    # RE-READ, never predicted: the cascade and the completion check run
-    # after the step's commit and report rather than raise.
+    # Re-read post-commit cascade outcome rather than predicting.
     after = _reread_protocol(protocol_id)
     task_after = task_model.get_task(task_id) if task_id else None
     step_after = next((s for s in (after or {}).get("steps") or []
@@ -12882,12 +10975,7 @@ def _set_protocol_step_status(args: dict, protocol: dict, step: dict) -> dict:
         )
     bumped = False
     if outcome.get("task_sync") == "synced":
-        # The collection the TASK lives in — « Général » included (a task
-        # stored without a dossier, linked before lot 1a refused moving a
-        # linked task): the model's own bump used the task's, and an `or`
-        # falling back to the protocol's dossier would bump — and report —
-        # a collection the task is not in. The protocol's dossier only when
-        # the task could not be read at all.
+        # Bump linked task's own dossier collection (including « Général »), falling back to protocol dossier only on read failure.
         known = task_after or task_before
         bumped = _bump_task_collection(
             known.get("dossier_id") if known is not None
@@ -12904,8 +10992,7 @@ def _step_edit_payload(
     wrote: bool, already: str = "", bumped: Optional[bool] = None,
     after: Any = _UNCHANGED,
 ) -> dict:
-    """*after* — the protocol re-read after the write (the status path has
-    it already); re-read here when not given, the stored one on a no-op."""
+    """Build step edit payload from re-read or stored protocol."""
     dossier_id = protocol.get("dossier_id") or ""
     if after is _UNCHANGED:
         after = _reread_protocol(protocol.get("id", "")) if wrote else protocol
@@ -12985,9 +11072,6 @@ def _step_edit_payload(
     return payload
 
 
-# ════════════════════════════════════════════════════════════════════════
-# Lecture du CONTENU d'un document (2026-08)
-# ════════════════════════════════════════════════════════════════════════
 
 # ── 48. get_document_text (read) ────────────────────────────────────────
 
@@ -13071,14 +11155,7 @@ def _unreadable(doc: dict, reason: str) -> dict:
 
 
 def _docx_segments(paragraphs: list[str], cap: int) -> list[str]:
-    """Greedy-pack paragraphs into segments of at most *cap* characters.
-
-    A .docx has no native page concept the stdlib can see, so the
-    « pages » of a .docx are these computed segments — deterministic for a
-    given document, which is what makes page_range/next_page paging honest.
-    A single paragraph longer than the cap is hard-split so every segment
-    is ≤ cap by construction.
-    """
+    """Deterministically pack .docx paragraphs into <= *cap*-char segments for paging."""
     segments: list[str] = []
     current = ""
     for paragraph in paragraphs:
@@ -13100,8 +11177,7 @@ def _docx_segments(paragraphs: list[str], cap: int) -> list[str]:
 
 
 def _pdf_pages_payload(result) -> dict:
-    """The page window of a READABLE ``pdf_text.PdfTextResult`` — the shape
-    get_document_text returns, shared with get_admin_receipt."""
+    """Serialize readable PDF page window (shared by ``get_document_text`` and ``get_admin_receipt``)."""
     return {
         "pagination_unit": "page",
         "page_count": result.page_count,
@@ -13134,8 +11210,7 @@ def get_document_text(args: dict) -> dict:
 
     data, reason = document_model.get_document_bytes(document_id)
     if data is None:
-        # `not_found` cannot happen here (the metadata read above succeeded
-        # moments ago); everything else maps onto the honest-refusal branch.
+        # Document existence already verified above; remaining statuses are unreadable branches.
         return _unreadable(doc, reason if reason != "not_found" else "download_failed")
 
     base = {
@@ -13157,8 +11232,7 @@ def get_document_text(args: dict) -> dict:
             return _unreadable(doc, result.reason)
         return {**base, **_pdf_pages_payload(result)}
 
-    # .docx — computed segments (each ≤ the per-call cap by construction, so
-    # exactly one segment is returned per call past the first small ones).
+    # .docx segments are capped per call so each call returns one segment.
     try:
         paragraphs = pdf_text.extract_docx_text(data)
     except pdf_text.DocumentTextError as exc:
@@ -13218,51 +11292,32 @@ def get_document_text(args: dict) -> dict:
     }
 
 
-# ── Analyse documentaire (SPEC Phase K §8-9) ─────────────────────────────
-#
-# ⚠ ÉCART ASSUMÉ avec la §9.2 : elle décrivait `analyser_document`, qui
-# ENFILE une tâche et rend « en_attente ». Rien n'enfile ici : le modèle
-# analyse, puis ENREGISTRE, synchrone. Le champ garde son `statut` pour
-# qu'un pipeline asynchrone futur s'y branche sans migration.
+# ── record_document_analysis (WRITE) ─────────────────────────────────────
 
 _ANALYSE_ECHO = (
     "nature_detectee", "sous_nature", "famille", "privileges",
     "niveau_protection", "confiance", "confirme", "categorie_precedente",
     "categorie_remplacee", "remplace_un_choix_du_juriste",
-    # D25 — la catégorie du juriste gardée, et l'écart s'il y en a un.
+    # Preserve lawyer category and flag discrepancies explicitly.
     "categorie_derivee", "categorie_conservee", "divergence_categorie",
     "champs_attendus_absents", "alerte_dispositif_detecte",
     "alerte_renonciation_possible", "analyse_id",
 )
 
-# Liste blanche EXPLICITE, jamais `**args` : `record_analyse` écrit un
-# document complet, et un `id` ou un `category` transmis corromprait le champ
-# sans changer le chemin du document (le piège du lot Q).
+# Explicit field whitelist so raw caller keys cannot alter document path/category.
 _ANALYSE_INPUTS = (
     "sous_nature", "privileges", "resume", "numero_dossier_cour", "tribunal",
     "district_judiciaire", "auteur", "parties_mentionnees",
     "date_document_str", "date_signature_str", "contient_dispositif",
     "dispositif", "indices_protection", "langue_detectee", "confiance",
     "extraction_tronquee",
-    # Annexe C — les deux axes du droit de la preuve, plus l'apparence
-    # d'original et la qualité de reconnaissance. Ajoutés au SCHÉMA le
-    # 2026-08-27 et oubliés ICI : la compréhension de liste plus bas les
-    # jetait donc en silence, si bien qu'un champ annoncé au modèle
-    # n'atteignait jamais Firestore. Aucune erreur, aucun avertissement —
-    # seulement une carte d'analyse incomplète que rien ne reliait à un
-    # schéma. La vérification de l'époque portait sur `_analyse_derivee`
-    # en direct, c'est-à-dire à côté de la frontière où le défaut vivait.
+    # Evidence-law axes and scan-quality fields from Annexe C.
     "moyen_preuve", "qualification_ecrit", "parait_original",
     "qualite_reconnaissance",
 )
 
 
-# What the analysis cache and its journal entry record as the analyser
-# (`analyse.modele`, shown « (connecteur MCP) » on the edit form). A
-# CONSTANT: the handler used to read `args.get("_modele")`, an argument no
-# schema admits (`additionalProperties: false`), so every connector
-# analysis was journaled with an EMPTY model, silently (lot 2 design,
-# handlers row; completeness critic of lot 2A).
+# Fixed analyser stamp recorded on every connector analysis.
 _ANALYSIS_MODEL_LABEL = "connecteur MCP"
 
 
@@ -13297,16 +11352,7 @@ def _record_document_analysis_impl(args: dict) -> dict:
     if existing.get("dossier_id"):
         dossier = dossier_model.get_dossier(existing["dossier_id"])
 
-    # ⚠ Les gardes du modèle sont rejouées ICI, avant qu'il ne soit
-    # atteint, pour que le refus nomme le code fautif — « sous-nature
-    # inconnue : X » plutôt qu'une erreur de modèle nue. Un appel EST une
-    # écriture — il n'existe aucun aperçu —, donc son refus doit être
-    # immédiatement réparable par l'appelant, sans second aller-retour.
-    # The version the call is judged on (finitions, contracts-6): the
-    # caller's `expected_etag` (list_documents), refused here when stale;
-    # omitted, the handler's OWN read — a lawyer's edit or confirmation of
-    # the analysis landing before the model's transaction is refused,
-    # never silently replaced.
+    # Re-run model guards pre-write for field-named refusals and compare-and-set on expected/read etag.
     expected = _expected_etag(args, existing, tool="record_document_analysis",
                               subject=_DOCUMENT_ANALYSIS_SUBJECT)
     champ, erreurs = document_model._analyse_derivee(
@@ -13333,15 +11379,7 @@ def _record_document_analysis_impl(args: dict) -> dict:
         raise ToolArgumentError(" ".join(erreurs or ["Enregistrement refusé."]))
 
     stocke = updated.get("analyse") or {}
-    # ⚠ La ligne de journal est posée APRÈS un commit, donc elle ne doit
-    # JAMAIS pouvoir lever : `endpoint._tools_call` a un `except
-    # Exception` de dernier recours, qui rapporterait comme ÉCHOUÉE
-    # une écriture déjà commise — après quoi
-    # le modèle réessaie et ajoute une SECONDE entrée au journal. C'est
-    # le piège que le dépôt documente pour le bump de CTag ; il vaut
-    # pour tout ce qui suit un commit. (Vécu le 2026-08-27 : un appel
-    # sans son argument `outcome`, et le juriste a lu « échec » sur une
-    # analyse parfaitement enregistrée.)
+    # Audit entry writes post-commit and must never raise.
     try:
         from utils.logging_setup import log_mcp_event
 
@@ -13355,14 +11393,11 @@ def _record_document_analysis_impl(args: dict) -> dict:
             categorie_remplacee=bool(stocke.get("categorie_remplacee")),
             categorie_conservee=bool(stocke.get("categorie_conservee")),
             divergence_categorie=bool(stocke.get("divergence_categorie")),
-            # Revue de D25 : ce passage a remplacé une analyse que l'avocat
-            # avait confirmée — il repart présumé (booléen, jamais qui).
+            # Replacing a confirmed analysis resets confirmation to presumed.
             confirmation_precedente=bool(stocke.get("confirmation_precedente")),
         )
     except Exception:  # jamais au prix de l'écriture
-        # Mais jamais en silence non plus : une ligne d'audit qui
-        # disparaît sans trace est le second défaut, pas la réparation du
-        # premier.
+        # Log audit failure without failing the committed write.
         from utils.logging_setup import log_unexpected
 
         log_unexpected("mcp_document_analysed logging failed")
@@ -13371,9 +11406,7 @@ def _record_document_analysis_impl(args: dict) -> dict:
         "document_id": document_id,
         "display_name": updated.get("display_name") or updated.get("filename") or "",
         "category": updated.get("category", ""),
-        # Normalized like every document row: a category the analysis KEPT
-        # (D25) may be a legacy one with no stored source — it reads
-        # « juriste », never "".
+        # Normalize kept legacy category source to « juriste ».
         "category_source": _category_source(updated),
         "analyse": {k: stocke.get(k) for k in _ANALYSE_ECHO if k in stocke},
         "entity": {"id": document_id, "etag": concurrency.etag_of(updated)},
@@ -13382,20 +11415,14 @@ def _record_document_analysis_impl(args: dict) -> dict:
 
 
 def _analyse_warnings(champ: dict) -> list[str]:
-    """Ce que l'appelant doit lire, en français, hors du champ.
-
-    *champ* est le cache STOCKÉ (la décision du modèle, prise sur sa
-    lecture transactionnelle), jamais la prédiction du gestionnaire : un
-    choix du juriste atterri entre les deux est ce qu'il faut dire. Les
-    catégories nommées sont du vocabulaire, jamais un extrait du document.
-    """
+    """Build French post-commit warnings from stored transactional analysis cache (never quotes document text)."""
     out: list[str] = []
     ancienne = str(champ.get("categorie_precedente") or "")
     derivee = str(
         champ.get("categorie_derivee") or champ.get("nature_detectee") or "")
     conservee = bool(champ.get("categorie_conservee"))
     if conservee and champ.get("divergence_categorie"):
-        # D25 — l'écart dit, jamais tranché ici.
+        # Surface category discrepancy without overriding lawyer choice.
         out.append(
             f"Catégorie du juriste CONSERVÉE : « {ancienne} » — choisie ou "
             "confirmée par lui, ou posée avant ce suivi et tenue pour la "
@@ -13408,9 +11435,7 @@ def _analyse_warnings(champ: dict) -> list[str]:
         and str(champ.get("categorie_precedente_source") or "juriste")
         == "juriste"
     ):
-        # Ce qu'une analyse remplace encore sous la source « juriste »
-        # n'était le choix de personne (D25 garde le sien) : dit ainsi,
-        # jamais « un choix du juriste ».
+        # Describe default « autre » category conservatively.
         out.append(
             f"La catégorie « {ancienne} », qui n'était enregistrée ni comme "
             "choisie ni comme confirmée par le juriste, est remplacée par "
@@ -13434,12 +11459,7 @@ def _analyse_warnings(champ: dict) -> list[str]:
             "régime protégé alors que sa nature le présume communiqué."
         )
     if champ.get("confirmation_precedente"):
-        # Revue de D25 — les deux confirmations sont distinctes : celle de
-        # la CATÉGORIE survit (la catégorie reste la sienne), celle de
-        # l'ANALYSE couvrait le passage précédent et ne se reporte jamais —
-        # ce passage repart présumé (models.document.record_analyse la
-        # consigne en `confirmation_precedente`). Ni nom, ni date, ni
-        # contenu : ce qui s'est passé, et qui tranche.
+        # Clarify that prior analysis confirmation did not carry over (category confirmation remains).
         out.append(
             "Analyse PRÉSUMÉE : le juriste avait confirmé l'analyse "
             "précédente de ce document ; dites-lui « votre confirmation "
@@ -13463,17 +11483,8 @@ def _analyse_warnings(champ: dict) -> list[str]:
     return out
 
 
-# ══════════════════════════════════════════════════════════════════════
-# Lot 2A (T7) — FILES: update_document, move_documents, manage_folder
-# ══════════════════════════════════════════════════════════════════════
-#
-# Documents and folders are NOT DAV-exposed: no CTag anywhere here, and the
-# payloads declare no ctag key (a sync that does not exist is never claimed).
-# The models hold the rules — every write below is ONE transaction that
-# reads what it writes (models/document.update_metadata, move_documents_bulk,
-# models/folder.create_folder/rename_folder/move_folder) — and the handlers
-# repeat the guards a caller can trip, in French, naming the field, never
-# quoting what was sent.
+# ── File/folder edits (update_document, move_documents, manage_folder) ─
+# Non-DAV (no CTag); models execute transactional guards repeated in French by handlers.
 
 _DOCUMENT_SUBJECT = "Ce document a été modifié"
 _FOLDER_SUBJECT = "Ce dossier de classement a été modifié"
@@ -13490,13 +11501,7 @@ _DOCUMENT_ANALYSED_CATEGORY = (
     "(record_document_analysis) — ou laissez le juriste la corriger dans "
     "l'application. Rien n'a été modifié."
 )
-# D18 (2026-09-28): the rule named, never the category's value. A LEGACY
-# category (no marker, anything but « autre ») is refused as HELD to be the
-# lawyer's — nothing recorded whether he chose it — so the text says « or
-# posed before this tracking », never « he chose it » as a fact.
-# D25 (2026-09-29): judged BEFORE the analysis rule, and it says that an
-# analysis would keep his category too — so a caller does not go and record
-# one to get past this refusal.
+# Pre-check protected lawyer categories (omit raw category values in refusals).
 _DOCUMENT_LAWYERS_CATEGORY = (
     "`category` refusé : la catégorie de ce document a été choisie ou "
     "confirmée par le juriste dans l'application — ou posée avant ce suivi, "
@@ -13514,10 +11519,7 @@ _DOCUMENT_FOLDER_UNKNOWN = (
 
 
 def _read_document(document_id: str) -> dict:
-    """The document an edit is about — « introuvable » only when the store
-    SAID so (``get_document`` answers ``None`` on a read error too), and a
-    slashed id never reaches the store (``is_addressable_id``: it would name
-    a record deeper in the tree)."""
+    """Read document strictly (outages raise ``read_unavailable``; invalid path IDs read ``introuvable``)."""
     if not document_model.is_addressable_id(document_id):
         raise ToolArgumentError(_DOCUMENT_NOT_FOUND)
     try:
@@ -13533,12 +11535,7 @@ def _read_document(document_id: str) -> dict:
 
 
 def _clean_document_tags(raw: Any) -> list[str]:
-    """The tag list as it will be STORED — or a refusal naming the rule.
-
-    Refused rather than repaired: a comma (the application's form splits
-    tags on commas, so the next web save would cut the tag in two), an
-    empty tag, a tag named twice, over-length, text the sanitizer would
-    strip. Edge spaces are trimmed — exactly what the form stores."""
+    """Validate and trim tags (rejects commas, blanks, duplicates, over-length, and stripped chars)."""
     if not isinstance(raw, list) or not all(isinstance(t, str) for t in raw):
         raise ToolArgumentError("`tags` doit être une liste de textes.")
     if len(raw) > DOCUMENT_TAGS_MAX:
@@ -13628,10 +11625,7 @@ def _update_document_impl(args: dict) -> dict:
             "— le texte du juriste — ne s'écrivent pas ici."
         )
 
-    # EXPLICIT whitelist, presence-based: an absent key is left alone, a
-    # present one replaces. Never notes_internes (the lawyer's field), never
-    # a provenance key — the schema refuses them, and the payload is built
-    # key by key so no argument can reach the model unnamed.
+    # Presence whitelist (never accepts notes_internes or provenance fields).
     data: dict[str, Any] = {}
     if "display_name" in args:
         name = _clean_entity_text(
@@ -13641,8 +11635,7 @@ def _update_document_impl(args: dict) -> dict:
             raise ToolArgumentError("« display_name » ne peut pas être vide.")
         data["display_name"] = name
     if "document_date" in args:
-        # "" clears; anything else must be a real YYYY-MM-DD — a typo is
-        # refused, never read as « clear the date ».
+        # Only "" clears document_date; invalid dates refuse cleanly.
         data["document_date"] = _write_date(
             args, "document_date", required=False)
     if "tags" in args:
@@ -13661,19 +11654,14 @@ def _update_document_impl(args: dict) -> dict:
     if target is not None and not document_model.is_addressable_id(target):
         raise ToolArgumentError(_DOCUMENT_FOLDER_UNKNOWN)
 
-    # What would CHANGE — computed by the model's own comparison, so a value
-    # already stored is not a change here either (a date posted back as
-    # YYYY-MM-DD, a category equal to the read-migrated default).
+    # Compute actual changes using model comparison.
     diff = set(document_model._changed_metadata(existing, data))
     if moving and (existing.get("folder_id") or None) != target:
         diff.add("folder_id")
     changed = [k for k in _DOCUMENT_EDIT_KEYS if k in diff]
     if not changed:
         return _document_edit_payload(existing, changed=[], warnings=[])
-    # The lawyer's rule FIRST (D25): on an analysed document whose category
-    # is his, a new analysis keeps it too — pointing the caller to
-    # record_document_analysis would send it to a path that cannot change
-    # it. The remedy is to tell him.
+    # Check protected lawyer category rule before analysis lock rule.
     if "category" in changed and document_model.category_set_by_lawyer(existing):
         raise ToolArgumentError(_DOCUMENT_LAWYERS_CATEGORY)
     if "category" in changed and document_model.has_analysis(existing):
@@ -13705,12 +11693,7 @@ def _update_document_impl(args: dict) -> dict:
 
     warnings: list[str] = []
     if "category" in changed and _category_source(existing) == "juriste":
-        # D18: a lawyer-set category was refused above; what remains under
-        # « juriste » is a category nobody is recorded as having CHOSEN —
-        # an upload left on its default, a generation's, or the « autre »
-        # (or blank) of a document older than the marker (any OTHER legacy
-        # category reads as the lawyer's and was refused). Said, never
-        # called « a choice ».
+        # Only unconfirmed/default categories can be replaced here.
         warnings.append(
             f"La catégorie « {existing.get('category') or ''} » n'était "
             "enregistrée ni comme choisie ni comme confirmée par le juriste "
@@ -13748,8 +11731,7 @@ def _move_documents_impl(args: dict) -> dict:
             raise ToolArgumentError(
                 f"`document_ids` (position {position}) : identifiant vide.")
         if doc_id in seen:
-            # The WHOLE call: one row named twice has no single outcome to
-            # report. Positions, never the id — it is the caller's string.
+            # Duplicate document IDs refuse whole batch by index position.
             raise ToolArgumentError(
                 f"`document_ids` nomme deux fois le même document (positions "
                 f"{seen[doc_id]} et {position}). Un déplacement nomme chaque "
@@ -13762,8 +11744,7 @@ def _move_documents_impl(args: dict) -> dict:
     target = (args.get("folder_id") or "").strip() or None
     path, role = "", ""
     if target is not None:
-        # Read the tree FIRST — fail closed — to name the target and its
-        # role; the model re-checks the folder inside its transaction.
+        # Read target folder tree fail-closed pre-write.
         try:
             folders = folder_model.list_dossier_folders(dossier_id)
         except Exception:
@@ -13810,9 +11791,7 @@ def _move_documents_impl(args: dict) -> dict:
             "idempotency_key : rejouer la même clé rendrait ce rapport tel "
             "quel."
         )
-    # The audit line of a batch: `mcp_write` fires with entity_id: None.
-    # COUNTS ONLY, and after the commit it must never raise — the endpoint's
-    # last-resort `except` would report a committed move as a failure.
+    # Log batch counts only post-commit (must never raise).
     try:
         from utils.logging_setup import log_mcp_event
 
@@ -13843,9 +11822,7 @@ def _move_documents_impl(args: dict) -> dict:
 # ── manage_folder (WRITE) ───────────────────────────────────────────────
 
 _FOLDER_ACTIONS = ("create", "rename", "move")
-# The arguments each action takes — any other one is REFUSED, never ignored:
-# a parent silently dropped from a rename (or a name from a move) would
-# answer a question the caller did not ask.
+# Refuse extra action-inapplicable arguments explicitly.
 _FOLDER_ACTION_ARGS = {
     "create": ("name", "parent_folder_id", "if_exists"),
     "rename": ("folder_id", "name", "expected_etag"),
@@ -13879,9 +11856,7 @@ def _folder_entity(folder: dict, path: Optional[str]) -> dict:
 
 
 def _folder_path(folders: list[dict], folder: dict) -> Optional[str]:
-    """*folder*'s « Parent / Enfant » over *folders*, with *folder* as it
-    stands NOW substituted in (a rename or a move just written) — pure.
-    ``None`` for a folder no root reaches (a parent cycle)."""
+    """Resolve folder breadcrumb path post-edit without extra Firestore reads (None on cycle)."""
     pool = [folder if f.get("id") == folder.get("id") else f for f in folders]
     if not any(f.get("id") == folder.get("id") for f in pool):
         pool.append(folder)
@@ -13903,7 +11878,7 @@ def _folder_payload(
 
 
 def _read_tree(dossier_id: str) -> list[dict]:
-    """The dossier's folders, fail CLOSED: an outage is never « no folder »."""
+    """Read dossier folder tree strictly (never turns outages into empty tree)."""
     try:
         return folder_model.list_dossier_folders(dossier_id)
     except Exception:
@@ -13963,9 +11938,7 @@ def _create_folder(args: dict, dossier_id: str) -> dict:
         )
     if errors:
         raise ToolArgumentError(" ".join(errors) + " Rien n'a été créé.")
-    # The path, best effort: the folder is COMMITTED — a failed re-read must
-    # never turn it into a refusal (the endpoint would report a created
-    # folder as a failure, and a retry would then refuse the duplicate).
+    # Best-effort post-commit breadcrumb resolution (never raises).
     try:
         path = _folder_path(
             folder_model.list_dossier_folders(dossier_id), folder)
@@ -13984,8 +11957,7 @@ def _edit_folder(args: dict, dossier_id: str, action: str) -> dict:
     if existing is None:
         raise ToolArgumentError(_FOLDER_NOT_FOUND)
     if folder_model.is_system_folder(existing, folders):
-        # The model's rule, repeated so the refusal comes before any etag
-        # talk: a system folder is the application's, whatever the version.
+        # Pre-check system-folder lock before etag validation.
         raise ToolArgumentError(
             folder_model.SYSTEM_FOLDER_LOCKED.format(
                 name=existing.get("name") or "")
@@ -14032,31 +12004,9 @@ def _edit_folder(args: dict, dossier_id: str, action: str) -> dict:
     )
 
 
-# ── fill_gabarit / create_document (WRITE) — lot 2A, step T8 ───────────
-#
-# The first connector writes that ADD A FILE to a dossier — always a NEW
-# document, never a change to a stored one (the « document » NEVER): a
-# gabarit filled on the dossier, Markdown printed on the ACTIVE note-print
-# template, or a GCS-side copy of a stored .docx within its OWN dossier.
-# The bytes are built by the fill engine or copied by GCS; nothing is
-# uploaded from the caller. Documents are not DAV-exposed: no CTag.
-#
-# Order in every path: every refusal a caller can trip (the arguments, the
-# template, the slots, the values, the folder, the Storage identity) comes
-# BEFORE the first write, so a refused call writes nothing — the « Projets »
-# folder included. Two failures come later, after « Projets » was ensured:
-# the save itself failing, and a copy's source object found missing at the
-# model's reload. Those leave only « Projets », created on first use — an
-# IDEMPOTENT write a retry reproduces (models/provenance), so the call stays
-# a refusal a retry may repeat. The save is the commit point (the models note it);
-# nothing after it may refuse. Refusals name the field, never quote what
-# was sent, and log the fill's machine reason as `generation_failed`
-# (log_template_event), beside the endpoint's `mcp_write_refused`. One save
-# failure is NOT a refusal a retry may repeat (the « incertain » lot,
-# 2026-11-06): the model could not read back whether the document's record
-# landed (`save_uncertain`, the model's WRITE_OUTCOME_UNCERTAIN_ERROR for a
-# copy) — the document MAY be filed, so `_uncertain_generation` raises with
-# keep_claim and the same-key retry is refused instead of filing it twice.
+# ── fill_gabarit / create_document (WRITE) ───────────────────────────────
+# Always creates a new document (non-DAV); validates template/slots/folder/uid before creating « Projets ».
+# Uncertain save outcomes raise with keep_claim=True so same-key retries cannot duplicate.
 
 _GENERATED_BY = "par Claude (connecteur)"
 _NOTHING_GENERATED = "Rien n'a été généré."
@@ -14071,8 +12021,7 @@ _GABARIT_FLOWS_FR = {
         "imprime une note, dans l'application — pour mettre en forme un "
         "texte, utilisez create_document (source « markdown »)"
     ),
-    # Lot 3d: the credit note of a write-off — the application's button
-    # alone, no tool generates it.
+    # Credit notes remain generated from the web UI only.
     "note_credit": (
         "se remplit depuis une radiation de la facture — « Générer la note "
         "de crédit », sur la fiche de la facture, dans l'application "
@@ -14082,27 +12031,24 @@ _GABARIT_FLOWS_FR = {
         "se remplit depuis un avis d'intérêts de la facture — « Générer l'avis "
         "d'intérêts », sur la fiche de la facture, dans l'application seulement"
     ),
-    # Bibliothèque (2026-11-11): a contract model is never filled.
+    # Contract models (« modele ») are never filled.
     "modele": "est un modèle, que l'avocat télécharge et adapte dans Word",
 }
 _STORAGE_UNAVAILABLE = (
     "L'identité de stockage du cabinet n'a pas pu être établie : rien n'a "
     "été écrit. Réessayez dans un instant."
 )
-# A plain bloc paragraph opening on a number the gabarit's own Word
-# numbering would double. Anchored, fixed classes — linear (CWE-1333).
+# Warn on leading manual numbering that Word numbering would double (linear CWE-1333 check).
 _SELF_NUMBERED_RE = re.compile(r"\s*\d{1,4}[.)]\s")
 _NIVEAU_LABELS_FR = {
     0: "Public", 1: "Confidentiel", 2: "Privilégié", 3: "Secret professionnel",
 }
-# The note.* fields a Markdown document has no value for — printed empty.
+# Empty note.* fields for standalone Markdown documents.
 _NOTE_FIELDS_WITHOUT_VALUE = ("note.categorie", "note.date_maj")
 
 
 def _log_generation(event: str, source: str, **fields: Any) -> None:
-    """A generation line — ids only when id-shaped, never a value; it must
-    never raise (after the commit, a raise would report a saved document
-    as a failure)."""
+    """Log generation telemetry with id-shaped IDs/counts only (never raises post-commit)."""
     try:
         from utils.logging_setup import log_template_event
 
@@ -14140,18 +12086,12 @@ def _generation_refused(
 
 
 def _uncertain_generation() -> ToolArgumentError:
-    """A generated document whose save's outcome is UNKNOWN
-    (``save_uncertain``): it MAY be filed — never « Rien n'a été généré »,
-    never a released claim, or the same-key retry the protocol prescribes
-    would file a second document. Raised with ``keep_claim``, the re-read
-    being ``list_documents``."""
+    """Raise ``keep_claim=True`` refusal when document save outcome is uncertain."""
     return _outcome_uncertain_refusal(reread="list_documents")
 
 
 def _owner_uid(source: str, **log: Any) -> str:
-    """The Storage identity a connector write files under — the authorized
-    user's uid (``utils.storage_identity.owner_uid``), fail CLOSED, asked
-    BEFORE anything is written."""
+    """Fetch authorized Storage owner UID strictly pre-write."""
     try:
         return storage_identity.owner_uid()
     except storage_identity.StorageIdentityUnavailable:
@@ -14175,16 +12115,7 @@ def _folder_row(folder: Optional[dict]) -> dict:
 
 
 def _landed_folder_path(folder: dict) -> Optional[str]:
-    """« Parent / Enfant » of the folder a generated document landed in,
-    computed from the folder alone and the default tree — NEVER a read (the
-    document is saved by then; a path is not worth a new failure mode). A
-    ROOT folder is its own name (a legacy « Projets » adopted in place). A
-    system folder whose parent is its role's canonical parent at that
-    parent's deterministic id is « Travaux / Projets », « Mandat /
-    Factures »: a system folder neither renames nor moves, so that parent
-    still bears its default name. Anything else — an ordinary sub-folder
-    named by folder_id, a parent adopted at another id — is ``None``, and
-    the optional key is omitted."""
+    """Derive destination folder path from saved folder and default tree without extra reads."""
     name = str(folder.get("name") or "")
     if not name:
         return None
@@ -14211,9 +12142,7 @@ def _left_in_document(filled: bytes) -> Optional[list[str]]:
 
 
 def _clean_markdown_text(raw: Any, where: str) -> str:
-    """Autolinks normalized, then REFUSED if anything else would not survive
-    the tag stripper — the note writes' rule (``_clean_note_text``), for a
-    text that goes through bleach on its way to Word."""
+    """Normalize autolinks and reject characters dropped by tag sanitization before Word formatting."""
     text = _normalize_markdown(raw if isinstance(raw, str) else "")
     if TAG_RE.search(text):
         raise ToolArgumentError(
@@ -14304,8 +12233,7 @@ def _fill_gabarit_impl(args: dict) -> dict:
     template_id = str(args.get("template_id") or "").strip()
     dossier_id = str(args.get("dossier_id") or "").strip()
     if not dossier_id:
-        # SPEC H.4 D2: there is nowhere to put the result — this connector
-        # has no download path, and a document without a dossier is none.
+        # Require dossier_id (no download path exists).
         raise ToolArgumentError(
             "`dossier_id` est requis : le document est versé au dossier, "
             "dans « Projets » — ce connecteur n'a aucune voie de "
@@ -14315,9 +12243,7 @@ def _fill_gabarit_impl(args: dict) -> dict:
     template = _read_fillable_template(template_id, source)
     classification = classify_placeholders(template["placeholders"])
     try:
-        # STRICT: a slot that is not on the dossier is refused — never the
-        # web popup's silent swap for the first party — and a slot the
-        # gabarit reads must be NAMED when the dossier offers several.
+        # Require explicit party slots when dossier holds multiple entries (no silent defaults).
         slots = gabarit_service.resolve_slots(
             dossier_id,
             str(args.get("client_id") or ""),
@@ -14326,9 +12252,7 @@ def _fill_gabarit_impl(args: dict) -> dict:
             required_slots=classification.slots_required,
             refuse_ambiguous=True,
         )
-        # FAIL CLOSED on the parties' reads: this call files a document
-        # nobody sees before it is saved, so a party record that did not
-        # load must refuse — never print « [CHAMP MANQUANT] » in its place.
+        # Fail closed on party reads before filling a new document.
         gabarit_service.require_parties_read(slots)
     except gabarit_writer.GenerationRefused as exc:
         raise _generation_refused(exc, source=source, template_id=template_id,
@@ -14337,8 +12261,7 @@ def _fill_gabarit_impl(args: dict) -> dict:
     manuels = args.get("champs_manuels") or []
     if not isinstance(manuels, list):
         raise ToolArgumentError("`champs_manuels` doit être une liste.")
-    # The auto values are the SERVER's, resolved on the slots — never a
-    # value the caller supplied (SPEC H.4 D1).
+    # Server resolves all auto placeholders (ignores caller-supplied auto values).
     resolved = gabarit_service.resolve_auto_values(template, slots)
     try:
         fill = gabarit_writer.values_for_connector(
@@ -14459,9 +12382,7 @@ _CREATE_DOCUMENT_ARGS = {
     "markdown": ("dossier_id", "title", "markdown", "category",
                  "document_date", "folder_id"),
     "copy": ("document_id", "dossier_id", "display_name", "folder_id"),
-    # Lot 3b: the invoice decides the dossier, and the note always lands in
-    # « Factures », under « Mandat » (the service files it by the folder's
-    # ROLE, « factures », since the default tree of 2026-09-30).
+    # Invoice note lands in dossier « Factures » folder via system role.
     "invoice_note": ("invoice_id", "regenerate"),
 }
 _CREATE_DOCUMENT_REQUIRED = {
@@ -14511,13 +12432,7 @@ def _create_document_impl(args: dict) -> dict:
 
 
 def _invoice_note_document(args: dict) -> dict:
-    """The invoice's Word note d'honoraires — ``services/note_honoraires``,
-    the ONE generation the web button runs too: the invoice and its lines
-    read strictly, the template the lawyer DESIGNATED, the fingerprint of
-    what the note prints (an identical note already filed is returned, not
-    filed twice, unless *regenerate*), the Storage uid from the guard that
-    never returns « unknown », « Factures » (under « Mandat ») by its role.
-    Every refusal comes back before anything is written."""
+    """Generate or reuse an invoice note d'honoraires via ``services/note_honoraires`` (all checks pre-write)."""
     invoice_id = str(args.get("invoice_id") or "").strip()
     if not document_model.is_addressable_id(invoice_id):
         raise ToolArgumentError(f"{_INVOICE_NOT_FOUND} {_NOTHING_CREATED}")
@@ -14557,8 +12472,7 @@ def _invoice_note_document(args: dict) -> dict:
             "pas remettre avant d'avoir marqué la facture envoyée."
         )
     return {
-        # False on a REUSED note (review of lot 3b): nothing was created, and
-        # a `created: true` beside `reused: true` claimed the opposite.
+        # Report created=False when an existing identical note was reused.
         "created": not note.reused,
         "source": "invoice_note",
         "reused": bool(note.reused),
@@ -14582,9 +12496,7 @@ def _invoice_note_document(args: dict) -> dict:
 
 
 def _target_folder(args: dict, dossier_id: str) -> Any:
-    """Where the new document goes: « Projets » when folder_id is omitted
-    (the service's PROJETS sentinel), the dossier root for "", else that
-    folder of the dossier — read fail-CLOSED, before anything is written."""
+    """Resolve target folder strictly (defaults to « Projets » sentinel, or root for "")."""
     if "folder_id" not in args:
         return gabarit_writer.PROJETS
     target = str(args.get("folder_id") or "").strip()
@@ -14610,11 +12522,7 @@ def _target_folder(args: dict, dossier_id: str) -> Any:
 
 def _clean_generated_text(raw: Any, field: str, limit: int, *,
                           markdown: bool) -> str:
-    """A text Claude wrote for a generated document, as it will be FILLED —
-    or a refusal: blank, over-long, « {{ »/« }} » (the engine would read
-    them as a field), a character the engine strips in silence
-    (``docx_fill._CONTROL_RE``), and for Markdown the chevrons the formatter
-    would drop."""
+    """Validate generated text (non-empty, length, no ``{{``/``}}``, control chars, or stripped chevrons)."""
     text = raw if isinstance(raw, str) else ""
     if not text.strip():
         raise ToolArgumentError(f"`{field}` est vide. {_NOTHING_CREATED}")
@@ -14632,9 +12540,7 @@ def _clean_generated_text(raw: Any, field: str, limit: int, *,
         raise ToolArgumentError(
             f"`{field}` dépasse {limit} caractères. {_NOTHING_CREATED}")
     if TAG_RE.search(text):
-        # The Markdown goes through bleach, the title through the stored
-        # display name's sanitizer: either would drop a « <…> » run in
-        # silence.
+        # Check chevron survival under bleach (Markdown) and display-name sanitization (title).
         raise ToolArgumentError(
             f"`{field}` contient du texte entre chevrons, qui serait retiré "
             f"sans le dire. {_CHEVRON_ADVICE} {_NOTHING_CREATED}"
@@ -14651,11 +12557,7 @@ def _clean_generated_text(raw: Any, field: str, limit: int, *,
             f"retirez-le. {_NOTHING_CREATED}"
         )
     if markdown:
-        # Judged once FORMATTED too (review of T8): « \{\{ » and « &#123; »
-        # carry no « {{ » here yet print one, which the engine's later
-        # passes would fill with the dossier's data; and a text the
-        # formatter refuses would be stored as raw Markdown under a message
-        # blaming the template.
+        # Check rendered body for escaped placeholder tokens or raw formatter failures.
         problem = gabarit_service.markdown_problem(text)
         if problem == "unformattable":
             raise ToolArgumentError(
@@ -14747,8 +12649,7 @@ def _create_markdown_document(args: dict) -> dict:
                         template_id=template_id, dossier_id=dossier_id)
         raise ToolArgumentError(f"{exc.message} {_NOTHING_CREATED}")
     if RICH_FIELD in demoted:
-        # Refused rather than stored: a document full of raw Markdown sigils
-        # is not the formatted text Claude would announce.
+        # Refuse raw residual Markdown sigils in generated body.
         _log_generation("generation_failed", source, reason="rich_demoted",
                         template_id=template_id, dossier_id=dossier_id)
         raise ToolArgumentError(
@@ -14758,11 +12659,7 @@ def _create_markdown_document(args: dict) -> dict:
             "section). Le juriste doit corriger le gabarit. "
             f"{_NOTHING_CREATED}"
         )
-    # The body must be IN the produced file (review of T8). The engine
-    # formats `{{note.contenu}}` in the body only: placed in a header or
-    # footer alone, or split by Word, it is neither formatted nor demoted —
-    # it stays literal, and the document would have been stored WITHOUT the
-    # text Claude wrote, reported « created ». Read back, never predicted.
+    # Verify {{note.contenu}} was actually formatted into output body (never silently dropped).
     left = _left_in_document(filled)
     if left is None or RICH_FIELD in left:
         _log_generation("generation_failed", source, reason="rich_not_placed",
@@ -14864,9 +12761,7 @@ def _copy_stored_document(args: dict) -> dict:
     dossier_id = str(src.get("dossier_id") or "")
     asked = str(args.get("dossier_id") or "").strip()
     if asked and asked != dossier_id:
-        # A copy never leaves its dossier: moving one client's privileged
-        # file into another's is the leak the gabarit identifier scan
-        # exists for — the model takes no target dossier at all.
+        # Copies stay strictly inside their source dossier.
         raise ToolArgumentError(
             "Une copie reste dans le dossier de son document : `dossier_id` "
             "désigne un autre dossier. Pour réutiliser ce document ailleurs, "
@@ -14910,9 +12805,7 @@ def _copy_stored_document(args: dict) -> dict:
                        f"{today.isoformat()}"),
     )
     if copy is None and concurrency.is_outcome_uncertain(errors):
-        # The copy MAY be filed (a fresh id, its record unreadable after its
-        # write failed): the claim is KEPT, or the same-key retry would file
-        # a second copy.
+        # Keep claim pending on uncertain copy outcome so retries cannot duplicate.
         _log_generation("generation_failed", source, reason="save_uncertain",
                         dossier_id=dossier_id, source_document_id=document_id)
         raise _uncertain_generation()
@@ -14972,26 +12865,9 @@ def _copy_stored_document(args: dict) -> dict:
     }
 
 
-# ── begin_upload / finalize_upload (WRITE) — the upload ticket ──────────
-#
-# Plan D4, lot 2A T9. An OUTSIDE file reaches Athéna in two calls: the
-# ticket binds everything first (destination, metadata, declared size and
-# MD5) and hands back a write-only resumable-upload URI — the ONE capability
-# a tool output carries (tests/test_mcp_framework_guards allowlists that
-# single (tool, key) pair) — then the sandbox PUTs the bytes, and
-# finalize_upload files them only if the stored object's OWN size and MD5
-# are the declared ones (the leaked-URL defence). The URI is never stored:
-# the persist hook below strips it from mcp_idempotency and a replay
-# re-opens a session for the SAME still-open ticket (rehydrate).
-#
-# Every Storage verb on the staging object lives in models/upload_ticket —
-# none here (the « document » and « delete » NEVERS sweep this module). The
-# staging object is consumed when the ticket SETTLES (versé, refusé,
-# expiré); a claim RELEASED for a retry (« not uploaded yet », a transient
-# failure) keeps it — the ticket is still open and those bytes are what the
-# retry files. The reserved ids make a stale claim safely reclaimable: a
-# second finalizer lands on the SAME document or template, never a second.
-# Documents and templates are not DAV-exposed: no CTag anywhere here.
+# ── begin_upload / finalize_upload (WRITE) ───────────────────────────────
+# Two-step resumable upload: begin_upload binds metadata/MD5/size and returns write-only upload_url
+# (stripped from replay storage via hooks); finalize_upload verifies GCS object and settles ticket atomically.
 
 _UPLOAD_DOCUMENT_ARGS = frozenset({
     "dossier_id", "folder_id", "category", "display_name", "document_date",
@@ -15003,16 +12879,14 @@ _UPLOAD_GABARIT_ARGS = frozenset({
 })
 _UPLOAD_CREATE_ARGS = frozenset({"name", "category", "kind", "description"})
 _UPLOAD_REPLACE_ARGS = frozenset({"template_id", "expected_version"})
-# 2026-11-10 — a pièce justificative for an administration entry (the
-# lawyer's request): the entry, and the receipt it replaces, if any.
+# Receipt-attachment upload purpose (bound to admin_ledger entry).
 _UPLOAD_RECEIPT_ARGS = frozenset({"tx_id", "replaces_receipt_md5"})
 _PURPOSE_RECEIPT = upload_ticket_model.PURPOSE_PIECE_JUSTIFICATIVE
 _UPLOAD_CONDITIONAL_ARGS = (
     _UPLOAD_DOCUMENT_ARGS | _UPLOAD_GABARIT_ARGS | _UPLOAD_CREATE_ARGS
     | _UPLOAD_REPLACE_ARGS | _UPLOAD_RECEIPT_ARGS
 )
-# What each purpose may name at begin_upload — the ONE table, so no purpose
-# ever reads another's arguments (or falls into another's branch).
+# Per-purpose parameter table ensuring branches never cross-read arguments.
 _UPLOAD_ALLOWED_ARGS = {
     upload_ticket_model.PURPOSE_DOCUMENT: _UPLOAD_DOCUMENT_ARGS,
     upload_ticket_model.PURPOSE_GABARIT: (
@@ -15020,9 +12894,7 @@ _UPLOAD_ALLOWED_ARGS = {
     _PURPOSE_RECEIPT: _UPLOAD_RECEIPT_ARGS,
 }
 _NOTHING_OPENED = "Rien n'a été ouvert."
-# The echo of a DECLARED absence of source dossier (aucun_dossier_source) —
-# at begin_upload and again at finalize_upload: the caller's word, never a
-# check. Fixups of lot 2A.
+# Required explicit declaration when omitting a template source dossier.
 _NO_SOURCE_WARNING = (
     "Aucun dossier source, par déclaration (aucun_dossier_source) : les "
     "noms, numéros et adresses d'un dossier ne sont PAS contrôlés dans ce "
@@ -15053,17 +12925,7 @@ _UPLOAD_RETRY = (
     "conservé et le ticket reste ouvert. Rappelez finalize_upload dans un "
     "instant."
 )
-# The « incertain » lot (2026-11-06): the outcome of this ticket's filing is
-# UNKNOWN — the ingestion could not read back whether the record landed, or
-# a RECLAIMED claim could not read what its predecessor produced. Never
-# « rien n'a été versé », never a released claim: raised with keep_claim
-# (``_upload_uncertain``), and the TICKET's claim is kept too, so it goes
-# stale and is reclaimed whatever open_until says — the reclaim's
-# _already_filed then answers the destination, or files the kept bytes,
-# once, and never meets « expiré ». Worded as the protocol actually runs:
-# the same key is refused (in flight, then « interrompu »), so the re-read
-# comes after « interrompu », and only an absent document takes a NEW key
-# on the SAME ticket — never a new ticket, which would file it twice.
+# Uncertain filing keeps both idempotency and ticket claims pending so reclaims resolve safely.
 _UPLOAD_UNCERTAIN = (
     "Issue INCERTAINE : le versement n'a pas pu être confirmé — le document "
     "a PEUT-ÊTRE été versé, sous l'identifiant {document_id}. Le fichier "
@@ -15275,9 +13137,7 @@ def _clean_upload_md5(raw: Any) -> str:
 
 
 def _clean_accept_residual(raw: Any, nothing: str = _NOTHING_OPENED) -> list[str]:
-    """The lawyer's accepted residues, cleaned — or a refusal ending on
-    *nothing* (« Rien n'a été ouvert. » for a ticket; the T10 template
-    tools pass their own)."""
+    """Validate accepted residual identifiers cleanly (appends *nothing* suffix on refusal)."""
     if raw is None:
         return []
     if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
@@ -15318,9 +13178,7 @@ def _upload_dossier(args: dict) -> tuple[str, dict]:
 
 
 def _bound_document(args: dict) -> tuple[str, dict, list[str]]:
-    """The dossier and the metadata a document ticket binds — each value
-    judged NOW, exactly as the document model will, so the finalization
-    never refuses what begin accepted (the bytes would be lost with it)."""
+    """Validate and bind dossier and document metadata at ``begin_upload``."""
     if not str(args.get("dossier_id") or "").strip():
         raise ToolArgumentError(
             "`dossier_id` est requis : un document est versé dans un dossier. "
@@ -15453,18 +13311,7 @@ def _bound_creation(args: dict, warnings: list[str]) -> dict:
 
 def _check_template_name(dossier: dict, name: str, accept: list[str],
                          warnings: list[str]) -> None:
-    """A new template's NAME, against the source dossier's identifiers —
-    refused at the OPENING, fail CLOSED (review of T9).
-
-    The file scan reads the package only, yet the name prints into the
-    name of every document generated from the template, for every future
-    client (« REF - date - Projet {name} », models.document
-    .projet_document_name) — and it is the neutral FILE name too. A name
-    Claude took from the source file (« Mise en demeure Tremblay ») was the
-    one leak the scan let through. Judged now, when nothing is opened yet:
-    at finalize the refusal would cost the uploaded bytes. The refusal
-    names the identifiers — the dossier's own data, as the file scan's
-    does — never the name the caller sent."""
+    """Check new template name against source-dossier identifiers at ``begin_upload`` (fail closed)."""
     try:
         identifiers = identifiers_service.dossier_identifiers(dossier)
     except identifiers_service.IdentifiersUnavailable:
@@ -15525,10 +13372,7 @@ def _bound_template(args: dict) -> tuple[str, dict, list[str]]:
     warnings: list[str] = []
     dossier_id = ""
     dossier: dict = {}
-    # Fixups of lot 2A: the source dossier is named, or its absence is
-    # DECLARED — the scan is never skipped because an argument was simply
-    # left out (it used to be, silently, even when the ticket replaced the
-    # file of the ACTIVE note-d'honoraires template).
+    # Require explicit source_dossier_id or aucun_dossier_source=True before skipping leak scan.
     named = bool(str(args.get("dossier_id") or "").strip())
     no_source = args.get("aucun_dossier_source", False)
     if not isinstance(no_source, bool):
@@ -15576,14 +13420,7 @@ def _bound_template(args: dict) -> tuple[str, dict, list[str]]:
 
 
 def _bound_receipt(args: dict) -> tuple[str, dict, list[str]]:
-    """The entry a pièce-justificative ticket names, read STRICTLY now, and
-    the precondition the ticket binds: the entry's receipt AS READ (path,
-    stored MD5 — both "" when it carries none). The caller states the
-    receipt it replaces, ``replaces_receipt_md5`` — the target state, never
-    a toggle: absent, the entry must carry no receipt; given, it must be the
-    entry's current one (for a receipt attached before ``receipt_md5``
-    existed, its object's own MD5, read now). The attach's transaction
-    re-checks what is bound (models/admin_ledger.attach_uploaded_receipt)."""
+    """Read admin entry strictly and bind current receipt precondition (``replaces_receipt_md5``) at ``begin_upload``."""
     tx_id = str(args.get("tx_id") or "").strip()
     if not document_model.is_addressable_id(tx_id):
         raise ToolArgumentError(
@@ -15644,10 +13481,7 @@ def _bound_receipt(args: dict) -> tuple[str, dict, list[str]]:
             "La pièce justificative actuelle sera remplacée ; son fichier reste "
             "conservé — rien n'est effacé."
         )
-    # A standing dépense of a dossier gets a COPY in « Mandat › Déboursés »,
-    # as the web's finalizer files one (services/pieces_justificatives) —
-    # judged by the service's ONE rule on the entry as it will stand, the
-    # receipt this ticket brings attached.
+    # Standing dossier expenses automatically receive a copy in « Mandat > Déboursés ».
     if pieces_service.admissible({**entry, "receipt_storage_path": "à venir"}):
         warnings.append(
             "Une copie sera versée au dossier "
@@ -15747,17 +13581,7 @@ def _persist_begin_upload(payload: dict) -> dict:
 
 
 def _rehydrate_begin_upload(stored: dict) -> dict:
-    """A replayed begin_upload: a FRESH session for the SAME ticket while it
-    is still open — refused once it is settled or past its hour (refused,
-    expired: the message names a NEW idempotency_key, since the same key
-    would replay the same closed ticket for 24 h), and refused when its
-    bytes already arrived (a new session on the create-only object could
-    only fail).
-
-    Review of T9: a ticket already FILED, or held by a finalization, is
-    never « open a new one » — that is how the same file would be filed
-    twice. Filed → finalize_upload returns its result; held → wait, then
-    retry (the claim is released « not received », or the ticket files)."""
+    """Rehydrate ``begin_upload`` replay with a fresh upload URL while ticket stays open and un-uploaded."""
     ticket_id = str(stored.get("ticket_id") or "")
     try:
         ticket, reason = upload_ticket_model.get_open_ticket(ticket_id)
@@ -15799,27 +13623,7 @@ register_persistence_hooks(
 
 @dataclasses.dataclass(frozen=True)
 class _UploadHolder:
-    """This call's claim on a ticket.
-
-    ``reclaimed`` — the claim was taken over from a STALE one
-    (``upload_ticket.RECLAIMED``). Its predecessor may have filed before it
-    died, or answered « incertain » (which keeps its claim), so until this
-    call has READ the destination it cannot say « nothing was filed »: a
-    failure there is uncertain, never a released claim
-    (:func:`_upload_uncertain`). A first claim (``CLAIMED``) took a ticket
-    that was ``en_attente``. For a DOCUMENT ticket no filing that may have
-    landed leaves it so, since an uncertain ingestion no longer releases.
-
-    Declared exception (« Honest outcomes »): a GABARIT ticket. Until the
-    template model settles a commit that raised —
-    ``doc_template.create_template``'s twin of the « incertain » lot, its
-    own later lot; a replacement's ``update_template`` likewise —, an
-    unknown template commit still answers ``upload_retry`` (« rien n'a été
-    versé ») and RELEASES the claim (:func:`_template_write_failed`: the
-    model's ``SAVE_ERROR`` and ``READ_ERROR`` are retryable). A first claim
-    of a gabarit ticket may then follow a template that landed: within the
-    hour, a claim that can read it finds it (:func:`_already_filed`); past
-    the hour the ticket reads « expiré … ouvrez-en un nouveau » over it."""
+    """Ticket claim wrapper; reclaimed stale claims forbid ``rien n'a été versé`` until destination check settles."""
 
     ticket: dict
     claim_id: str
@@ -15845,15 +13649,7 @@ def _release_upload(holder: _UploadHolder) -> None:
 
 
 def _upload_uncertain(holder: _UploadHolder) -> ToolArgumentError:
-    """The refusal of a finalization whose outcome is UNKNOWN (the
-    « incertain » lot, 2026-11-06) — ``write_outcome_uncertain``, raised
-    with ``keep_claim`` and NEVER after :func:`_release_upload`: the
-    ticket's claim is kept, so it goes stale after ``STALE_CLAIM_AFTER`` and
-    is RECLAIMED whatever open_until says — released, the ticket would read
-    « expiré : rien n'a été versé, ouvrez-en un nouveau » past its hour,
-    over a document that may be filed. The reclaim's :func:`_already_filed`
-    settles it. The message names the ticket's reserved document id (an
-    id, not a capability)."""
+    """Raise ``keep_claim=True`` uncertain-outcome refusal without releasing the ticket claim."""
     if holder.purpose == "document":
         message = _UPLOAD_UNCERTAIN.format(document_id=str(
             holder.ticket.get("reserved_document_id") or ""))
@@ -15867,11 +13663,7 @@ def _upload_uncertain(holder: _UploadHolder) -> ToolArgumentError:
 
 
 def _settle_refused(holder: _UploadHolder, reason: str) -> None:
-    """Mark the ticket refusé for *reason* and consume its bytes — the
-    caller then raises its own refusal. When the ticket cannot be marked
-    (a store blip, a reclaim), the bytes are KEPT: the claim goes stale and
-    a later finalize re-runs the same checks and refuses again, where a
-    consumed object would read as « not uploaded yet »."""
+    """Settle ticket ``refusé`` and consume staging bytes (keeps bytes if settle fails so retries behave consistently)."""
     settled = upload_ticket_model.refuse_ticket(
         holder.ticket_id, claim_id=holder.claim_id, reason=reason)
     if settled:
@@ -15883,11 +13675,7 @@ def _settle_refused(holder: _UploadHolder, reason: str) -> None:
 
 def _complete_upload(holder: _UploadHolder, result: dict,
                      warnings: list[str]) -> None:
-    """Close the ticket on what it produced, then consume its bytes.
-
-    Called after the filing COMMITTED, so it never refuses: a ticket that
-    cannot be closed keeps its bytes (a later finalize reclaims it and
-    finds the reserved destination filed), and the answer says so."""
+    """Mark ticket filed post-commit and consume staging bytes best-effort."""
     done, _errors = upload_ticket_model.complete_ticket(
         holder.ticket_id, claim_id=holder.claim_id, result=result)
     if done is None:
@@ -15915,13 +13703,7 @@ def _uploaded_document_payload(ticket: dict, doc: dict, *, already: bool,
 
 
 def _replaced_version(ticket: dict, installed: int) -> Optional[int]:
-    """replace: the version this ticket's file replaced (kept) — the bound
-    expected_version when the ticket INSTALLED the next one; None for a
-    creation, or when the file was identical (nothing installed).
-
-    *installed* is the version THIS ticket produced — the ticket's stored
-    result on a replay, never the template's current version: a later
-    replacement (v3) must not erase what this ticket did (v1 → v2)."""
+    """Compute replaced version from this ticket's bound ``expected_version`` and ``installed`` version."""
     params = ticket.get("template_params") or {}
     if params.get("mode") != "replace":
         return None
@@ -15953,9 +13735,7 @@ def _uploaded_template_payload(
 
 
 def _receipt_meta(e: dict) -> Optional[dict]:
-    """An entry's pièce justificative as the connector reads it — never its
-    storage path: name, type, size and MD5 (``None`` for a receipt attached
-    before ``receipt_md5`` existed). ``None`` when there is none."""
+    """Serialize entry receipt metadata without storage paths."""
     if not e.get("receipt_storage_path"):
         return None
     return {
@@ -15967,9 +13747,7 @@ def _receipt_meta(e: dict) -> Optional[dict]:
 
 
 def _receipt_ticket_suffix(ticket: dict) -> str:
-    """The tail of the object a receipt ticket attaches —
-    ``/pieces/{ticket_id}{ext}`` (models/admin_ledger.receipt_object_name),
-    read without the uid."""
+    """Expected object suffix for this receipt ticket."""
     return (f"/{comptabilite_service.RECEIPT_OBJECTS_SEGMENT}/"
             f"{ticket.get('id', '')}{ticket.get('ext', '')}")
 
@@ -15990,9 +13768,7 @@ def _receipt_landed(entry: dict, ticket: dict) -> bool:
 
 def _uploaded_receipt_payload(ticket: dict, entry: dict, *, already: bool,
                               copy: Optional[dict], warnings: list[str]) -> dict:
-    """``file`` is THIS ticket's file (its declared size, its type);
-    ``receipt`` the entry's current one — the same, unless a later
-    replacement followed (a warning then says so)."""
+    """Build finalized receipt payload with this ticket's file and current entry receipt."""
     params = ticket.get("receipt_params") or {}
     ext = str(ticket.get("ext") or "")
     return {
@@ -16012,9 +13788,7 @@ def _uploaded_receipt_payload(ticket: dict, entry: dict, *, already: bool,
 
 
 def _filed_answer(ticket: dict) -> dict:
-    """The answer of a ticket ALREADY versé — rebuilt from its stored
-    result and the record it names (structural idempotency: a repeat
-    without an idempotency_key still gets it, and writes nothing)."""
+    """Rebuild response from an already-settled ticket without re-writing."""
     result = ticket.get("result") or {}
     if ticket.get("purpose") == _PURPOSE_RECEIPT:
         try:
@@ -16073,25 +13847,7 @@ def _replacement_landed(template: Optional[dict], expected: int,
 
 
 def _already_filed(holder: _UploadHolder) -> Optional[dict]:
-    """The destination this ticket already produced — an interrupted
-    finalization (it filed, then died before closing the ticket) — or
-    ``None``. The reserved ids make the answer unambiguous: a document or a
-    template stored under THIS ticket's reserved id is its own. A
-    replacement has no id to reserve: it is recognised by the version it
-    moved to and the SHA-256 its finalizer recorded before writing.
-    Fail CLOSED: an unreadable destination refuses — guessing « not filed »
-    could file twice. A FIRST claim releases it and says nothing was filed:
-    true for a DOCUMENT ticket, which was ``en_attente`` and which no filing
-    that may have landed leaves so. Not yet for a GABARIT ticket — the
-    exception :class:`_UploadHolder` declares: until the template model
-    settles a commit that raised (its own later lot), an unknown template
-    commit releases the claim, so its first claim may follow a template
-    that landed, and « rien n'a été versé » here can then be false. A
-    RECLAIMED claim cannot say so either — its predecessor may have filed,
-    or answered « incertain » — so it keeps the claim and answers the
-    uncertain refusal (:func:`_upload_uncertain`); released, the ticket
-    would go back ``en_attente`` and expire past its hour as « rien n'a été
-    versé, ouvrez-en un nouveau » (the critic of the « incertain » lot)."""
+    """Check whether ticket destination already landed before finalizing (handles interrupted crashes cleanly; fails closed)."""
     ticket = holder.ticket
     params = holder.params
     try:
@@ -16149,18 +13905,7 @@ def _residue_parts(parts) -> str:
 
 
 def _residue_listing(scan, *, scrubbed: bool = False) -> tuple[str, str]:
-    """``(listing, scrub hint)`` of a scan's residues — identifier, where,
-    how often, the first :data:`_RESIDUES_LISTED_MAX` of them. The
-    identifiers are the DOSSIER's own data (get_dossier reads them) — and,
-    on lot 2B's templatized path, the caller's OWN literals — never content
-    of the document; accept_residual must name them exactly. Shared by the
-    upload ticket's refusal and the T10 template tools'.
-
-    The hint tells the truth about what scrub_properties can do: it empties
-    five properties of ``docProps/core.xml`` and nothing else, so it is
-    offered only for a residue there, and only when the scrub has NOT
-    already run (*scrubbed*) — after it, or in ``app.xml``/``custom.xml``,
-    the property is emptied in Word."""
+    """Format leak-scan residues and core-properties scrub hints (omits raw document text)."""
     listed = []
     for residue in scan.residues[:_RESIDUES_LISTED_MAX]:
         listed.append(
@@ -16259,9 +14004,7 @@ def _finalize_upload_impl(args: dict) -> dict:
         _release_upload(holder)
         raise ToolArgumentError(_UPLOAD_RETRY, reason="upload_retry")
     if upload_ticket_model.staged_after_window(holder.ticket, blob):
-        # A stale claim reclaimed past the hour, over bytes that arrived
-        # after it (the first finalizer died holding nothing — its release
-        # failed): a late upload is never filed (review of T9).
+        # Reject bytes uploaded after a stale claim lapsed past open_until.
         _settle_refused(holder, "expire")
         raise ToolArgumentError(
             upload_ticket_model.message_for(upload_ticket_model.REASON_EXPIRED),
@@ -16337,11 +14080,7 @@ def _content_refused(holder: _UploadHolder, errors: list[str]) -> ToolArgumentEr
 
 
 def _held_uid(holder: _UploadHolder) -> str:
-    """The owner uid for a claimed ticket — its claim released when the
-    identity cannot be established (nothing filed; the bytes wait). Not on
-    a RECLAIMED claim: it runs before the destination is read, and the
-    predecessor may have filed — that claim is kept and the outcome is
-    uncertain (:func:`_upload_uncertain`), never « rien n'a été versé »."""
+    """Resolve owner UID for claimed ticket (releases first claim on failure; reclaimed claim raises uncertain)."""
     try:
         return _upload_uid()
     except ToolArgumentError:
@@ -16368,9 +14107,7 @@ def _finalize_document_upload(holder: _UploadHolder, blob) -> dict:
     presumed = bool(metadata.get("category"))
     folder_id = str(metadata.get("folder_id") or "")
     if folder_id:
-        # Re-read STRICTLY: the ingestion's own folder check fails open to
-        # « introuvable », and on that word the ticket would be settled —
-        # its bytes (up to 200 MB) consumed — for a read that merely blipped.
+        # Re-read target folder strictly so read outages never consume upload bytes.
         try:
             folders = folder_model.list_dossier_folders(dossier_id)
         except Exception:
@@ -16384,16 +14121,12 @@ def _finalize_document_upload(holder: _UploadHolder, blob) -> dict:
         blob, dossier_id, dossier.get("file_number", "") or "",
         str(ticket.get("original_filename") or ""), metadata, uid,
         document_id=str(ticket.get("reserved_document_id") or ""),
-        # D15: a category Claude chose is PRESUMED; without one, the
-        # record's default reads as the application's, like the portal's.
+        # Connector-chosen category stays presumed (« mcp »).
         category_source="mcp" if presumed else "juriste",
     )
     if doc is None:
         if concurrency.is_outcome_uncertain(errors):
-            # FIRST, before the retryable check and before the content
-            # refusal — which would settle the ticket refusé and DISCARD the
-            # bytes of a document that may be filed. Neither claim is
-            # released (_upload_uncertain).
+            # Handle uncertain ingestion before retryable/content checks.
             raise _upload_uncertain(holder)
         if set(errors) & set(document_model.RETRYABLE_INGEST_ERRORS):
             _release_upload(holder)
@@ -16427,10 +14160,7 @@ def _template_write_failed(holder: _UploadHolder,
 
 def _scan_source_dossier(holder: _UploadHolder, data: bytes,
                          warnings: list[str]) -> dict:
-    """The leak scan against the bound source dossier — FAIL CLOSED: a
-    scan that could not read every party releases the claim (nothing is
-    filed, the bytes wait), and a residue not accepted at begin_upload
-    settles the ticket, naming each one."""
+    """Run source-dossier leak scan fail-closed and settle ticket if unaccepted residues exist."""
     params = holder.params
     dossier = dossier_model.get_dossier(str(holder.ticket.get("dossier_id")))
     if dossier is None:
@@ -16463,9 +14193,7 @@ def _scan_source_dossier(holder: _UploadHolder, data: bytes,
             "document tiré de ce gabarit."
         )
     if scan.unused_accept:
-        # A clean file with a stale acceptance is harmless — any residue
-        # present would have refused above — but the caller believes
-        # something is accepted that is not there.
+        # Reject stale accept_residual entries absent from file.
         warnings.append(
             f"{len(scan.unused_accept)} entrée(s) d'accept_residual ne "
             "correspondent à aucun identifiant trouvé dans le fichier."
@@ -16478,13 +14206,7 @@ def _scan_source_dossier(holder: _UploadHolder, data: bytes,
 
 def _receipt_dossier_copy(entry: dict, holder: _UploadHolder,
                           warnings: list[str]) -> Optional[dict]:
-    """The follow-on of a receipt attach: a COPY in the entry's dossier
-    « Mandat › Déboursés », filed as the web's finalizer files one
-    (services/pieces_justificatives), under the ticket's reserved document
-    id — so a reclaimed finalization files ONE copy. Never raises: the
-    receipt IS attached, and a copy that could not be filed is a warning
-    (the entry page offers « Verser une copie au dossier »). ``None`` when
-    the entry is no standing dépense of a dossier."""
+    """File receipt copy into dossier « Mandat > Déboursés » post-commit using reserved ID (never raises)."""
     if not pieces_service.admissible(entry):
         return None
     dossier_id = str(entry.get("dossier_id") or "")
@@ -16515,14 +14237,7 @@ def _receipt_dossier_copy(entry: dict, holder: _UploadHolder,
 
 
 def _finalize_receipt_upload(holder: _UploadHolder, blob) -> dict:
-    """File the checked bytes as the pièce justificative of the ticket's
-    entry — through the accounting service to the model's door
-    (models/admin_ledger.attach_uploaded_receipt), which re-checks the bound
-    precondition in its transaction and never deletes. Its codes map onto
-    the upload's own answers: uncertain keeps the claim; a store failure
-    releases it (the bytes wait); a receipt changed since begin settles the
-    ticket and says stale; a gone entry or refused bytes settle it
-    refused."""
+    """Finalize receipt attachment atomically via ``admin_ledger.attach_uploaded_receipt``."""
     ticket = holder.ticket
     try:
         uid = _upload_uid()
@@ -16600,9 +14315,7 @@ def _finalize_template_upload(holder: _UploadHolder, blob) -> dict:
                 "skipped": 0, "parts_scanned": 0}
         warnings.append(_NO_SOURCE_WARNING)
     else:
-        # A ticket that neither names a source dossier nor declares none —
-        # the ticket model refuses to open one since the fixups of lot 2A;
-        # one stored before is never filed unchecked (fail CLOSED).
+        # Legacy open tickets without source declaration fail closed.
         _settle_refused(holder, "sans_dossier_source")
         raise ToolArgumentError(
             "Ce ticket ne nomme pas le dossier dont le gabarit est tiré et "
@@ -16618,9 +14331,7 @@ def _finalize_template_upload(holder: _UploadHolder, blob) -> dict:
     return _replace_uploaded_template(holder, data, leak, scrubbed, warnings)
 
 
-# Bibliothèque (2026-11-11): a contract model is never filled — neither
-# « tel quel » printing nor fragmented or dropped fields concern it; only
-# the fields it may still hold, which never fill, are worth saying.
+# Contract models (« modele ») are never filled; report remaining fields only.
 _MODELE_NEVER_FILLED = (
     "Ce modèle ne se remplit jamais : l'avocat le télécharge et l'adapte "
     "dans Word — fill_gabarit le refuse."
@@ -16785,12 +14496,7 @@ def _replace_uploaded_template(holder: _UploadHolder, data: bytes,
         )
     else:
         warnings.append(_kept_version_warning(template, replaced))
-        # The same NEW-FILE warnings update_template gives (completeness
-        # critic of lot 2A — the T10 review's parity finding): a new file
-        # for the ACTIVE template prints at once on every document of its
-        # kind, a field the previous version printed may be gone, and an
-        # active note-print template without {{note.contenu}} prints notes
-        # WITHOUT their text from this moment. Pure over the records read.
+        # Emit dropped/missing field warnings for active templates post-commit.
         active = doc_template_model.is_active(template)
         if active:
             kind = template.get("kind") or ""
@@ -16817,9 +14523,7 @@ def _replace_uploaded_template(holder: _UploadHolder, data: bytes,
         scrubbed=scrubbed, replaced_version=replaced, warnings=warnings)
 
 
-# A template write that failed on the STORE, not on the file: the bytes are
-# kept for a retry (the claim is released). Everything else the template
-# model refuses is about the file itself, and settles the ticket.
+# Transient template store failures keep upload bytes for retry.
 _TEMPLATE_RETRYABLE_ERRORS = frozenset({
     doc_template_model.UPLOAD_ERROR,
     doc_template_model.SAVE_ERROR,
@@ -16828,35 +14532,13 @@ _TEMPLATE_RETRYABLE_ERRORS = frozenset({
 })
 
 
-# ── create_template / update_template (WRITE) — templates from a stored .docx
-#
-# Plan D5 (interpretation A) and D11, lot 2A T10. A Word document ALREADY in
-# a dossier becomes a firm-wide gabarit — a new one, or a new VERSION of an
-# existing one — its bytes UNCHANGED, bar the opt-in scrub of its core
-# document properties. Turning its literals into {{…}} fields is lot 2B:
-# create_template's `substitutions` and preview_templatize (further down).
-#
-# The leak scan is NOT optional here, as it is for an upload ticket that
-# names no dossier: a stored document names its own dossier, and its file is
-# always checked against it, fail CLOSED — an unreadable dossier, party or
-# package refuses, never « nothing found ». Everything is judged BEFORE the
-# template model is reached, so a refusal writes nothing at all.
-#
-# The template model owns the rest: the metadata whitelist (it has no
-# designation key — the « actif » designation is never touched, D11), the
-# create-only v{N} object, the write-once version entry that KEEPS the
-# previous file, the kind guard on the designated template, the commit note.
-# The source document is only READ (NEVER « document »). Templates and
-# documents are not DAV-exposed: no CTag anywhere here.
+# ── create_template / update_template (WRITE) ──────────────────────────
+# Register or version a stored dossier .docx as a firm-wide template (always leak-scanned fail-closed; preserves designation).
 
 _TEMPLATE_SUBJECT = "Ce gabarit a été modifié"
 _NOTHING_MODIFIED = "Rien n'a été modifié."
 _TEMPLATE_METADATA_KEYS = ("name", "description", "category", "kind")
-# The arguments of a FILE replacement. Refused beside metadata — two
-# gestures, two calls: a version event is not a record edit (the upload
-# ticket's replace mode draws the same line) — and without a source, where
-# they would be silently ignored. `accept_residual` belongs to both modes
-# since the fixups of lot 2A: residues of a new FILE, or of a new NAME.
+# Reject metadata-edit keys alongside file replacements (separate operations).
 _TEMPLATE_FILE_KEYS = ("source_document_id", "expected_version",
                        "scrub_properties")
 _TEMPLATE_UNKNOWN = (
@@ -16871,10 +14553,7 @@ _DROPPED_FIELDS_LISTED_MAX = 20
 
 
 def _log_template_write(event: str, **fields: Any) -> None:
-    """``template_uploaded`` / ``template_updated`` with ``source="mcp"`` —
-    ids only when id-shaped, counts and names of FIELDS; never a template
-    name, a file name or an identifier. Never raises: it follows the
-    commit, where a raise would report a written template as a failure."""
+    """Log template write telemetry with IDs/field names only (never raises post-commit)."""
     try:
         from utils.logging_setup import log_template_event
 
@@ -16901,14 +14580,7 @@ def _template_source_too_large(nothing: str, arg: str = "source_document_id"
 
 def _template_source(document_id: str, nothing: str, *,
                      arg: str = "source_document_id") -> tuple[dict, str, list]:
-    """The stored .docx a template is taken from, its dossier id and that
-    dossier's identifiers — each read fail CLOSED, and all of it BEFORE a
-    byte is downloaded (the size gate runs on the stored metadata).
-
-    The identifiers are those of the document's OWN dossier, never one the
-    caller names: a file's residue is the matter it was written for. *arg*
-    names the argument in the refusals (``document_id`` for lot 2B's
-    ``preview_templatize``)."""
+    """Read source .docx metadata and dossier identifiers fail-closed before downloading bytes."""
     unknown = (
         f"`{arg}` : document introuvable. Prenez son identifiant "
         f"dans list_documents. {nothing}"
@@ -16982,12 +14654,7 @@ def _template_source_bytes(document_id: str, nothing: str, *,
 
 def _template_name_accepted(name: str, identifiers: list, accept: list[str],
                             nothing: str) -> tuple[str, ...]:
-    """A NEW template's name, against the source dossier's identifiers —
-    the review of T9's rule: the name is not in the package the scan reads,
-    yet it prints into the name of every document generated from it, for
-    every future client, and it is the template's file name too. Returns
-    the identifiers accepted there; refuses the others, naming them — the
-    dossier's own data — never quoting the name the caller sent."""
+    """Check new template name against source-dossier identifiers (names matching identifiers, never raw name)."""
     try:
         found = text_residues(name, identifiers, accept=accept)
     except LeakScanError as exc:
@@ -17014,17 +14681,7 @@ def _template_file_checked(
     dossier_id: str, name_accepted: tuple[str, ...], nothing: str,
     templatized: bool = False, already_scrubbed: bool = False,
 ) -> tuple[bytes, Optional[list[str]], dict, list[str]]:
-    """The file as it will be stored: validated as a template, scrubbed when
-    asked, then scanned against the source dossier — fail CLOSED. Returns
-    ``(data, scrubbed, report, warnings)``; every accepted residue is
-    echoed, by name, in the warnings (plan: the acceptance is visible where
-    it lands).
-
-    *templatized* (lot 2B): *data* is the RESULT of the substitutions and
-    *identifiers* carries their literals too — the refusal then says what
-    stays behind after them and how to reach it. *already_scrubbed*: the
-    caller emptied the core properties before (the templatized path always
-    does), so the refusal never offers scrub_properties as the remedy."""
+    """Validate, optionally scrub, and leak-scan template bytes fail-closed (supports templatized copies)."""
     validation = validate_template(data)
     if validation.errors:
         raise ToolArgumentError(f"{' '.join(validation.errors)} {nothing}")
@@ -17085,9 +14742,7 @@ def _template_file_checked(
         for s in name_accepted
     ]
     if unused:
-        # A stale acceptance is harmless — any residue present would have
-        # refused above — but the caller believes something is accepted
-        # that is not there.
+        # Reject stale accept_residual entries absent from file.
         warnings.append(
             f"{len(unused)} entrée(s) d'accept_residual ne correspondent à "
             "aucun identifiant trouvé."
@@ -17096,13 +14751,7 @@ def _template_file_checked(
 
 
 def _source_protection_warning(src: dict) -> list[str]:
-    """A qualified-privileged source — the scan read names and numbers,
-    never the TEXT, which now serves every client.
-
-    Computed BEFORE the template write by its callers (review of T10):
-    after the commit nothing may raise, and this reads a stored shape — a
-    cache that is not a mapping yields no warning, never an exception that
-    would report a written template as a failure."""
+    """Check cached privilege classification pre-write (fails open to no warning if malformed)."""
     analyse = src.get("analyse")
     level = analyse.get("niveau_protection") if isinstance(analyse, dict) else None
     if not isinstance(level, int) or isinstance(level, bool) or level < 1:
@@ -17119,16 +14768,7 @@ def _special_kind_file_warnings(
     kind: str, placeholders: list[str], *,
     active_kept_version: Optional[int] = None,
 ) -> list[str]:
-    """A note-print template with nowhere to print a note.
-
-    Not designated (a creation, a kind change, a new file for a template
-    that is not the active one): the consequence is conditional — once
-    designated, create_document would refuse it, and « Imprimer (Word) »
-    would print a note WITHOUT its text (``utils.note_docx`` skips the
-    field; it refuses nothing). The ACTIVE template's new file
-    (*active_kept_version* = the version kept): the consequence is NOW, and
-    the way back is named — review of T10: a conditional « désigné actif »
-    about a template that already is misstates what just happened."""
+    """Warn when a note-print template omits ``{{note.contenu}}`` (distinguishes already-active vs future designation)."""
     if kind != "note" or RICH_FIELD in placeholders:
         return []
     field = f"« {{{{{RICH_FIELD}}}}} » (écrit exactement ainsi)"
@@ -17148,10 +14788,7 @@ def _special_kind_file_warnings(
 
 
 def _model_refusal(errors: list[str], nothing: str) -> ToolArgumentError:
-    """The template model's own French errors, closed by *nothing* — unless
-    they already say what was not written (READ_ERROR,
-    VERSION_IN_PROGRESS_ERROR… end on « Rien n'a été modifié : réessayez »),
-    where a second « Rien n'a été modifié. » would only repeat it."""
+    """Normalize template-model error messages with a non-mutation suffix unless already present."""
     text = " ".join(errors)
     if "Rien n'a été" in text or "rien n'a été" in text:
         return ToolArgumentError(text)
@@ -17176,31 +14813,8 @@ def _clean_scrub_flag(args: dict, nothing: str) -> bool:
     return scrub
 
 
-# ── Lot 2B — templatizing a stored .docx ───────────────────────────────
-#
-# Plan D5 (interpretation B), sub-lot 2B step 2. A finished letter already in
-# a dossier becomes a firm-wide gabarit by replacing each literal of its
-# matter (a name, a file number, an address) with the {{field}} the fill
-# engine resolves — utils/docx_templatize, pure, all or nothing. Two tools:
-#
-# * preview_templatize (READ) — the engine's counts, per substitution and per
-#   part, what it leaves in place, and the dossier identifiers that would
-#   REMAIN once the substitutions apply (the leak scan run on the would-be
-#   result). Never the document's text: counts, entry names, the dossier's
-#   own identifiers and the caller's own literals.
-# * create_template given `substitutions` — the same engine with EVERY
-#   expected_occurrences required and exact; the result validated, scanned
-#   (a residue refuses unless accepted) and stored as a NEW template. The
-#   source document is only READ.
-#
-# The scan's identifiers are the source dossier's PLUS each substitution's
-# literal: a literal the caller asked to replace that survives elsewhere —
-# a footnote, a field result, docProps, or in another CASE (the engine is
-# case-sensitive, the scan is not) — would print in every generated letter,
-# identifier builder or not. One carve-out, stated: a literal whose words
-# all sit inside a placeholder NAME of the result (« client » and
-# {{client.nom}}) is not scanned — the scan reads text, and would otherwise
-# flag the very field that replaced it.
+# ── preview_templatize / templatized create_template ─────────────────────
+# Replaces matter literals with {{field}} placeholders via pure utils/docx_templatize and scans result + literals.
 
 _PREVIEW_NOTHING = "Aucun aperçu n'a été produit."
 _SUBSTITUTION_KEYS = frozenset({"literal", "placeholder", "expected_occurrences"})
@@ -17208,9 +14822,7 @@ _SUBSTITUTION_KEYS = frozenset({"literal", "placeholder", "expected_occurrences"
 
 def _clean_substitutions(raw: Any, *, require_expected: bool, nothing: str
                          ) -> list:
-    """The caller's substitutions as engine objects — their SHAPE only (the
-    engine judges the literals and the names, :func:`docx_templatize.
-    check_request`). Refusals number the entry, never quote it."""
+    """Validate substitution shape without quoting literals in refusals."""
     if not isinstance(raw, list):
         raise ToolArgumentError(
             "`substitutions` doit être une liste d'objets {literal, "
@@ -17258,15 +14870,7 @@ def _clean_substitutions(raw: Any, *, require_expected: bool, nothing: str
 
 def _scrubbed_source(data: bytes, scrub: bool, nothing: str
                      ) -> tuple[bytes, Optional[list[str]]]:
-    """The core-properties scrub, BEFORE the substitutions: the engine then
-    counts what the stored file will really hold (it reports a docProps
-    occurrence as left in place — which the scrub would have emptied).
-
-    The templatized path ALWAYS scrubs (the lot's design: « always applied
-    here »): the scan reads only names, numbers and addresses, and a title,
-    subject or description saying what the FIRST matter was about would
-    otherwise ride along into every document generated for another client —
-    Word shows none of it in the page the lawyer rereads."""
+    """Scrub core properties prior to substitution so reported counts match stored file."""
     if not scrub:
         return data, None
     try:
@@ -17278,11 +14882,7 @@ def _scrubbed_source(data: bytes, scrub: bool, nothing: str
 
 def _templatize_identifiers(identifiers: list, subs: list, names
                             ) -> tuple[list[str], set]:
-    """``(identifiers to scan, fold keys of the literals added)`` — the
-    source dossier's identifiers first (their spelling wins a tie), then each
-    literal that is not one of them, minus the carve-out of the section
-    comment (a literal inside one of *names*, the placeholder names of the
-    result — ``validate_template(result).placeholders``)."""
+    """Combine dossier identifiers and substituted literals for leak scanning (excludes target placeholder names)."""
     name_keys = [fold_key(n) for n in names]
     dossier_keys = {fold_key(i) for i in identifiers if isinstance(i, str)}
     extra: list[str] = []
@@ -17314,9 +14914,7 @@ def _templatized_residue_refusal(listing: str, scrub_hint: str,
 
 
 def _templatize_refusal(result, nothing: str) -> ToolArgumentError:
-    """The engine's refusal — its blockers (a source it cannot templatize),
-    then its errors (a request it cannot apply) — closed by *nothing*
-    unless the engine already says nothing was written."""
+    """Surface templatization blockers and request errors with non-mutation footer."""
     bits = []
     for blocker in result.blockers:
         where = _residue_parts(blocker.parts)
@@ -17400,22 +14998,8 @@ def _preview_row(report) -> dict:
 
 def _second_pass_errors(analysis, applied, kept: list[int],
                         known: list[str]) -> list[str]:
-    """Why the preview's SECOND pass — the substitutions that found
-    something, at their counted figures — could not produce the result, in
-    the CALLER's numbering (the second pass numbers its own, shorter list:
-    its « Substitution n° k » is not the caller's k, so none of its numbered
-    errors is passed on as such).
-
-    Dropping a substitution that replaced nothing is NOT neutral: an
-    occurrence it FOUND but could not replace (cut by a non-breaking hyphen,
-    inside a field result) still masked its range, so a shorter literal
-    inside it — « Tremblay » in « Marie‑Ève Tremblay » — finds more once it
-    is gone. create_template cannot take the dropped one (its count would be
-    0), so the caller must learn the shorter literal's REAL count, under its
-    own number. A text box whose copies differ was already named by the
-    first pass, unless the unmasking created it."""
-    # The dropped ones that FOUND something (left in place) are the only
-    # ones that can have masked; an invalid or absent literal masks nothing.
+    """Remap second-pass engine errors back to original caller entry numbers (dropped literals can unmask overlapping ones)."""
+    # Only substitutions that matched source text could have masked overlapping literals.
     zero = [(i, r) for i, r in enumerate(analysis.substitutions)
             if r.substituted < 1]
     dropped = ([str(i + 1) for i, r in zero if r.not_substituted > 0]
@@ -17449,8 +15033,7 @@ def _second_pass_errors(analysis, applied, kept: list[int],
 # ── preview_templatize (READ) ───────────────────────────────────────────
 
 def preview_templatize(args: dict) -> dict:
-    """Count what create_template's substitutions would do — and what would
-    remain — without writing anything. See the section comment above."""
+    """Preview substitution counts and remaining dossier identifiers without writing."""
     nothing = _PREVIEW_NOTHING
     document_id = str(args.get("document_id") or "").strip()
     subs = _clean_substitutions(args.get("substitutions"),
@@ -17458,10 +15041,7 @@ def preview_templatize(args: dict) -> dict:
     _src, dossier_id, identifiers = _template_source(
         document_id, nothing, arg="document_id")
     data = _template_source_bytes(document_id, nothing, arg="document_id")
-    # ALWAYS, as create_template does on this path: the counts are those of
-    # the file as it will be stored. A scrub that cannot run (a property it
-    # cannot empty, an unreadable package) is REPORTED — create_template
-    # would refuse on it — and the engine still reads the file as it is.
+    # Always scrub preview copy to match create_template output.
     scrubbed: Optional[list[str]] = None
     scrub_error: Optional[str] = None
     try:
@@ -17474,10 +15054,7 @@ def preview_templatize(args: dict) -> dict:
     analysis = docx_templatize.analyse(data, subs)
     errors = ([scrub_error] if scrub_error else []) + list(analysis.errors)
     warnings = list(analysis.warnings)
-    # The would-be result: the substitutions that FOUND something, each at
-    # its own count (a caller's wrong expectation is already in `errors`) —
-    # the only list create_template can take, expected_occurrences being
-    # ≥ 1. None found anything → the file is what it is now.
+    # Only entries matching >= 1 occurrence apply to create_template.
     after: Optional[bytes] = None
     if not analysis.blockers:
         kept = [i for i, report in enumerate(analysis.substitutions)
@@ -17580,9 +15157,7 @@ def _create_template_impl(args: dict) -> dict:
         raise ToolArgumentError(f"`kind` : valeur hors vocabulaire. {nothing}")
     accept = _clean_accept_residual(args.get("accept_residual"), nothing)
     scrub = _clean_scrub_flag(args, nothing)
-    # Lot 2B: substitutions → the TEMPLATIZED path (interpretation B). The
-    # request is judged whole before a byte is downloaded — every
-    # expected_occurrences present and in range, every literal and name valid.
+    # Templatized path validates every expected_occurrences before downloading source bytes.
     subs = None
     if args.get("substitutions") is not None:
         subs = _clean_substitutions(args.get("substitutions"),
@@ -17592,9 +15167,7 @@ def _create_template_impl(args: dict) -> dict:
             raise ToolArgumentError(
                 f"{' '.join(request_errors)} {nothing}",
                 reason="templatize_refused")
-        # A templatized copy ALWAYS has its core properties emptied (see
-        # _scrubbed_source) — an explicit « false » is refused, never
-        # silently overridden.
+        # Templatized templates always require core-properties scrub.
         if args.get("scrub_properties") is False:
             raise ToolArgumentError(
                 "`scrub_properties` : un gabarit transformé a TOUJOURS ses "
@@ -17603,13 +15176,8 @@ def _create_template_impl(args: dict) -> dict:
                 f"{nothing}")
         scrub = True
 
-    # Everything judged before the template model is reached — in the
-    # order that downloads nothing a cheaper check would have refused.
     src, dossier_id, identifiers = _template_source(source_id, nothing)
-    # The NAME prints into the name of every document generated from the
-    # template: on the templatized path it is checked against the caller's
-    # literals too — each one, by the caller's own account, text of the
-    # first matter (no carve-out: a name holds no field).
+    # Validate template name against source identifiers and caller literals pre-download.
     name_ids = (identifiers if subs is None
                 else _templatize_identifiers(identifiers, subs, ())[0])
     name_accepted = _template_name_accepted(name, name_ids, accept, nothing)
@@ -17624,9 +15192,7 @@ def _create_template_impl(args: dict) -> dict:
             data, identifiers, accept, scrub=scrub, dossier_id=dossier_id,
             name_accepted=name_accepted, nothing=nothing)
     else:
-        # All or nothing: the engine refuses the whole call on one count
-        # that differs, one blocker, one output check; then the RESULT is
-        # scanned — the source dossier's identifiers plus the literals.
+        # Run all-or-nothing substitution then leak scan result.
         data, scrubbed = _scrubbed_source(data, scrub, nothing)
         result = docx_templatize.templatize(data, subs)
         if result.data is None:
@@ -17641,8 +15207,7 @@ def _create_template_impl(args: dict) -> dict:
         templatized = _templatize_report(result)
     protection = _source_protection_warning(src)   # before the write
 
-    # The template's OWN name as its file name — never the source's
-    # (« Lettre à M. Tremblay.docx »), which the scan never reads.
+    # Use template own name as stored filename.
     template, errors = doc_template_model.create_template(
         io.BytesIO(data), _neutral_template_filename(name), len(data),
         {"name": name, "description": description, "category": category,
@@ -17778,9 +15343,7 @@ _ALREADY_STORED = (
 
 
 def _name_check_report(check) -> dict:
-    """What the rename check did — ids of dossiers, the identifiers the
-    lawyer accepted (the dossier's own data, echoed where it lands), never
-    the name the caller sent."""
+    """Build rename leak-check summary with dossier IDs and accepted identifiers only."""
     return {
         "performed": bool(check.performed),
         "dossier_ids": list(check.dossier_ids),
@@ -17792,14 +15355,7 @@ def _name_check_report(check) -> dict:
 
 def _checked_rename(template: dict, name: str, accept: list[str],
                     nothing: str) -> tuple[dict, list[str]]:
-    """A RENAME against the template's source dossiers (fixups of lot 2A)
-    — ``(name_check report, warnings)``, or a refusal naming each residue
-    (the dossier's own data, as the creation check does), never the name.
-
-    The model enforces the same rule on every path
-    (``doc_template.update_template`` refuses a residue with a message that
-    names nothing); run here first so the refusal can name what to fix and
-    the result can say what was — or was not — checked."""
+    """Pre-check template rename against source dossiers so refusals name conflicting identifiers."""
     try:
         check = template_names.check_rename(template, name, accept=accept)
     except template_names.NameCheckUnavailable as exc:
@@ -17853,9 +15409,7 @@ def _checked_rename(template: dict, name: str, accept: list[str],
 
 def _update_template_metadata(args: dict, template_id: str, template: dict) -> dict:
     nothing = _NOTHING_MODIFIED
-    # EXPLICIT whitelist, presence-based: an absent key is left alone. The
-    # model reads the same four keys and nothing else — no designation, no
-    # path, no version can ride in.
+    # Presence whitelist matching model keys (designation/path/version stay excluded).
     data: dict[str, Any] = {}
     if "name" in args:
         name = _clean_entity_text(args.get("name") or "", "name",
@@ -17880,8 +15434,7 @@ def _update_template_metadata(args: dict, template_id: str, template: dict) -> d
         data["kind"] = args["kind"]
     accept = _clean_accept_residual(args.get("accept_residual"), nothing)
 
-    # What would CHANGE — the model's own comparison, so a value already
-    # stored is not a change here either.
+    # Compute actual changes via model comparison.
     diff = doc_template_model._changed_metadata(template, data)
     changed = [k for k in _TEMPLATE_METADATA_KEYS if k in diff]
     if not changed:
@@ -17941,11 +15494,7 @@ def _update_template_metadata(args: dict, template_id: str, template: dict) -> d
 
 def _template_version_moved(stored: int, expected: int) -> ToolArgumentError:
     if expected > stored:
-        # No version is ever withdrawn (a restore installs N+1): a number
-        # AHEAD of the stored one was never read — never « another version
-        # installed since », which would send the caller hunting for a
-        # write that did not happen (review of T10). A wrong argument, not
-        # an outdated view: logged as such (no stale_etag reason).
+        # Versions strictly append; an expected_version ahead of current is invalid, not stale.
         return ToolArgumentError(
             f"`expected_version` : le gabarit est à la version {stored} — "
             f"aucune version {expected} n'existe. Relisez-le (list_templates "
@@ -17963,9 +15512,7 @@ def _template_version_moved(stored: int, expected: int) -> ToolArgumentError:
 
 
 def _dropped_fields_warning(before: dict, after: dict) -> list[str]:
-    """Fields the previous version printed that the new file no longer has
-    — names of FIELDS, never values (list_templates shows them too). A
-    modèle prints nothing: dropping its fields loses nothing."""
+    """Warn when a replacement drops placeholder fields present in the previous version."""
     if doc_template_model.is_modele(after):
         return []
     kept = set(_template_placeholders(after))
@@ -17994,14 +15541,9 @@ def _replace_template_file(args: dict, template_id: str, template: dict) -> dict
         )
     stored_version = int(template.get("version") or 1)
     if stored_version not in (expected_version, expected_version + 1):
-        # Refused before any byte moves. (One version AHEAD may be this very
-        # replacement, landed by a call whose answer was lost: decided once
-        # the bytes are known.)
+        # Refuse impossible version ahead of current before download.
         raise _template_version_moved(stored_version, expected_version)
-    # A NAMED etag is judged here, before any download (plan rule 3: the
-    # answer to an outdated view is « re-read », not the first guard it
-    # happens to trip); omitted, this is the etag just read, which the
-    # model's transaction compares against.
+    # Validate caller expected_etag before download (or compare-and-set on own read).
     expected = _expected_etag(
         args, template, tool="update_template", subject=_TEMPLATE_SUBJECT)
     accept = _clean_accept_residual(args.get("accept_residual"), nothing)
@@ -18017,9 +15559,7 @@ def _replace_template_file(args: dict, template_id: str, template: dict) -> dict
     digest = hashlib.sha256(data).hexdigest()
     stored_sha = str(template.get("sha256") or "")
     if stored_sha and hmac.compare_digest(stored_sha, digest):
-        # The file in force IS these bytes — a replacement already landed
-        # (the answer of an earlier call lost), or nothing to replace: no
-        # version is installed, whatever version was expected.
+        # Identical file short-circuits as no-op.
         warnings.append(
             "Ce fichier est identique à la version en vigueur "
             f"(v{stored_version}) : aucune nouvelle version n'a été créée."
@@ -18030,8 +15570,7 @@ def _replace_template_file(args: dict, template_id: str, template: dict) -> dict
     if stored_version != expected_version:
         raise _template_version_moved(stored_version, expected_version)
 
-    # The template's own name as the new version's file name — never the
-    # source document's.
+    # Keep template own name as stored version filename.
     updated, errors, changed = doc_template_model.update_template(
         template_id, {}, io.BytesIO(data),
         _neutral_template_filename(template.get("name", "")), len(data),
@@ -18083,40 +15622,18 @@ def _replace_template_file(args: dict, template_id: str, template: dict) -> dict
         replaced_version=expected_version, leak_scan=leak, scrubbed=scrubbed)
 
 
-# ════════════════════════════════════════════════════════════════════════
-# ACCOUNTING — lot 5b (plan D1, D2, D14, D16); athena:write since 2026-10-05
-# ════════════════════════════════════════════════════════════════════════
-#
-# Six tools over the two registers, every one through services/comptabilite —
-# the door routes/trust.py and routes/admin_ledger.py use — never a model
-# writer directly (a derived reach test,
-# tests/test_mcp_accounting.py::test_only_the_accounting_tools_reach_a_register_writer,
-# pins that no OTHER tool reaches one). The rules stay the MODELS': the lock floor, the Montréal
-# clock, arts. 57/58/59, the provision refusal, the ONE transaction of a fee
-# payment and of an encaissement's payment. What a handler adds is what it
-# always adds: it resolves every id first, strictly (an unreadable register
-# REFUSES — never « absent », never « unlocked »), refuses in French naming
-# the field before the model is reached, and builds each model payload key
-# by key, never from **args.
-#
-# Nothing here is DAV-exposed (neither register, nor an invoice), so no CTag
-# is bumped, and none of these payloads declares ctag_bumped/dav_synced.
-# No payload ever carries an account's transit or number, nor a receipt's
-# storage path (a payment credential, a capability) — tests/
-# test_mcp_accounting sweeps every real payload for them.
+# ── ACCOUNTING TOOLS (via services/comptabilite, non-DAV) ──────────────
+# Handlers resolve IDs strictly pre-write and never expose bank transit/account numbers or receipt paths.
 
 _REGISTER_LABELS = {"trust": "fidéicommis", "admin": "administration"}
-# Rows read per administration account for one get_admin_ledger window. A
-# window holding more is REFUSED (narrow it): the model reads ascending, so
-# a cut window would silently lose its NEWEST rows — the very ones listed.
+# Refuse admin ledger windows exceeding row cap so ascending reads never drop newest rows.
 _ADMIN_WINDOW_ROWS = 2000
 _ACCOUNTING_UNREADABLE = (
     "Le registre est illisible pour le moment : rien n'a été inscrit. "
     "Réessayez dans un instant avec la MÊME idempotency_key."
 )
 _ADMIN_SUBJECT = "Cette écriture d'administration a changé"
-# reverse_register_entry accepts no expected_etag: it compares against its
-# OWN read, and its stale refusal names the read tools of each register.
+# reverse_register_entry compare-and-sets against its own read.
 _REVERSAL_SUBJECTS = {"trust": "Cette écriture du fidéicommis a changé",
                       "admin": _ADMIN_SUBJECT}
 _REVERSAL_READERS = {"trust": ("list_trust_transactions",),
@@ -18128,8 +15645,7 @@ _REPLAY_WARNING = (
     "depuis : relisez le registre (list_trust_transactions, "
     "get_admin_ledger) et la facture (get_invoice) pour l'état actuel."
 )
-# The lock reasons of models.admin_ledger._entry_lock_reason, and the way
-# out each leaves (update_admin_entry refuses them all).
+# Lock messages guiding callers away from immutable register entries.
 _ADMIN_LOCK_ADVICE = {
     "période_verrouillée": (
         "elle est datée dans une période déjà conciliée"
@@ -18192,9 +15708,7 @@ def _trust_register_row(e: dict) -> dict:
 
 
 def _admin_register_row(e: dict) -> dict:
-    """An administration entry as the accounting tools emit it — never a
-    bank number, never its receipt's storage path (only whether it has
-    one)."""
+    """Serialize administration entry (omits bank numbers and receipt storage paths)."""
     kind = e.get("kind", "") or ""
     row: dict[str, Any] = {
         "id": e.get("id", "") or "",
@@ -18261,10 +15775,7 @@ def _client_balance(balance: Optional[dict]) -> Optional[dict]:
 
 
 def _raise_register_refusal(report: dict) -> None:
-    """A service refusal as the tool's refusal — the models' French text,
-    verbatim (it names the field or the rule, never content). An UNKNOWN
-    outcome keeps the idempotency claim (``keep_claim``): the write may
-    stand, so a same-key retry must be refused until the caller re-reads."""
+    """Raise service refusal verbatim (keeps idempotency claim on uncertain outcomes)."""
     errors = [str(e) for e in (report.get("errors") or []) if str(e).strip()]
     message = "; ".join(errors) or "Opération refusée : rien n'a été inscrit."
     if report.get("reason") == comptabilite_service.OUTCOME_UNCERTAIN_REASON:
@@ -18325,9 +15836,7 @@ def _not_future(day: datetime, key: str) -> None:
 
 
 def _refuse_foreign_args(args: dict, allowed: set, what: str) -> None:
-    """A tool argument that does not apply to this call is REFUSED, never
-    ignored: silently dropping it would answer a question the caller did
-    not ask."""
+    """Refuse extra arguments inapplicable to the requested entry kind rather than ignoring them."""
     extra = sorted(k for k in args if k not in allowed)
     if extra:
         raise ToolArgumentError(
@@ -18337,14 +15846,7 @@ def _refuse_foreign_args(args: dict, allowed: set, what: str) -> None:
 
 
 def _fee_payee(given: str, method: str) -> tuple[str, Optional[str]]:
-    """The payee of a fee payment (D23, art. 58): the lawyer or his firm, as
-    the firm profile names them — the MODEL's list
-    (``models/fee_payment.fee_payees``, through the service), repeated here
-    so a refusal names the argument. Returns ``(payee, warning)``: omitted,
-    the model's default for *method* (``default_fee_payee`` — the LAWYER on
-    a chèque, art. 58 drawing a fee cheque « à l'ordre de l'avocat »; the
-    firm on a virement), said in a warning; given, it must name one of them
-    — stored as the profile spells it, never as typed."""
+    """Resolve fee-payment payee under art. 58 (defaults lawyer for cheques, firm for transfers)."""
     payees = comptabilite_service.beneficiaires_honoraires()
     if not payees:
         raise ToolArgumentError(
@@ -18369,7 +15871,7 @@ def _fee_payee(given: str, method: str) -> tuple[str, Optional[str]]:
     return payee, None
 
 
-# ── get_admin_ledger (READ, athena:read since 2026-10-05) ───────────────
+# ── get_admin_ledger (READ) ──────────────────────────────────────────────
 
 
 def _admin_account_row(a: dict) -> dict:
@@ -18398,8 +15900,7 @@ def _admin_ledger_row(e: dict, lock_reason: Optional[str],
     row.update(_stamps(e))
     row["locked"] = lock_reason is not None
     row["lock_reason"] = lock_reason
-    # The READ rows only (2026-11-10): the shared register row also feeds
-    # the accounting writes' results, whose shipped shape a replay keeps.
+    # Keep shared write-row contract separate from read-only lock fields.
     row["receipt"] = _receipt_meta(e)
     if balance_after is None:
         row["balance_after_cents"] = None
@@ -18503,17 +16004,8 @@ def get_admin_ledger(args: dict) -> dict:
     return payload
 
 
-# ── get_admin_receipt (READ, 2026-11-10) ────────────────────────────────
-# An administration entry's pièce justificative, CONSULTED: a PDF's text
-# (get_document_text's window and paging), an email's text (.eml through
-# utils/email_text, .msg through utils/msg_text — headers, body, the text of
-# its PDF attachments), a JPEG or PNG photo as the IMAGE itself, reduced
-# (utils/receipt_image; an MCP image item beside the JSON, never inside it —
-# mcp/tools.split_image). Never a link, never a storage path. A TIFF, an
-# over-cap photo, an unreadable file: name, type and size, and a French
-# reason. The bytes are read through the model's bounded reader
-# (admin_ledger.get_receipt_bytes: the stored size checked before any byte,
-# the MD5 after). Writes nothing — not even a missing digest.
+# ── get_admin_receipt (READ) ─────────────────────────────────────────────
+# Reads PDF/email text or reduced JPEG/PNG MCP image item via bounded reader (never links/paths or writes).
 
 _RECEIPT_TEXT_TYPES = frozenset({
     "application/pdf", "message/rfc822", "application/vnd.ms-outlook",
@@ -18619,10 +16111,7 @@ def get_admin_receipt(args: dict) -> dict:
     if data is None:
         return _receipt_unreadable(base, reason)
     if receipt["md5_base64"] is None:
-        # A receipt attached before the entry kept its digest: the MD5 of
-        # the bytes just read — its object's own, the one begin_upload's
-        # replaces_receipt_md5 must name to replace it (the ledger's row
-        # shows null). An integrity digest, not a security hash.
+        # Compute MD5 from read bytes for legacy receipts lacking stored receipt_md5.
         receipt["md5_base64"] = base64.b64encode(
             hashlib.md5(data, usedforsecurity=False).digest()).decode("ascii")
 
@@ -18660,13 +16149,6 @@ def get_admin_receipt(args: dict) -> dict:
 
 
 # ── get_financial_statements (READ) ─────────────────────────────────────
-# The « Finances » page's statements for a series of periods, from ONE
-# snapshot (services/financial_statements.build_series). Every figure,
-# label, row and key is models/financial_statements.present's: this handler
-# only shapes it — money as the cents / display pair, a point's ids and
-# refs capped with `truncated`. A section that could not be computed keeps
-# its French « indisponible » reason; only a snapshot that read NOTHING is
-# refused (the service has logged each failed collection).
 
 
 def _statement_values(values: list) -> dict:
@@ -19007,19 +16489,10 @@ def move_courriels(args: dict) -> dict:
 _TRUST_FEE_ARGS = ("invoice_id", "admin_account_id", "admin_date")
 _TRUST_NO_DOSSIER_PURPOSES = ("intérêts", "frais_bancaires")
 _TRUST_ISSUED = ("envoyée", "en_retard")
-# The purposes whose NAME decides the direction (the lot's design, guard 7 of
-# record_trust_entry). « Dépôt du client » paid OUT, or « Remise au client »
-# paid IN, would print a false line in the register art. 38 requires — the
-# money moving one way, its Objet column saying the other. The map and the
-# RULE are the MODEL's since decision D24 (models/trust.PURPOSE_DIRECTIONS,
-# refused as ``objet_sens_incohérent`` for every caller, the web form
-# included); the handler REPEATS the refusal before the model so it names
-# `purpose` and `direction`, and the integrity script lists the incoherent
-# pairs already in the register as notes.
+# Pre-check purpose/direction consistency (models/trust.PURPOSE_DIRECTIONS) naming arguments.
 _TRUST_PURPOSE_DIRECTION = comptabilite_service.TRUST_PURPOSE_DIRECTIONS
 _TRUST_DIRECTION_WORDS = {"recette": "une recette", "déboursé": "un déboursé"}
-# A fee payment's administration-side floor refusals name the WEB form's
-# field; the connector's caller knows it by another name.
+# Remap fee-payment floor refusals to connector field names.
 _FEE_ADMIN_DATE_REASONS = (
     "date_administration_verrouillée", "date_administration_verrouillée_jour",
 )
@@ -19089,11 +16562,7 @@ def _record_trust_entry_impl(args: dict) -> dict:
             "Sans dossier ni client, seuls les intérêts et les frais "
             "bancaires s'inscrivent : nommez `dossier_id` et `client_id`.")
     if not dossier_id and direction == "déboursé":
-        # The model's own verdict, said for what it is: a déboursé draws
-        # only on a CLIENT's cleared funds (art. 59), and with no client the
-        # cleared balance it checks is 0 — every such déboursé is refused,
-        # always, under « solde compensé insuffisant … attendez la
-        # compensation », a wait that never ends.
+        # Art. 59 requires an attributed client's cleared funds for disbursements.
         raise ToolArgumentError(
             "Un déboursé sans dossier ni client n'est jamais permis : le "
             "registre ne laisse sortir que les fonds compensés d'un client, "
@@ -19110,8 +16579,7 @@ def _record_trust_entry_impl(args: dict) -> dict:
     counterparty = _register_text(args, "counterparty", COUNTERPARTY_MAX_CHARS)
     warnings: list[str] = []
     if fee:
-        # D23 (art. 58): the lawyer or his firm, nobody else — the model's
-        # rule, repeated to name the argument.
+        # Art. 58 fee-payment payee guard.
         counterparty, payee_warning = _fee_payee(counterparty, method)
         if payee_warning:
             warnings.append(payee_warning)
@@ -19149,29 +16617,21 @@ def _record_trust_entry_impl(args: dict) -> dict:
                 dossier_id=dossier_id, invoice_id=invoice_id)
         except comptabilite_service.ComptabiliteRefus as refusal:
             raise ToolArgumentError(refusal.message, reason="accounting_refused")
-        # The model's guards, repeated before it in ITS order, each in the
-        # model's own words where they are the model's (D20, D21).
+        # Pre-check fee-payment invoice guards in model order.
         if invoice_model.standing_write_offs(invoice):
-            # Lot 3a: a standing radiation settles the invoice — judged
-            # before its status, which the radiation leaves « payée ». Only
-            # the lawyer cancels it, in the application.
+            # Standing radiation settles invoice (web-only reversal).
             raise ToolArgumentError(
                 comptabilite_service.message_refus_fideicommis("facture_radiee")
                 + " Rien n'a été inscrit.", reason="accounting_refused")
         if invoice.get("status") not in _TRUST_ISSUED:
-            # D20 (art. 56 2°): the sending is the lawyer's to attest — the
-            # refusal says the rule and who attests, never a way around it.
+            # Art. 56(2) requires invoice sent before trust fee withdrawal.
             raise ToolArgumentError(
                 comptabilite_service.message_refus_fideicommis("facture_non_émise")
                 + " Rien n'a été inscrit.", reason="accounting_refused")
         client_refusal = trust_model.fee_invoice_client_refusal(
             invoice, dossier, client_id)
         if client_refusal:
-            # D21: one client's trust funds never settle another client's
-            # invoice — and an invoice that names none, in a dossier of
-            # several, settles from nobody's (whose funds is unknowable).
-            # No override; the model's own predicate, so the two cannot
-            # disagree. Names neither client nor amount.
+            # Trust funds cannot settle another client's or unattributed multi-client invoice.
             raise ToolArgumentError(
                 comptabilite_service.message_refus_fideicommis(client_refusal)
                 + " Rien n'a été inscrit.", reason="accounting_refused")
@@ -19235,20 +16695,7 @@ def _record_trust_entry_impl(args: dict) -> dict:
 
 _ADMIN_COMMON_ARGS = {"account_id", "kind", "amount_cents", "date", "method",
                       "idempotency_key"}
-# The arguments each kind takes beyond the common ones — any other is
-# REFUSED, never ignored (_refuse_foreign_args) — and the one source of what
-# _record_admin_entry_impl reads: each optional link is read only when its
-# kind's set holds it. A dépense and the refund of one
-# (admin_ledger.CATEGORY_KINDS) take a category and a ventilation. The
-# natures outside the firm's results (admin_ledger.NON_RESULT_KINDS: the
-# lawyer's prélèvement and apport, a virement interne either way, a TPS/TVQ
-# remittance or refund, a client's advance received here) take no
-# category, ventilation, invoice nor supplier invoice — the model writes
-# their split itself (admin_ledger.canonical_ventilation) — and only a
-# virement interne or an advance may name a dossier: the lawyer's own money
-# and the firm's TPS/TVQ never do (admin_ledger._nature_refusal, refused
-# here naming the argument). Only a virement interne sortant carries a
-# `transfer_purpose` (admin_ledger.TRANSFER_PURPOSES).
+# Kind-to-allowed-args dispatch dict; non-result kinds disallow dossier/category/invoice links.
 _ADMIN_KIND_ARGS = {
     "dépense": {"category", "ventilation", "net_cents", "gst_cents",
                 "qst_cents", "dossier_id", "supplier_invoice_ref",
@@ -19303,9 +16750,7 @@ _KIND_THIS = {
 
 
 def _ventilation_split(args: dict, amount: int, kind: str = "dépense") -> dict:
-    """The TPS/TVQ split of a dépense or of its refund (*kind*) from its
-    declared mode — the model's own fields. The register never guesses: no
-    mode, no split."""
+    """Compute TPS/TVQ ventilation fields from declared split mode."""
     mode = args.get("ventilation")
     triple = [k for k in ("net_cents", "gst_cents", "qst_cents") if k in args]
     if mode != "détaillée" and triple:
@@ -19423,9 +16868,7 @@ def _record_admin_entry_impl(args: dict) -> dict:
         "reference": reference,
         "description": description,
     }
-    # Each optional link under its OWN membership test: the kind's argument
-    # set is the one source of what it may carry (a virement interne names
-    # a dossier but no supplier invoice; the lawyer's own money, neither).
+    # Read optional links strictly only when permitted by entry kind.
     if "supplier_invoice_ref" in allowed:
         data["supplier_invoice_ref"] = _register_text(
             args, "supplier_invoice_ref", REGISTER_REFERENCE_MAX_CHARS)
@@ -19452,9 +16895,7 @@ def _record_admin_entry_impl(args: dict) -> dict:
                 "payée (list_invoices).")
         invoice = _read_invoice_strict(invoice_id)
         if invoice_model.standing_write_offs(invoice):
-            # Lot 3a — the model's guard, in its order and its words: a
-            # standing radiation settles the invoice (it reads « payée »),
-            # and only the lawyer cancels it, in the application.
+            # Standing radiation settles invoice (web-only reversal).
             raise ToolArgumentError(
                 comptabilite_service.message_refus_administration(
                     "facture_radiee"), reason="accounting_refused")
@@ -19510,10 +16951,7 @@ _ADMIN_EDIT_KEYS = ("date", "kind", "amount_cents", "method", "category",
 
 
 def _kind_move_refusal(before: str, after: str) -> str:
-    """The refusal of an edit moving an entry from kind *before* to *after*
-    across signs — the model's ``changement_de_sens``, said with the kinds
-    the entry MAY become (the service's copy of the model's table, so the
-    two never disagree) and the connector's way out."""
+    """Build cross-sign kind change refusal naming allowed target kinds and reversal path."""
     labels = comptabilite_service.ADMIN_KIND_LABELS
     options = [f"`{k}` (« {labels.get(k, k)} »)"
                for k in comptabilite_service.ADMIN_KIND_MOVES.get(before, ())]
@@ -19582,21 +17020,13 @@ def _update_admin_entry_impl(args: dict) -> dict:
 
     kind_before = existing.get("kind") or ""
     kind_after = data.get("kind", kind_before)
-    # The model's passages between kinds (admin_ledger.KIND_MOVES, through
-    # the service), repeated before it so the refusal names `kind` and the
-    # connector's own way out — a reversal, then the right entry (the
-    # model's text offers a deletion the connector never makes). Judged only
-    # for a kind the table governs: any other kind is locked above.
+    # Validate KIND_MOVES transitions via service (reversal path instead of model deletion hint).
     if (kind_before in comptabilite_service.ADMIN_KIND_MOVES
             and not comptabilite_service.passage_de_nature_permis(
                 kind_before, kind_after)):
         raise ToolArgumentError(_kind_move_refusal(kind_before, kind_after),
                                 reason="accounting_refused")
-    # The lawyer's own money and the firm's TPS/TVQ never carry a dossier
-    # (admin_ledger.NO_DOSSIER_KINDS; the model refuses it too) — judged on
-    # the entry as it WILL be: the dossier the call sends, or the one the
-    # entry keeps. Before the dossier's read: its existence is not the
-    # question.
+    # Reject dossiers on NO_DOSSIER_KINDS entries pre-lookup.
     if (kind_after in comptabilite_service.ADMIN_NO_DOSSIER_KINDS
             and data.get("dossier_id", existing.get("dossier_id"))):
         what = _KIND_WHAT.get(kind_after, kind_after)
@@ -19606,9 +17036,7 @@ def _update_admin_entry_impl(args: dict) -> dict:
             "été écrit.", reason="accounting_refused")
     if data.get("dossier_id"):
         _read_dossier_strict(data["dossier_id"])
-    # Only a virement interne sortant carries a purpose
-    # (admin_ledger.TRANSFER_PURPOSES; the model refuses it too) — judged on
-    # the kind the entry WILL be, naming the argument.
+    # Restrict transfer_purpose to outgoing internal transfers.
     if "transfer_purpose" in args:
         purpose = str(args.get("transfer_purpose") or "")
         if purpose and kind_after != "virement_interne_sortant":
@@ -19646,11 +17074,7 @@ def _update_admin_entry_impl(args: dict) -> dict:
         stray = [k for k in ("category", "ventilation", "net_cents",
                              "gst_cents", "qst_cents") if k in args]
         if stray:
-            # The kinds it names are the model's editable ones but those
-            # that carry a category (KIND_MOVES' keys, through the
-            # service): a nature joining them names itself (final review
-            # of lot A — the list was restated by hand and went stale
-            # twice).
+            # Derive non-category editable kinds from KIND_MOVES.
             others = list(dict.fromkeys(
                 _KIND_WHAT.get(k, k)
                 for k in comptabilite_service.ADMIN_KIND_MOVES
@@ -19678,11 +17102,7 @@ def _update_admin_entry_impl(args: dict) -> dict:
                 except Exception:
                     lock = None
             if lock:
-                # Changed since the read AND no longer editable — typically
-                # cleared meanwhile (the web « Compenser », a parallel call).
-                # « Redo it with its current etag » would send the caller
-                # into the lock refusal next; the way out is the reversal
-                # (the web edit route's redirect, for the same case).
+                # Entry was cleared/locked concurrently; direct caller to reversal rather than retry.
                 raise ToolArgumentError(
                     "Cette écriture d'administration a changé depuis votre "
                     "lecture et n'est plus modifiable : "
@@ -19711,11 +17131,7 @@ def _update_admin_entry_impl(args: dict) -> dict:
 
 
 def _clear_stale_refusal(stale_ids: list) -> ToolArgumentError:
-    """An administration entry changed since the caller's read — the batch
-    is refused whole, each such entry named (ids only, never an amount or a
-    description). The remedy is a re-read against the STATEMENT, not a
-    blind retry with fresher etags: the amount that changed is the very
-    thing the call was about to certify."""
+    """Refuse batch clearing if any administration entry changed since statement read (IDs only)."""
     return ToolArgumentError(
         "Écriture(s) d'administration modifiée(s) depuis votre lecture : "
         + ", ".join(stale_ids) + ". Rien n'a été compensé. Relisez le "
@@ -19742,15 +17158,7 @@ def _clear_register_entries_impl(args: dict) -> dict:
             "Une écriture figure plus d'une fois dans `tx_ids` ("
             + ", ".join(doubles) + ") : rien n'a été compensé. Chaque écriture "
             "ne se compense qu'une fois.")
-    # The versions the caller compared with the statement (finitions,
-    # money-3). An administration entry stays editable — in the application
-    # and by update_admin_entry — until it is cleared, and clearing locks
-    # it « on the statement »: a page, or a get_admin_ledger read, showing
-    # 114,98 $ must never clear the 200,00 $ written meanwhile. The web's
-    # « Compenser » carries its etag since lot 5b; this is the connector's
-    # half. A trust entry never changes (only its status, refused below
-    # when it is no longer en circulation), so the argument is refused
-    # there rather than accepted and ignored.
+    # Enforce expected_etags on admin clearing (trust entries disallow edits and omit etags).
     etags = [str(e or "") for e in (args.get("expected_etags") or [])]
     if register == "trust" and "expected_etags" in args:
         raise ToolArgumentError(
@@ -19773,8 +17181,7 @@ def _clear_register_entries_impl(args: dict) -> dict:
 
     entries = [_read_register_entry(register, i) for i in ids]
     if register == "admin":
-        # Checked FIRST (plan rule 3): the useful answer to an outdated view
-        # is « re-read », not the first domain guard it happens to trip.
+        # Check expected_etags first before domain guards.
         stale = [tx_id for tx_id, entry, wanted in zip(ids, entries, etags)
                  if concurrency.etag_of(entry) != wanted]
         if stale:
@@ -19810,8 +17217,7 @@ def _clear_register_entries_impl(args: dict) -> dict:
     if register == "trust":
         report = comptabilite_service.compenser_fideicommis(ids, cleared_date)
     else:
-        # The model re-checks each version inside its transaction: an edit
-        # landing between the read above and the commit refuses too.
+        # Model re-verifies etags inside transaction.
         report = comptabilite_service.compenser_administration(
             ids, cleared_date, expected_etags=dict(zip(ids, etags)))
     if not report["ok"]:
@@ -19890,10 +17296,7 @@ def _reverse_register_entry_impl(args: dict) -> dict:
             "Une écriture de correction ne se contre-passe pas : réinscrivez "
             "plutôt l'écriture voulue.", reason="accounting_refused")
     if register == "trust" and original.get("purpose") == "virement_inter_dossiers":
-        # Its reversal moves one client's funds back to another client —
-        # a transfer between dossiers, which the connector never makes
-        # (the « register_transfer » promise): the lawyer reverses it in the
-        # application, where the two legs go together.
+        # Refuse reversing an inter-dossier transfer leg (web-only paired reversal).
         raise ToolArgumentError(
             "Un virement entre dossiers se contre-passe dans l'application : "
             "sa contre-passation déplace les fonds d'un client vers un autre, "
@@ -19926,14 +17329,7 @@ def _reverse_register_entry_impl(args: dict) -> dict:
                     f"({date_str(day)}).")
     status_before = original.get("status") or ""
 
-    # Compare-and-set against THIS read (plan rule 3; lot 5b review). Every
-    # guard above, and the status_before / status_after reported below, were
-    # decided on it — and the status decides what the reversal DOES (both
-    # entries annulée, or a reversal en circulation). An entry cleared
-    # between this read and the model's transaction (a web « Compenser », a
-    # parallel call) used to be reversed on its new status while the result
-    # announced the old transition: « annulée » beside a reversal entering
-    # en circulation. It is now refused, nothing written.
+    # Compare-and-set against read entry so cleared status cannot reverse unexpectedly.
     read_etag = concurrency.etag_of(original)
     if register == "trust":
         report = comptabilite_service.contrepasser_ecriture_fideicommis(
@@ -19989,14 +17385,7 @@ def _reverse_register_entry_impl(args: dict) -> dict:
     return payload
 
 
-# ── The replay of an accounting write ───────────────────────────────────
-#
-# A same-key retry replays the FIRST call's stored result (run_write). Its
-# « before » states describe the first call's transition, not this one's —
-# this call changed nothing — and the balances in it may have moved since.
-# The stored result stays whole (persist is the identity); the replay drops
-# what it cannot vouch for and says so (plan lot 5b: « a dedup replay emits
-# nullable status_before / invoice_before with a French rejeu warning »).
+# Accounting replay hooks strip stale before-states/balances and add French replay warning.
 
 
 def _accounting_persist(payload: dict) -> dict:

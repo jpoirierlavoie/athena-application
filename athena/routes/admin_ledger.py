@@ -1,37 +1,9 @@
 """Administration accounting routes — « comptabilité d'administration ».
 
-The firm-side sibling of routes/trust.py: journal with read-time running
-balances, entry create/EDIT/DELETE (editable until the reconciliation lock —
-the deliberate divergence from the trust register), contre-passation, card
-payments (two legs), receipts (pièces justificatives, direct-to-GCS), bank
-and credit-card statement reconciliation, CSV/PDF exports. An « encaissement
-de facture » also records the payment on its invoice — since lot 5a INSIDE
-the model's own transaction (``models/admin_ledger.create_transaction``
-stages ``invoice.payment_updates``; a reversal reduces it the same way), so
-this module projects nothing any more: there is no « entry saved, payment
-failed » state left to show a banner for. The edit form carries the etag of
-the version it shows (``routes/edit_conflict``, D9). Every write goes
-through ``services/comptabilite`` (lot 5a, step 3) — the ONE orchestration
-the connector will share — and « déjà compensée » is a single create, born
-compensée, never create-then-clear.
-
-The natures outside the firm's results
-(``models/admin_ledger.NON_RESULT_KINDS``) ride the same form: the lawyer's
-« Prélèvement » and « Apport », one « Virement interne » whose « Sens »
-names the stored kind (2026-10-07) and whose « Objet », for a sortant,
-marks the advances it moves to trust, the « Remise » and « Remboursement
-de TPS/TVQ » (2026-11-07) and the client's « Avance d'honoraires »
-(2026-11-08). The form hides the dossier of the kinds that never carry
-one from the model's own list (``NO_DOSSIER_KINDS``); a « Remboursement de
-dépense » takes the category and split block of a dépense
-(``CATEGORY_KINDS``). They show as plain text, like every kind. The
-account page (for the calendar year) shows his « Avoir de l'avocat »
-(``owner_equity``) — only over a register read whole; neither the journal
-header nor the PDF journal does (the lawyer's decision, 2026-10-07).
-
-All @login_required, French UI, standard POST+redirect with inline error
-boxes + HTTP 400. The receipt API endpoints exchange small JSON control
-messages only — the bytes go browser→GCS (32 MB platform cap doctrine).
+Firm-side sibling of routes/trust.py: journal with read-time running balances,
+entry create/edit/delete (editable until reconciliation lock), reversals, card
+and inter-account transfers, direct-to-GCS receipts (32 MB platform cap),
+reconciliations, and CSV/PDF exports. All @login_required; French UI.
 """
 
 import json
@@ -116,13 +88,8 @@ logger = logging.getLogger(__name__)
 
 admin_bp = Blueprint("admin_ledger", __name__, url_prefix="/administration")
 
-# The route never derives a direction, and never reads a posted
-# « direction »: the MODEL implies it from the kind (models/admin_ledger
-# ._KIND_DIRECTION, lot 0b). One rule, wherever the call comes from. The
-# form's one « Sens » select (``sens_virement``) belongs to its « Virement
-# interne » choice and names WHICH of the two stored kinds the entry is
-# (virement_interne_sortant / _entrant) — a kind, whose sign the model then
-# derives like any other (``_entry_form_data``).
+# Direction is derived by the model from kind; `sens_virement` selects the stored
+# transfer kind (`virement_interne_sortant` / `_entrant`).
 _SENS_REQUIS = "Indiquez le sens du virement interne : sortant ou entrant."
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -134,16 +101,10 @@ _is_htmx = is_htmx
 _parse_date = parse_date_input
 
 
-# Amount parsing lives in utils.format_fr (None when blank/invalid, never
-# 0 — the trust load-bearing distinction). This module's copy and trust's
-# had silently DRIFTED on narrow-NBSP handling (audit 2026-08-26).
+# Returns None when blank/invalid so missing amounts never coalesce to 0.
 _parse_cents = parse_cents_or_none
 
-# The journal's « Type » filter: EVERY stored kind, grouped by family
-# (``admin_ledger.KIND_FAMILIES``) — both virement codes apart, the card
-# payment and the correction under « Écritures particulières ». Stored
-# codes, never the form's « Virement interne », which the filter's
-# ``VALID_KINDS`` check would drop.
+# Grouped stored kinds for the journal Type filter.
 _KIND_FILTER_GROUPS = al.kinds_by_family(VALID_KINDS)
 
 
@@ -166,9 +127,7 @@ def _labels() -> dict:
         "valid_tx_statuses": VALID_TX_STATUSES,
         "valid_account_types": VALID_ACCOUNT_TYPES,
         "direction_labels_for": direction_labels_for,
-        # MONTRÉAL, not UTC: the model refuses future dates on today_mtl(),
-        # so a UTC « today » would make the form's own default date bounce
-        # every evening after 20:00 (the 2026-08-02 evening-band class).
+        # Rule 5: Montréal today avoids post-20:00 UTC future-date refusals.
         "today": today_mtl().strftime("%Y-%m-%d"),
     }
 
@@ -196,7 +155,6 @@ def _account_header(account: dict) -> dict:
         "in_transit_count": len(in_transit),
         "in_transit_total": sum(int(e.get("amount", 0)) for e in in_transit),
         "last_reconciliation_date": last_date,
-        # Aucune conciliation n'est due après clôture (revue 2026-08-15).
         "reconciliation_overdue": (
             False if account.get("status") == "fermé"
             else al._reconciliation_overdue(
@@ -207,15 +165,7 @@ def _account_header(account: dict) -> dict:
 
 
 def _factures_impayees() -> list[dict]:
-    """The GLOBAL unpaid-invoice list for the encaissement select — an admin
-    recette may pay the invoice of ANY dossier, so no dossier cascade (the
-    invoice determines the dossier, not the reverse). Only what the model's
-    transactional verification will accept: issued statuses, live balance
-    > 0, and no radiation standing (lot 3b — the model refuses it,
-    ``facture_radiee``, until « Annuler la radiation »). Fails OPEN to [] —
-    a picker aid, never the verdict. Each row carries the invoice's client,
-    as the invoice froze it at issuance (``client_name``, "" on an imported
-    one): the pre-fill of an encaissement's counterparty."""
+    """Return unpaid issued invoices (no standing radiation) for picker prefill (fail-open)."""
     from models.invoice import balance_of, list_invoices, standing_write_offs
 
     out = []
@@ -266,11 +216,7 @@ def dossier_search() -> str:
 @admin_bp.route("/counterparty-suggest")
 @login_required
 def counterparty_suggest():
-    """The counterparty field's suggestions for the « Type » chosen — its
-    sources in the declared table (``admin_ledger.ENTRY_TYPES``, lot 6 of
-    2026-11-11), with the dossier and the invoice the form shows. A type the
-    table ignores, or one that suggests nothing, answers an empty list and
-    reads nothing."""
+    """Return counterparty suggestions for the selected kind, dossier, and invoice."""
     kind = request.args.get("kind", "")
     entry_type = al.form_entry_type(kind)
     if entry_type is None or not entry_type.sources:
@@ -354,9 +300,7 @@ def journal():
     if category:
         rows = [r for r in rows if r.get("category") == category]
 
-    # The Solde column renders ONLY for a single account when no content
-    # filter is active — a running balance across accounts (opérations vs
-    # carte de crédit) or over a filtered subset is a false figure.
+    # Show Solde only for a single unfiltered, untruncated account.
     show_solde = (
         not is_all_accounts
         and not (status or kind or category)
@@ -378,11 +322,7 @@ def journal():
             show_solde = False
             opening = None
 
-    # Newest first, one page at a time (the lawyer, 2026-11-10). The period
-    # is read and its running balance computed WHOLE and oldest first, as
-    # before, so every row's « Solde » stays exact; only then is it reversed
-    # and sliced. The exports (journal_export) keep their own oldest-first
-    # read of the whole period, never this page.
+    # Compute running balances chronologically on the full period before reversing/paging.
     rows.reverse()
     rows, pagination = paginate(rows, request.args.get("page", 1, type=int))
     pagination["url"] = url_for("admin_ledger.journal")
@@ -414,30 +354,8 @@ def journal():
 
 
 def _entry_form_data() -> dict:
-    """The entry form, as the data the service receives.
-
-    « Virement interne » + its « Sens » select (``sens_virement``) become the
-    stored kind (``INTERNAL_TRANSFER_KIND_BY_SENS``). A missing or unknown
-    sens leaves the form's own value (``INTERNAL_TRANSFER_FORM_KIND``), which
-    no model call ever receives: both routes refuse it first (``_SENS_REQUIS``).
-
-    The natures outside the results carry no category, no split, no
-    invoice — and those of ``NO_DOSSIER_KINDS`` (the lawyer's own money, a
-    TPS/TVQ remittance or refund) no dossier. Their fields stay hidden (and
-    disabled) in the form, but a stale value the browser still posts (no
-    Alpine, a dossier picked before the Type changed) is NEUTRALIZED here,
-    its key KEPT: the model judges only what a write carries and reads these
-    empties as absent, while a present empty ``dossier_id`` is what clears a
-    dossier left on an entry that becomes one of them (``dossier_interdit``
-    otherwise).
-
-    The supplier's invoice number is DROPPED instead, by presence: sent only
-    for a kind of ``SUPPLIER_REF_KINDS`` and only when the field was posted.
-    A create of any other kind then stores none (a stale number the field
-    still held never lands on a prélèvement), and an edit keeps the stored
-    one whatever the kind becomes — the model merges by presence, and a
-    present empty value would ERASE it. Not a rule of the model: the
-    connector's edit and every reversal carry the number on any kind."""
+    """Extract entry fields, clearing non-applicable dossier/category keys and
+    passing `supplier_invoice_ref` by presence only for `SUPPLIER_REF_KINDS`."""
     f = request.form
     kind = f.get("kind", "").strip()
     if kind == al.INTERNAL_TRANSFER_FORM_KIND:
@@ -468,16 +386,12 @@ def _entry_form_data() -> dict:
         if kind in al.NO_DOSSIER_KINDS:
             data["dossier_id"] = None
     if kind != al.TRANSFER_PURPOSE_KIND:
-        # Only a virement interne sortant carries a purpose; the select is
-        # disabled for every other kind, and a stale one is neutralized.
         data["transfer_purpose"] = ""
     return data
 
 
 def _refuse_sens_requis(account_id: str, tx_id: str = "") -> list[str]:
-    """« Virement interne » posted without a valid sens: nothing is written.
-    The typed refusal line the model's own refusals use (OBSERVABILITY.md),
-    ids and the machine reason only."""
+    """Log and refuse an internal transfer posted without a valid sens."""
     log_admin_ledger_event(
         "admin_transaction_refused", "refused",
         transaction_id=tx_id or None,
@@ -488,15 +402,7 @@ def _refuse_sens_requis(account_id: str, tx_id: str = "") -> list[str]:
 
 
 def _kind_choices(mode: str, stored_kind: str) -> tuple[list, list]:
-    """The form's « Type » and « Sens » options, ``[(value, label)]`` —
-    derived from the model's vocabulary, never restated here.
-
-    A create offers ``FORM_KINDS`` and both sens. An edit offers the stored
-    kind and the passages ``KIND_MOVES`` permits from it (the model refuses
-    any other, ``changement_de_sens``) in the form's values — the two
-    virement codes are ONE « Virement interne » — and, for the virement,
-    only the sens those passages keep: the bank movement's direction is a
-    fact, only its nature changes."""
+    """Return valid `(value, label)` kind and sens choices from model transitions."""
     sens_order = list(al.INTERNAL_TRANSFER_KIND_BY_SENS)
     if mode == "edit":
         kinds: list[str] = []
@@ -520,14 +426,7 @@ def _kind_choices(mode: str, stored_kind: str) -> tuple[list, list]:
 
 
 def _counterparty_profiles(prefill_on: bool) -> dict:
-    """The counterparty field of each « Type » the form offers, keyed by
-    FORM value (« Virement interne » included): its label, its example and
-    what a NEW entry's field starts with (``admin_ledger.ENTRY_TYPES``, the
-    lawyer's decisions of 2026-11-11) — the pre-fill RESOLVED here, never
-    its code: the lawyer's name as the firm profile spells it, the first
-    tax authority. An encaissement's is the chosen invoice's client, read in
-    the page (``from_invoice``). The profile is read only when the pre-fill
-    applies: an edit costs no read of it."""
+    """Return counterparty labels, placeholders, and create-mode prefills per form kind."""
     values: dict = {}
     if prefill_on:
         values = {cp.PREFILL_TAX_AUTHORITY: cp.TAX_AUTHORITIES[0],
@@ -548,44 +447,25 @@ def _counterparty_profiles(prefill_on: bool) -> dict:
 def _form_context(entry, errors: list[str], mode: str = "create",
                   conflict=None, *, stored_kind: str = "",
                   account_id: Optional[str] = None) -> dict:
-    """The entry form's context. *entry* is what the form shows — the stored
-    entry, or what a refused POST sent; *stored_kind* (an edit) is the kind
-    on file, which alone decides the passages offered (default: the entry's
-    own kind).
-
-    A NEW entry's counterparty starts with its type's pre-fill (decision D6
-    of 2026-11-11): only in create mode with no errors and no counterparty
-    in *entry* — never on an edit, never on a refused POST shown again, and
-    never over a name the page arrives with. A create render given an
-    *entry* (a pre-filled link) keeps every key of it: they reach the
-    template untouched."""
+    """Build entry form context; apply counterparty prefill only on clean creates."""
     dossier = None
     if entry and entry.get("dossier_id"):
         dossier = get_dossier(entry["dossier_id"])
     if mode == "edit" and not stored_kind:
         stored_kind = (entry or {}).get("kind") or ""
     kind_choices, sens_choices = _kind_choices(mode, stored_kind)
-    # The stored code → the form's « Type » value and « Sens », for the edit
-    # and for the re-render of a refused POST (« virement_interne » with no
-    # sens comes back as itself, its sens blank).
     kind_value, sens_value = al.form_kind((entry or {}).get("kind") or "")
     if kind_value not in {value for value, _label in kind_choices}:
-        # An empty or forged kind (a hand-made POST) never reaches the
-        # select: the kind on file for an edit, the first choice otherwise.
         kind_value, sens_value = (al.form_kind(stored_kind) if mode == "edit"
                                   else (kind_choices[0][0], ""))
     sens_values = [value for value, _label in sens_choices]
     if sens_value not in sens_values:
         sens_value = ""
     if not sens_value and len(sens_values) == 1:
-        # The one sens a passage keeps is a fact, not a choice.
         sens_value = sens_values[0]
     prefill_on = (mode == "create" and not errors
                   and not str((entry or {}).get("counterparty") or "").strip())
     profiles = _counterparty_profiles(prefill_on)
-    # The « Type » menu's groups (``KIND_FAMILIES``), in the order of the
-    # flat choices — which stay the source of the default and of the check
-    # above.
     choice_labels = dict(kind_choices)
     kind_groups = [(family, [(value, choice_labels[value]) for value in values])
                    for family, values in al.kinds_by_family(list(choice_labels))]
@@ -597,8 +477,7 @@ def _form_context(entry, errors: list[str], mode: str = "create",
     elif account_id and any(a["id"] == account_id for a in active_accounts):
         selected_account_id = account_id
     else:
-        # 1h-i: default to the first active « opérations » account rather than
-        # alphabetical accounts[0] (often a corporate credit card).
+        # Default to first active « opérations » account rather than a credit card.
         selected_account_id = next(
             (a["id"] for a in active_accounts if a.get("account_type") == "opérations"),
             active_accounts[0]["id"] if active_accounts else "",
@@ -621,27 +500,17 @@ def _form_context(entry, errors: list[str], mode: str = "create",
         kind_choices=kind_choices, kind_groups=kind_groups,
         sens_choices=sens_choices,
         form_kind_value=kind_value, form_sens_value=sens_value,
-        # The counterparty field: the page's JSON data block (every type's
-        # label, example and pre-fill) and the initial type's label and
-        # example, rendered by the server for the first paint and without
-        # Alpine.
         entry_types={"prefill_on": prefill_on, "kinds": profiles,
                      "payee_label_fallback": al.PAYEE_LABEL_FALLBACK},
         counterparty_label=initial.get("payee_label") or al.PAYEE_LABEL_FALLBACK,
         counterparty_placeholder=initial.get("placeholder", ""),
-        # The kinds that carry the supplier's invoice number.
         supplier_ref_kinds=list(al.SUPPLIER_REF_KINDS),
-        # « Que fait chaque type ? » (lot 7).
         types_url=types_ecritures_url(),
-        # The kinds whose dossier block the form hides, those its TPS/TVQ
-        # and advance help lines follow, and those that carry a category
-        # and a split — the model's lists, never restated in the template.
         no_dossier_kinds=list(al.NO_DOSSIER_KINDS),
         sales_tax_kinds=list(al.SALES_TAX_KINDS),
         advance_kinds=list(al.ADVANCE_KINDS),
         category_kinds=list(al.CATEGORY_KINDS),
         refund_kinds=list(al.REFUND_KINDS),
-        # A virement interne sortant's purpose (« avances » or none).
         transfer_purpose_choices=[(p, al.TRANSFER_PURPOSE_LABELS[p])
                                   for p in ("",) + al.TRANSFER_PURPOSES],
         form_transfer_purpose=(entry or {}).get("transfer_purpose") or "",
@@ -687,11 +556,7 @@ def entry_create():
             "administration/form.html",
             **_form_context(data, _refuse_sens_requis(data["account_id"])),
         ), 400
-    # « Déjà compensée » — born compensée at the entry's own date, in the
-    # SAME commit (lot 5a): the old create-then-clear could half-fail and
-    # leave the entry « en circulation » under a banner. An encaissement's
-    # payment is written on its invoice in that commit too, or the whole
-    # entry is refused.
+    # Atomic commit: cleared state and invoice payment succeed or fail together.
     cleared_date = data.get("date") if request.form.get("deja_compensee") == "1" else None
     report = comptabilite.enregistrer_ecriture_administration(
         data, cleared_date=cleared_date,
@@ -749,15 +614,9 @@ def entry_detail(tx_id: str):
     lock_reason = al._entry_lock_reason(
         entry, al.get_lock_floor(entry.get("account_id", ""))
     )
-    # The copy of the receipt in the dossier (« Mandat › Déboursés »): read
-    # for DISPLAY, failing open to None — then the card claims nothing and
-    # offers nothing. The button's document id is minted HERE, so a double
-    # submission of one page lands on ONE document.
+    # Mint copy document_id once per render so double-submits remain idempotent.
     admissible = pieces_justificatives.admissible(entry)
     copies = pieces_justificatives.etat_des_copies(entry)
-    # A dossier the store SAYS is gone: the button could only be refused, so
-    # the card says why instead. Read only when the button would be offered,
-    # and fail-open (an unreadable dossier keeps today's button).
     dossier_introuvable = bool(
         admissible and copies is not None and not copies["courante"]
         and pieces_justificatives.dossier_introuvable(entry)
@@ -766,16 +625,12 @@ def entry_detail(tx_id: str):
         "administration/detail.html", entry=entry, account=account,
         reversal=reversal, reverses=reverses, other_leg=other_leg,
         invoice=invoice, lock_reason=lock_reason,
-        # The counterparty's label and the split, by the kind the entry
-        # counts as — a correction, its original's (the fail-open read
-        # above when the entry carries no ``reverses_kind``).
         payee_label=al.payee_label_of(entry, reverses),
         show_split=al.shows_split(entry, reverses),
         avertissement=request.args.get("avertissement", ""),
         copie_admissible=admissible, copies=copies,
         copie_dossier_introuvable=dossier_introuvable,
         copie_document_id=str(uuid.uuid4()),
-        # The upload's formats and cap, from the model's one mapping.
         receipt_accept=RECEIPT_ACCEPT, receipt_hint=RECEIPT_HINT_FR,
         **_labels(),
     )
@@ -792,22 +647,16 @@ def entry_edit(tx_id: str):
     )
     if request.method == "GET":
         if lock_reason:
-            # The lock is re-verified inside the model transaction; here it
-            # just spares a dead-end form.
             return redirect(url_for("admin_ledger.entry_detail", tx_id=tx_id))
         return render_template(
             "administration/form.html", **_form_context(entry, [], mode="edit"),
         )
-    # D9 (lot 5a): the version the form was rendered from. None for a page
-    # opened before the field existed — the model then checks nothing, as
-    # before; a malformed value is a French 400 and nothing runs.
+    # Concurrency etag check (Rule 7).
     expected = edit_conflict.submitted_etag()
     data = _entry_form_data()
     data.pop("account_id", None)  # immutable on edit
     data.pop("invoice_id", None)  # linkage is create-only
     if data["kind"] == al.INTERNAL_TRANSFER_FORM_KIND:
-        # Nothing reaches the model; the refusal below re-renders with the
-        # SUBMITTED etag, like any validation error.
         errors = _refuse_sens_requis(entry.get("account_id") or "", tx_id)
     else:
         errors = comptabilite.modifier_ecriture_administration(
@@ -821,38 +670,24 @@ def entry_edit(tx_id: str):
     if stale:
         current = al.get_transaction(tx_id)
         if current is not None and _lock_reason_now(current):
-            # Changed since the form opened AND now locked — typically
-            # cleared or reconciled meanwhile (by Claude, a second tab, a
-            # reconciliation). An edit form for an entry that can no longer
-            # be edited would be a dead end: the detail page says why.
             return redirect(url_for("admin_ledger.entry_detail", tx_id=tx_id,
                                     avertissement="verrouillee"))
     errors, conflict, etag = edit_conflict.resolve_refusal(
         errors, submitted=expected, reread=lambda: current,
         compare_url=url_for("admin_ledger.entry_detail", tx_id=tx_id),
     )
-    # A stale save re-renders over the version stored NOW (with its etag —
-    # the next save is a deliberate overwrite, made after reading the
-    # banner); a validation error over the POST-time read, carrying the
-    # SUBMITTED etag, so the original version keeps protecting the retry.
+    # Stale conflict re-renders current version; validation error keeps submitted etag.
     base = current if (conflict and current) else entry
     merged = {**base, **{k: v for k, v in data.items() if v is not None}}
     merged["etag"] = etag
-    # The passages offered follow the kind ON FILE (the next save is judged
-    # against it), the selection what was submitted.
     context = _form_context(merged, errors, mode="edit", conflict=conflict,
                             stored_kind=base.get("kind") or "")
-    # A stale re-render answers 200 like every edit form's (plan rule 11);
-    # a validation refusal keeps this module's 400.
     return render_template("administration/form.html", **context), (
         200 if conflict else 400)
 
 
 def _lock_reason_now(entry: dict):
-    """The entry's lock reason as stored NOW. An unreadable lock floor
-    degrades to the structural clauses alone (compensée, reversal member,
-    linkage) — the model re-checks the floor inside its transaction on the
-    next save anyway."""
+    """Return current lock reason, degrading to structural checks if lock floor fails."""
     try:
         floor = al.get_lock_floor(entry.get("account_id", ""))
     except Exception:
@@ -864,17 +699,7 @@ def _lock_reason_now(entry: dict):
 @admin_bp.route("/<tx_id>/supprimer", methods=["POST"])
 @login_required
 def entry_delete(tx_id: str):
-    """Delete an unlocked entry (a card payment: both legs).
-
-    A refusal lands back on the entry with the closed code
-    ``avertissement=suppression`` (the refusals lot, 2026-11-06), whose
-    banner the page words from the entry as it reads it NOW — locked since
-    the page was shown (the connector clears entries), or still there after
-    a failure: it used to reload the page without a word. The entry is
-    read STRICTLY first: a read that fails refuses — nothing attempted,
-    logged with the ids only — where the fail-open read answered a 404
-    page; an entry the store says is gone goes to the journal, quietly (the
-    intent is fulfilled)."""
+    """Delete an unlocked entry (or both legs of a card payment) after strict read."""
     try:
         entry = al.get_transaction_strict(tx_id)
     except Exception as exc:
@@ -896,10 +721,7 @@ def entry_delete(tx_id: str):
         return redirect_after_post(url_for(
             "admin_ledger.entry_detail", tx_id=tx_id,
             avertissement="suppression"))
-    # House deletions registry — write side lives in the routes, AFTER the
-    # committed delete (the audit_event doctrine). EVERY deleted row gets a
-    # trail entry (a card payment removes two). The receipt blob, if any,
-    # is deliberately kept: a supporting document outlives its entry.
+    # Append-only deletion trail (both legs for card payments); receipt blob kept.
     for doc in deleted:
         record_deletion(
             "admin_transaction", doc.get("id", ""),
@@ -918,11 +740,7 @@ def entry_delete(tx_id: str):
 @admin_bp.route("/ventilation")
 @login_required
 def ventilation():
-    """« Ventiler depuis le montant » — the ONE Python implementation of the
-    gross split re-renders the three fields prefilled (no JS re-derivation
-    of the rounding). The fields stay editable: real receipts carry tips,
-    exempt items and partial TPS."""
-    # hx-include="#montant-input" serializes the field by its NAME (amount).
+    """Compute net/TPS/TVQ split from gross amount without JS rounding drift."""
     montant = _parse_cents(request.args.get("amount", ""))
     if montant is None or montant <= 0:
         net, tps, tvq = None, None, None
@@ -940,16 +758,12 @@ def ventilation():
 @admin_bp.route("/<tx_id>/compenser", methods=["POST"])
 @login_required
 def entry_clear(tx_id: str):
-    # Default = MONTRÉAL midnight — datetime.now(utc) is already tomorrow
-    # every evening after 20:00 and the model's future check would refuse it.
+    # Rule 5: Montréal today avoids post-20:00 UTC future-date refusal.
     d = today_mtl()
     cleared_date = _parse_date(request.form.get("cleared_date", "")) or datetime(
         d.year, d.month, d.day, tzinfo=timezone.utc
     )
-    # D9 (lot 5b review): the version the detail page showed. A clearing
-    # says « this amount, at this date, is on my statement » — and the
-    # connector can correct an entry until it is cleared. None for a page
-    # rendered before the field: nothing is checked, as before.
+    # Concurrency etag check (Rule 7).
     expected = edit_conflict.submitted_etag()
     report = comptabilite.compenser_administration(
         [tx_id], cleared_date,
@@ -985,18 +799,13 @@ def entry_reverse(tx_id: str):
         return render_template("errors/404.html"), 404
     reason = request.form.get("reason", "").strip()
     reversal_date = _parse_date(request.form.get("reversal_date", ""))
-    # D9 (lot 5b review): the version the confirmation page described — its
-    # text (both entries annulée, or a reversal en circulation) follows the
-    # stored status, which the connector's clearing can move. None for a
-    # page rendered before the field: nothing is checked, as before.
+    # Concurrency etag check (Rule 7).
     expected = edit_conflict.submitted_etag()
     report = comptabilite.contrepasser_ecriture_administration(
         tx_id, reason, reversal_date=reversal_date, expected_etag=expected,
     )
     if report["errors"]:
         if report.get("stale"):
-            # Re-rendered over the entry as it is NOW, with its etag — 200,
-            # like every stale re-render (routes/edit_conflict).
             current = al.get_transaction(tx_id) or original
             return render_template(
                 "administration/reverse_confirm.html", entry=current,
@@ -1006,8 +815,6 @@ def entry_reverse(tx_id: str):
             "administration/reverse_confirm.html", entry=original,
             errors=report["errors"], reason=reason, **_labels(),
         ), 400
-    # An encaissement's payment was reduced on its invoice in the reversal's
-    # own commit (lot 5a) — or the reversal was refused with it.
     return redirect(url_for("admin_ledger.entry_detail", tx_id=report["reversal"]["id"]))
 
 
@@ -1122,10 +929,7 @@ def advance_transfer():
 @admin_bp.route("/api/televersement", methods=["POST"])
 @login_required
 def api_televersement():
-    """Open a resumable GCS session for a receipt — the routes/documents.py
-    twin, on the RECEIPT whitelist (``models/admin_ledger.RECEIPT_MIME_TYPES``:
-    PDF, JPG, PNG, TIFF, EML or MSG, ≤ ``MAX_RECEIPT_SIZE``). The type is only
-    PROPOSED here, by the name: ``api_recu`` decides it on the bytes."""
+    """Open a resumable GCS session for a receipt (MIME/bytes verified on finalize)."""
     donnees = request.get_json(silent=True) or {}
     nom = str(donnees.get("name") or "")
     try:
@@ -1146,9 +950,7 @@ def api_televersement():
     printable = "".join(ch for ch in nom if ch.isprintable())
     safe = secure_filename(printable) or "recu"
     objet = f"staging/{user_id}/{uuid.uuid4()}/{safe}"
-    # Session CORS origin = the PAGE's origin. TLS terminates upstream of
-    # gunicorn and there is no ProxyFix — request.scheme would read « http »
-    # and the browser would refuse the PUT; https is FORCED in production.
+    # Upstream TLS terminates before gunicorn without ProxyFix; force https in prod.
     scheme = "https" if Config.ENV == "production" else (request.scheme or "http")
     try:
         blob = storage.bucket().blob(objet)
@@ -1260,10 +1062,7 @@ def _maybe_verser_recu_au_dossier(
 @admin_bp.route("/<tx_id>/api/recu", methods=["POST"])
 @login_required
 def api_recu(tx_id: str):
-    """Finalize a receipt: sniff a 512-byte probe of the staging object,
-    rewrite it (GCS-side) to the transaction's firm-level path, attach the
-    metadata, and CONSUME the staging blob in both outcomes. Replacing a
-    receipt deletes the previous blob (NotFound tolerated)."""
+    """Verify staged receipt bytes, copy to permanent storage, and consume staging."""
     donnees = request.get_json(silent=True) or {}
     objet = str(donnees.get("objet") or "")
     nom = str(donnees.get("name") or "").strip() or "recu"
@@ -1280,10 +1079,7 @@ def api_recu(tx_id: str):
         return jsonify({"erreur": "Écriture introuvable."}), 404
 
     safe = secure_filename("".join(ch for ch in nom if ch.isprintable())) or "recu"
-    # Under the staging upload's own uuid (2026-11-10): a web upload never
-    # lands on another receipt's object — not one the connector replaced and
-    # KEPT (models/admin_ledger.attach_uploaded_receipt), not an earlier web
-    # one of the same name.
+    # Key by staging UUID so uploads never overwrite prior or connector receipts.
     dest_path = f"users/{user_id}/administration/{tx_id}/{seg_uuid}/{safe}"
     updated, err_msg, status_code = _copy_and_attach_staged_receipt(
         tx_id, objet, nom, dest_path, user_id,
@@ -1299,10 +1095,7 @@ def api_recu(tx_id: str):
     return jsonify({"ok": True, "suivant": suivant})
 
 
-# The CLOSED ?avertissement= codes of a copy that could not be filed. The two
-# LASTING refusals get their own banner — « réessayez » cannot help when the
-# entry's dossier is gone, nor when the receipt changed under the call (the
-# page is stale); every other refusal reads as the generic « versement ».
+# Closed ?avertissement= codes for receipt-to-dossier copy failures.
 _VERSEMENT_CODES = {
     pieces_justificatives.REASON_DOSSIER_INTROUVABLE:
         "versement_dossier_introuvable",
@@ -1311,15 +1104,12 @@ _VERSEMENT_CODES = {
 
 
 def _versement_code(versement: "pieces_justificatives.Versement | None") -> str:
-    """The closed banner code of a copy that was NOT filed (*versement* is
-    ``None`` when the service raised)."""
+    """Return closed banner code for an incomplete receipt copy."""
     if versement is None:
         return "versement"
     if versement.code == pieces_justificatives.INADMISSIBLE:
         return "versement_inadmissible"
     if versement.code == pieces_justificatives.INCERTAINE:
-        # Not a refusal: the copy MAY be filed — never the generic
-        # « Réessayez », its banner says to look first.
         return "versement_incertain"
     return _VERSEMENT_CODES.get(versement.reason, "versement")
 
@@ -1327,12 +1117,7 @@ def _versement_code(versement: "pieces_justificatives.Versement | None") -> str:
 @admin_bp.route("/<tx_id>/recu/verser", methods=["POST"])
 @login_required
 def recu_verser(tx_id: str):
-    """« Verser une copie au dossier » — file a COPY of the entry's pièce
-    justificative in its dossier's « Mandat › Déboursés » folder
-    (``services/pieces_justificatives``). The document id comes from the
-    page (minted at render), so a double submission lands on ONE document;
-    every outcome returns to the entry page, a refusal under a CLOSED
-    ``?avertissement=`` code — the card itself says what was filed."""
+    """Copy entry receipt into its dossier's Mandat › Déboursés folder."""
     entry = al.get_transaction(tx_id)
     if not entry:
         return render_template("errors/404.html"), 404
@@ -1425,11 +1210,7 @@ def account_new():
 
 
 def _avoir_annee_civile(account_id: str) -> dict:
-    """The account's « Avoir de l'avocat » for the calendar year to date —
-    Jan 1 to today, on Montréal's calendar (``today_mtl``). Three outcomes,
-    never confused: ``avoir`` (a complete read), ``avoir_indisponible`` (the
-    read failed — shown as such, never as zero) and neither (a truncated
-    read: a partial figure is not shown)."""
+    """Compute year-to-date Montréal owner equity; omit on truncated reads."""
     today = today_mtl()
     jan1 = datetime(today.year, 1, 1, tzinfo=timezone.utc)
     end = datetime(today.year, today.month, today.day, tzinfo=timezone.utc)
@@ -1485,9 +1266,6 @@ def account_edit(account_id: str):
 @admin_bp.route("/conciliations/")
 @login_required
 def reconciliations_list():
-    # « Relevés manquants » (2026-11-10): the catch-up of the statements a
-    # completed reconciliation lacks — counted and filtered over the WHOLE
-    # list this page reads (no cap), by the model's one predicate.
     recs = al.list_reconciliations()
     releve = releve_routes.list_filter()
     return render_template(
@@ -1495,7 +1273,7 @@ def reconciliations_list():
         reconciliations=([r for r in recs if rc.statement_missing(r)]
                          if releve == "manquant" else recs),
         accounts={a["id"]: a for a in al.list_accounts()}, **_labels(),
-        # A closed code (this module's convention): reconciliation_abandon's.
+        # Closed code from reconciliation_abandon.
         avertissement=request.args.get("avertissement", ""),
         releve_filtre=releve, releves_manquants=releve_routes.missing_count(recs),
         releve_manquant=rc.statement_missing,
@@ -1507,9 +1285,6 @@ def reconciliations_list():
 def reconciliation_new():
     accounts = al.list_accounts(status="actif")
     if request.method == "GET":
-        # « Concilier CE compte » depuis le hub / le détail : présélection
-        # par query string. Un id inconnu est inoffensif (aucune option ne
-        # correspond) ; create_reconciliation reste le garde au POST.
         prefill = {"account_id": request.args.get("account_id", "")}
         return render_template("administration/reconciliation_form.html",
                                accounts=accounts, errors=[], form=prefill, **_labels())
@@ -1532,10 +1307,7 @@ def reconciliation_new():
 
 
 def _worksheet_context(rec: dict) -> dict:
-    """One seam for the GET render and the 400 re-renders (the trust rule:
-    the displayed numbers can never drift from the completion gate). The
-    statement figure crosses into LEDGER SIGN here — a card statement
-    states the solde dû."""
+    """Build reconciliation worksheet context using model's as-of calculation."""
     account = al.get_account(rec["account_id"])
     return {
         "rec": rec,
@@ -1580,12 +1352,7 @@ def reconciliation_complete(rec_id: str):
 @admin_bp.route("/conciliations/<rec_id>/abandonner", methods=["POST"])
 @login_required
 def reconciliation_abandon(rec_id: str):
-    """Abandon a draft reconciliation. A refusal re-renders its worksheet,
-    the reason in the form; a worksheet that cannot be re-read lands on the
-    list, which SAYS the abandon was not confirmed (the refusals lot,
-    2026-11-06 — it used to land there without a word, like an abandon) —
-    unless the model found the reconciliation gone: the list, quietly.
-    Both landings answer through ``redirect_after_post`` (Rule 8)."""
+    """Abandon a draft reconciliation; redirect refusals/deletes via Rule 8."""
     ok, errors = al.delete_reconciliation(rec_id)
     if errors:
         current = al.get_reconciliation(rec_id)
@@ -1602,10 +1369,7 @@ def reconciliation_abandon(rec_id: str):
 
 
 
-# ── The bank statement a reconciliation rests on (2026-11-10) ──────────────
-# Four twin URLs, one-line calls into routes/_releve_conciliation — every
-# rule is models/releve_conciliation's (art. 32: required to complete,
-# frozen once completed).
+# ── Bank statement uploads ─────────────────────────────────────────────────
 
 
 @admin_bp.route("/conciliations/<rec_id>/releve/televersement", methods=["POST"])
@@ -1637,9 +1401,6 @@ def reconciliation_statement_consult(rec_id: str):
 _CSV_COLUMNS = [
     ("date", "Date"),
     ("counterparty", "Fournisseur / Source"),
-    # The entry's kind (KIND_LABELS): a prélèvement, an apport or a
-    # virement interne carries no category, and a book of account must
-    # still say what each line is.
     ("nature", "Nature"),
     ("categorie", "Catégorie"),
     ("supplier_invoice_ref", "N° facture fournisseur"),
@@ -1658,17 +1419,7 @@ _CENTS_KEYS = ["net", "tps", "tvq", "recette", "debours", "solde"]
 
 
 def _ventilation_signed(tx: dict) -> tuple:
-    """``(net, tps, tvq)`` SIGNED for display and totals, or three Nones.
-
-    A dépense (and a déboursé correction) shows its ventilation positive; a
-    RECETTE correction — the reversal of a dépense, which carries the
-    original's ventilation copied — shows it NEGATIVE, so the tax columns
-    and the period's Σ TPS/Σ TVQ NET a reversed expense to zero. Without
-    the sign, the CTI/RTI figure a book of account feeds to the tax return
-    claims credits for reversed purchases. A supplier's refund (a recette,
-    2026-11-08) shows its ventilation NEGATIVE too: it gives back the
-    CTI/RTI its expense claimed. Rows with no ventilation (other recettes,
-    card payments, exempt/unventilated) show blanks."""
+    """Return signed `(net, tps, tvq)` cents (negative on reversals/refunds) or Nones."""
     if tx.get("kind") not in al.CATEGORY_KINDS + (al.REVERSAL_KIND,):
         return None, None, None
     n, g, q = (
@@ -1682,11 +1433,7 @@ def _ventilation_signed(tx: dict) -> tuple:
 
 
 def _export_rows(txs: list[dict], soldes, *, include_account: bool = False) -> list[dict]:
-    """Project entries for the CSV. ``soldes`` is the running-balance list
-    (aligned with txs) or None — a filtered or combined export leaves the
-    Solde column BLANK rather than printing a false running figure. « * »
-    flags an en_circulation row on the date, the trust convention.
-    Ventilation via :func:`_ventilation_signed` (a reversed dépense NETS)."""
+    """Project entries for CSV export; leave `solde` blank when filtered or truncated."""
     out = []
     for i, tx in enumerate(txs):
         d = al._as_utc(tx.get("date"))
@@ -1731,7 +1478,7 @@ def _journal_period_label(date_from, date_to) -> str:
 
 
 def _account_line(account: dict) -> str:
-    """Name — institution — ••••1234 (the trust redaction discipline)."""
+    """Format masked account header line (name — institution — ••••last4)."""
     parts = [account.get("name", "") or "Compte d'administration"]
     if account.get("institution"):
         parts.append(account["institution"])
@@ -1827,9 +1574,7 @@ def journal_export(fmt: str):
 
     export_rows = _export_rows(rows, soldes, include_account=is_all_accounts)
     if truncated:
-        # The screen banners and the PDF prints its avertissement — the CSV
-        # must carry its own marker, or an incomplete export is
-        # indistinguishable from a complete one.
+        # Flag truncated CSV exports explicitly.
         export_rows.append({
             "date": "AVERTISSEMENT",
             "counterparty": (
@@ -1851,11 +1596,7 @@ def journal_export(fmt: str):
 
 def _journal_pdf(account: Optional[dict], account_id: str, date_from, date_to,
                  *, accounts: Optional[list[dict]] = None):
-    """The legal-landscape journal. Like the trust register it deliberately
-    IGNORES the content filters (a book of account is complete — only a
-    complete one lets « report + Σ recettes − Σ déboursés = solde de
-    clôture » verify) and honours the period. Degrades with a printed
-    notice rather than a generic error page."""
+    """Render legal-landscape PDF journal (ignores content filters; degrades with notice)."""
     from utils.admin_journal_pdf import build_admin_journal_pdf
 
     is_all_accounts = account is None
@@ -1948,9 +1689,7 @@ def _journal_pdf(account: Optional[dict], account_id: str, date_from, date_to,
         rows.append({
             "date": d.strftime("%Y-%m-%d") if isinstance(d, datetime) else "",
             "counterparty": objet,
-            # The sheet has no « Type » column (COLUMNS is pinned): a row
-            # with no category — a recette, a card payment, a prélèvement,
-            # an apport, a virement interne — says its nature there.
+            # Sheet lacks a Type column; non-expense rows carry kind here.
             "categorie": cat_label,
             "facture": tx.get("supplier_invoice_ref", "") or tx.get("invoice_number", ""),
             "net": net,
@@ -1962,10 +1701,7 @@ def _journal_pdf(account: Optional[dict], account_id: str, date_from, date_to,
             "en_circulation": tx.get("status") == "en_circulation",
         })
 
-    # The closing tax block — the CTI/RTI payoff. _ventilation_signed makes
-    # a reversal's ventilation NEGATIVE, so a dépense contre-passée nets to
-    # zero here (and in the printed columns) instead of over-claiming input
-    # tax credits on a purchase that was reversed.
+    # Signed ventilation nets reversals/refunds out of CTI/RTI totals.
     tps_total = sum(r["tps"] or 0 for r in rows)
     tvq_total = sum(r["tvq"] or 0 for r in rows)
 

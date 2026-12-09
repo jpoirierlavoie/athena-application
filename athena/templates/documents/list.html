@@ -17,19 +17,7 @@
   {% with onglet = 'documents' %}{% include "bibliotheque/_onglets.html" %}{% endwith %}
 
   {# ── Filters ──────────────────────────────────────────────── #}
-  {# Filter row.
-
-     Mobile-first sizing: every child has `min-w-0` so it can shrink inside the
-     flex container, and the selects carry `max-w-full` to cap at the parent's
-     width. Without these, the dossier <select> sizes itself to its widest
-     `<option>` ("file_number — full dossier title"), which routinely exceeds
-     the viewport width on a phone and pushes the row past the right edge.
-     `flex-wrap` lets each control wrap to its own row when there isn't enough
-     space; on tablet+ they sit side-by-side.
-
-     The search input drops the previous `min-w-[200px]` (which fought against
-     shrinking) for `min-w-0`, and keeps `flex-1` so it grows to fill leftover
-     space when there's room. #}
+  {# min-w-0 + max-w-full prevent wide dossier <option> titles from overflowing 375 px viewports. #}
   <div id="filters" class="flex flex-wrap gap-3 mb-6">
     <input type="search"
            name="q"
@@ -52,8 +40,7 @@
             class="min-w-0 max-w-full truncate px-3 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
       <option value="">Tous les dossiers</option>
       {% if dossiers is none %}
-      {# La lecture des dossiers a échoué : le dire, et garder le dossier
-         choisi pour que les autres filtres le conservent. #}
+      {# Lecture des dossiers en échec : conserver le dossier choisi pour les autres filtres. #}
       <option value="" disabled>Liste des dossiers indisponible</option>
       {% if dossier_id %}
       <option value="{{ dossier_id }}" selected>Dossier sélectionné</option>

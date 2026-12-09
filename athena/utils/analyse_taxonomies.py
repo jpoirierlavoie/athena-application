@@ -1,35 +1,16 @@
-"""Taxonomies de l'analyse documentaire (pures) — annexes A, B et D.
+"""Taxonomies de l'analyse documentaire (pures — ``typing`` + ``functools`` seul).
 
-Le modèle OBSERVE, le code QUALIFIE. Ce module porte les tables ; les
-jugements qu'on en tire vivent dans ``utils/analyse_protection.py``.
+Le modèle observe ; le code qualifie (règles dans ``utils/analyse_protection.py``).
+Ne jamais importer ``models`` ici (construction Firestore à l'import) ; les
+valeurs partagées (``nature``, juridictions) sont épinglées par test.
 
-PUR : ``typing`` + ``functools`` seulement, comme ``utils/taxonomie.py`` et
-``utils/phases.py``. **Ne jamais importer ``models``** — ``models/__init__``
-construit le client Firestore à l'import, et ce module doit rester
-importable par les schémas MCP, les gabarits et la suite de tests sans
-Firestore. Les valeurs qui doivent s'accorder avec un modèle (les
-``nature``, les codes de juridiction) sont recopiées ici et **épinglées par
-test** contre leur source — le précédent ``mcp.tools._DOCUMENT_CATEGORIES``.
-
-**Le contenu juridique de ce module ne change que sur un spec approuvé —
-jamais une ligne à la main**, et chaque échéance affichée reste indicative.
-
-Discipline de casse, arrêtée le 2026-08-26 :
-
-* ``nature`` suit ``models.document.VALID_CATEGORIES`` et porte donc ses
-  ACCENTS (``procédure``, ``pièce``, ``procès_verbal_signification``) — le
-  vocabulaire français d'un champ Firestore, jamais exposé en DAV.
-* **Tout code que ce module FRAPPE est ASCII SCREAMING_SNAKE**
-  (``PROC_DEM_INTRO``, ``JUDICIAIRE``, ``SECRET_PROFESSIONNEL``) : ce sont
-  des membres d'``enum`` JSON sous ``strict``, ils sont journalisables, et
-  le code s'appuie sur leurs préfixes.
-* Tout ``libelle`` est du français accentué.
-
-⚠ **Préfixes stricts, à l'intérieur même de l'annexe A** : ``PV_AUDIENCE``
-est un préfixe de ``PV_AUDIENCE_JUGEMENT``, et ``PV_SIGNIFICATION`` de
-``PV_SIGNIFICATION_DESIGNEE``. Accès par dict / égalité stricte SEULEMENT,
-jamais ``startswith`` (le piège ``conférence`` / ``conférence_de_gestion``
-de ``hearing_type``, transposé).
+Conventions :
+* ``nature`` porte les accents de ``models.document.VALID_CATEGORIES``.
+* Tout code frappé ici est ASCII SCREAMING_SNAKE (enums JSON / journaux).
+* Tout ``libelle`` est en français accentué.
+* Comparer par dict ou ``==``, jamais par ``startswith`` : ``PV_AUDIENCE`` est
+  préfixe de ``PV_AUDIENCE_JUGEMENT`` et ``PV_SIGNIFICATION`` de
+  ``PV_SIGNIFICATION_DESIGNEE``.
 """
 
 from __future__ import annotations
@@ -49,10 +30,8 @@ VALID_FAMILLES: frozenset = frozenset(
     {JUDICIAIRE, CORRESPONDANCE, PREUVE, CABINET, INDETERMINE}
 )
 
-# Les champs de l'annexe B. Noms ASCII, et « parties_nommees_texte » porte
-# sa contrainte dans son nom (§7) : ce sont des CHAÎNES LIBRES, jamais
-# résolues vers un partie_id — rattacher un nom au mauvais contact est plus
-# grave que l'absence de rattachement, et se propagerait en silence.
+# Champs attendus / possibles (noms ASCII). ``parties_nommees_texte`` demeure une
+# chaîne libre jamais résolue vers un partie_id pour éviter les faux rattachements.
 CHAMP_NUMERO = "numero_dossier_cour"
 CHAMP_TRIBUNAL = "tribunal"
 CHAMP_DISTRICT = "district_judiciaire"
@@ -392,12 +371,8 @@ _SOUS_NATURES: tuple[SousNature, ...] = (
         nature="pièce",
         famille=PREUVE,
         champs_possibles=(CHAMP_DATE, CHAMP_AUTEUR),
-        # ⚠ PRÉSOMPTIF, pas absolu. La cotation rend la pièce publique
-        # (§5.6) — mais §6.5 existe parce que la même cotation peut être
-        # une erreur de classement ou une renonciation par inadvertance.
-        # analyse_protection n'applique donc ce défaut QUE si aucun code de
-        # niveau ≥ 2 n'a été observé ; sinon l'étiquette et l'alerte se
-        # contrediraient sur le même document.
+        # Présomptif uniquement : ``analyse_protection`` écarte ce défaut si un
+        # indice de niveau ≥ 2 a été observé sur ce document.
         protection_defaut=("PUBLIC",),
     ),
     SousNature(
@@ -484,8 +459,7 @@ _SOUS_NATURES: tuple[SousNature, ...] = (
         famille=CABINET,
         champs=(CHAMP_DATE,),
         champs_ancres=False,
-        # Travail préparatoire : les deux régimes se superposent réellement
-        # — c'est le cas d'école du cumul (§6.1).
+        # Travail préparatoire : les deux régimes se superposent par cumul.
         protection_defaut=("LITIGE", "SECRET_PROFESSIONNEL"),
     ),
     # ── Famille INDETERMINE ─────────────────────────────────────────────
@@ -505,10 +479,8 @@ NATURES: dict[str, tuple[str, ...]] = {}
 for _s in _SOUS_NATURES:
     NATURES[_s.nature] = NATURES.get(_s.nature, ()) + (_s.code,)
 
-# Les natures que le modèle peut CHOISIR. La valeur héritée
-# « procès_verbal » n'y est pas : elle reste lisible et filtrable dans
-# l'application, mais aucune analyse ne doit la produire — c'est la
-# scission du 2026-08-26 qui existe pour ça.
+# Natures productibles : « procès_verbal » hérité demeure filtrable ailleurs,
+# mais aucune nouvelle analyse ne doit l'émettre.
 VALID_NATURES: frozenset = frozenset(NATURES)
 
 
@@ -595,14 +567,8 @@ _PRIVILEGES: tuple[Privilege, ...] = (
         portee="Données industrielles et commerciales",
         fondement="art. 1472, 1612 C.c.Q.",
         nature_fondement="statutaire",
-        # NIVEAU 1, pas 2 (arbitrage 2026-08-26, contre l'annexe D). Les
-        # art. 1472/1612 fondent une responsabilité et un calcul du
-        # préjudice, JAMAIS une immunité de production : en instance, la
-        # protection passe par une ordonnance de confidentialité rendue
-        # sous l'art. 12 C.p.c. Le placer au niveau 2 le ferait primer
-        # CONFIDENTIEL sur une échelle décrite comme juridique — et le
-        # consommateur MCP, qui ne voit que l'entier, le lirait comme une
-        # affirmation de droit.
+        # Niveau 1 (non 2) : les art. 1472/1612 C.c.Q. fondent une indemnité,
+        # jamais une immunité de production (art. 12 C.p.c. requis en instance).
         reserve=(
             "N'est PAS un privilège de non-divulgation : aucune immunité "
             "de production n'en découle. En instance, la protection passe "
@@ -634,17 +600,9 @@ _PRIVILEGES: tuple[Privilege, ...] = (
 PRIVILEGES: dict[str, Privilege] = {p.code: p for p in _PRIVILEGES}
 VALID_PRIVILEGES: frozenset = frozenset(PRIVILEGES)
 
-# INFORMATEUR et INTERET_COMMUN sont VOLONTAIREMENT absents de la v1 :
-# application civile étroite pour le premier, fondement purement
-# jurisprudentiel et usage rare pour le second. Chaque membre d'un enum
-# fermé est une façon pour le modèle de se tromper ; les rajouter est une
-# ligne de table, les retirer après coup obligerait à ré-analyser tout ce
-# qui les porterait.
+# INFORMATEUR et INTERET_COMMUN sont volontairement omis pour limiter les faux classements.
 
-# Le libellé de chaque niveau. `None` y figure EXPLICITEMENT : l'absence
-# d'étiquette ne vaut pas « public », elle vaut « non déterminé », et un
-# rendu qui ferait `.get(x, "Public")` inverserait exactement l'asymétrie
-# que tout ce module protège (§6.3 règle 4).
+# ``None`` reste distinct de ``0`` (« Public ») pour préserver l'échec fermé.
 NIVEAU_LABELS: dict[Optional[int], str] = {
     None: "Non déterminé",
     0: "Public",
@@ -733,17 +691,11 @@ def validate_pair(nature: str, sous_nature: str) -> list[str]:
 def matrice_champs(
     sous_nature: str, *, contient_dispositif: Optional[bool] = None
 ) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
-    """(attendus, possibles, ancrés) — la ligne d'annexe B qui s'applique.
+    """Retourne ``(attendus, possibles, ancrés)`` pour ``sous_nature``.
 
-    **La bascule du §5.4 vit ici**, pas dans le calcul des champs absents :
-    un procès-verbal d'audience qui PORTE le jugement lit la ligne
-    ``PV_AUDIENCE_JUGEMENT``. La ``sous_nature`` n'est pas réécrite pour
-    autant — elle reste ``PV_AUDIENCE``.
-
-    ``contient_dispositif is None`` se comporte comme **True** : la même
-    asymétrie qu'au régime de protection, pour une raison plus concrète
-    encore — ce qu'on tairait en traitant l'inconnu comme « pas de
-    jugement », c'est un délai d'appel qui court.
+    Un ``PV_AUDIENCE`` où ``contient_dispositif is not False`` lit les champs
+    de ``PV_AUDIENCE_JUGEMENT`` sans réécrire la ``sous_nature`` stockée
+    (``None`` échoue vers le haut car un jugement déclenche les délais d'appel).
     """
     if sous_nature == "PV_AUDIENCE" and contient_dispositif is not False:
         sous_nature = "PV_AUDIENCE_JUGEMENT"
@@ -753,12 +705,7 @@ def matrice_champs(
     return entry.champs, entry.champs_possibles, entry.champs_ancres
 
 
-# ── Annexe C — les deux axes du droit de la preuve ──────────────────────
-#
-# Contenu juridique arrêté par la spec (Annexe C), transcrit tel quel. Ces
-# codes ne se modifient que sur un spec approuvé, comme le reste du module.
-#
-# Axe 1 : par quel MOYEN un fait se prouve (art. 2811 C.c.Q.).
+# Moyens de preuve (art. 2811 C.c.Q.).
 MOYENS_PREUVE: dict[str, tuple[str, str]] = {
     "ECRIT": ("Écrit", "art. 2811, 2837 C.c.Q."),
     "TEMOIGNAGE": ("Témoignage", "art. 2811, 2843 C.c.Q."),

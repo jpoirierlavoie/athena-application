@@ -1,62 +1,17 @@
-"""MCP (Model Context Protocol) layer — Phase I.
+"""MCP layer: embedded OAuth 2.1 server (``oauth_bp``) and stateless Streamable HTTP endpoint (``mcp_bp``).
 
-Exposes Pallas Athena's data to Claude as a custom connector:
-
-* ``oauth_bp`` — embedded OAuth 2.1 authorization server (RFC 8414/9728
-  metadata, RFC 7591 Dynamic Client Registration, consent screen behind the
-  Firebase session, token endpoint with PKCE + refresh rotation, RFC 7009
-  revocation).
-* ``mcp_bp`` — ``POST /mcp``: a stateless, JSON-response-mode Streamable
-  HTTP server (initialize / ping / tools list + call). No SSE, no sessions.
-
-**Reads dominate; nothing is ever deleted.** The write tools are
-:data:`mcp.tools.WRITE_TOOLS`, DERIVED from the disclosure registry
-:data:`mcp.disclosure.FAMILIES` — the ONE place the families, their members
-and their descriptions live, and from which both INSTRUCTIONS and the
-consent screen are assembled. What the connector can NEVER do lives beside
-them, in :data:`mcp.disclosure.NEVERS`, each promise backed by a sweep of
-the connector's syntax tree. Do not restate either here: hand-kept copies
-of this list went stale three times. :data:`mcp.tools.EDIT_TOOLS` is the
-subset that REPLACES a stored value, and it is what derives
-``destructiveHint`` — the annotation stopped being a family constant the
-day an edit shipped.
-
-Notes, tasks and hearings are DAV-exposed per dossier, and parties through
-the CardDAV addressbook; the models never bump a CTag — bumping lives in the
-caller. **Every DAV-exposed write on a tool path MUST call
-``bump_ctag(collection_for(dossier_id))``, or, for a contact, the address
-book's one door ``services/carnet.apres_ecriture_contact``**, or the item
-lands in Firestore, shows up in the web UI, and DavX5 silently never
-re-syncs it. All writes run through
-``mcp/write_support.run_write`` (``idempotency_key``).
-
-**No kill switch.** ``MCP_ENABLED``, ``MCP_WRITE_ENABLED`` and
-``MCP_COMPTABILITE_ENABLED`` — and the separate ``athena:comptabilite``
-scope with its consent box — were removed on 2026-10-05, the lawyer's
-decision: the endpoint is always served, and every write tool, the
-ACCOUNTING family's included, is reached by a token holding
-``athena:write`` (the administration ledger's read, ``get_admin_ledger``,
-by ``athena:read``, like the trust reads). What still separates a read
-token from a write one is the ``athena:write`` scope, granted only by the
-consent screen's write box. To stop the connector, revoke every token
-(``python -m scripts.revoke_mcp_tokens``): a write re-reads the live token
-first (``bearer.revalidate_for_write``), so a revoked token stops writing
-at once and stops reading within the bearer cache's five minutes.
+Capabilities derive from :mod:`mcp.disclosure`; writes run via :mod:`mcp.write_support`.
+DAV-exposed writes must bump CTags (``bump_ctag(collection_for(dossier_id))`` or ``services/carnet.apres_ecriture_contact``) so DavX5 re-syncs.
 """
 
 from flask import Blueprint
 
 from config import Config
 
-# ── Derived constants ───────────────────────────────────────────────────
-
-# RFC 8707 canonical resource URI of the MCP endpoint. Built from the
-# configured canonical origin, never from request.host.
+# RFC 8707 canonical resource URI (from configured origin, never request.host).
 MCP_RESOURCE: str = f"{Config.MCP_CANONICAL_ORIGIN}/mcp"
 
-# Hard allowlist of OAuth redirect URIs (D-2): Claude's callback URLs only.
-# Localhost is additionally accepted outside production (MCP Inspector) —
-# see oauth.redirect_uri_allowed().
+# Hard allowlist of OAuth redirect URIs (localhost also allowed outside prod).
 ALLOWED_REDIRECT_URIS: frozenset[str] = frozenset(
     {
         "https://claude.ai/api/mcp/auth_callback",
@@ -64,32 +19,22 @@ ALLOWED_REDIRECT_URIS: frozenset[str] = frozenset(
     }
 )
 
-# MCP protocol revisions supported, newest first (aligned with MCP-Socle #v0.7.0).
+# MCP protocol revisions supported, newest first.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2026-07-28",
     "2025-11-25",
     "2025-06-18",
     "2025-03-26",
 )
-# Boundary at which sessionless per-request _meta and Mcp-Method/Mcp-Name
-# header concordance replace the legacy initialize handshake.
+# Sessionless per-request _meta and Mcp-Method/Mcp-Name replace initialize here.
 FIRST_MODERN_PROTOCOL_VERSION: str = "2026-07-28"
-# Per spec guidance, an absent MCP-Protocol-Version header means 2025-03-26.
+# Absent MCP-Protocol-Version header defaults to 2025-03-26 per spec.
 DEFAULT_PROTOCOL_VERSION: str = "2025-03-26"
 
 SCOPE_READ: str = "athena:read"
-# Granted ONLY when the user ticks « autoriser l'écriture » on the French
-# consent screen — never from the client's requested `scope` alone, so the
-# page the user read and the grant that is minted can never disagree.
+# Granted only from the French consent checkbox, never requested scope alone.
 SCOPE_WRITE: str = "athena:write"
-# Advertised in the RFC 8414 / RFC 9728 metadata. Every scope but read gates
-# a write: tests/test_mcp_framework_guards checks WRITE_TOOLS membership
-# against the non-read scopes of THIS tuple, so a scope joins the write gate
-# by being listed here — and a tool declaring an unlisted scope fails it.
-# (A third scope, « athena:comptabilite », gated the accounting tools behind
-# their own consent box from lot 0a to 2026-10-05; the lawyer removed it —
-# those tools are write tools like the others. A token still carrying the
-# string — none was live at the removal — simply holds an unknown scope.)
+# Advertised in RFC 8414 / RFC 9728 metadata; non-read scopes gate writes.
 SCOPES_SUPPORTED: tuple[str, ...] = (SCOPE_READ, SCOPE_WRITE)
 
 # Token / code lifetimes (seconds).

@@ -1,18 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Modifier le brouillon {{ invoice.invoice_number }} — Pallas Athena{% endblock %}
 
-{# Correction d'un BROUILLON (lot 3a) : notes, date d'échéance, et un nouvel
-   instantané de l'adresse de facturation depuis la fiche du client. Jamais
-   un montant ni une ligne : ce sont eux qui FONT la facture, et les changer
-   revient à l'annuler pour en émettre une autre. Les conditions de paiement
-   (« Conditions ») sont retirées depuis le 2026-11-11 : models/invoice.py.
-   Toutes les classes ci-dessous sont recopiées de invoices/create.html et
-   invoices/detail.html — déjà compilées (tests/test_invoice_draft.py le
-   vérifie contre static/vendor/app.*.css). #}
+{# Édition d'un brouillon (notes, échéance, adresse client) ; montants et lignes immuables. #}
 
 {% block content %}
-{# Importé DANS le bloc : un test qui ne rend que ce bloc ne verrait pas un
-   import de niveau racine (components/_edit_conflict.html). #}
+{# Importé dans le bloc pour les rendus partiels en test. #}
 {% from "components/_edit_conflict.html" import etag_field, conflict_banner %}
 <div class="max-w-3xl mx-auto px-4 py-6">
 

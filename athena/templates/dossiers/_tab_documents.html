@@ -20,11 +20,7 @@
   <div class="flex items-center justify-between mb-3">
     <h3 class="text-sm font-semibold text-gray-900">Fichiers</h3>
     <div class="flex items-center gap-3">
-      {# Offert seulement quand l'arborescence par défaut n'est pas complète
-         (routes/dossiers : un plan, pur, sur la lecture des dossiers de
-         classement que la liste ci-dessous emploie). POST navigateur
-         ordinaire depuis le fragment HTMX : la réponse redirige vers
-         l'onglet Fichiers, avec son bandeau. #}
+      {# Offert si l'arborescence par défaut est incomplète ; POST navigateur avec redirection et bandeau. #}
       {% if arborescence_incomplete %}
       <form method="post" action="{{ url_for('dossiers.dossier_arborescence', dossier_id=dossier.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

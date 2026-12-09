@@ -89,7 +89,7 @@ order membership and number, your jurisdiction, and how you intend to use it.
 | **[ACCOUNTING.md](ACCOUNTING.md)** | Billing, taxes, trust/admin registers, write-offs, financial statements |
 | **[LITIGATION.md](LITIGATION.md)** | Québec civil procedure, prescription, taxonomies, court numbers, protocols, KYC |
 | **[CLAUDE.md](CLAUDE.md)** / **[GEMINI.md](GEMINI.md)** | Core design principles and specifications (byte-identical) |
-| **[athena/OBSERVABILITY.md](athena/OBSERVABILITY.md)** | Logging events + tracing conventions |
+| **[OBSERVABILITY.md](OBSERVABILITY.md)** | Logging events + tracing conventions |
 
 Quick config sanity check for a redeployment: `cd athena && python -m scripts.check_config`.
 

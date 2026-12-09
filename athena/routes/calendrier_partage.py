@@ -1,16 +1,13 @@
-"""Secondary sanitized read-only iCalendar feed (Lot F / 1j).
+"""Secondary sanitized read-only iCalendar feed.
 
-Publishes a subscription URL ``/calendrier-partage/<token>.ics`` disabled by
-default until the lawyer generates a token in Paramètres → Intégrations. Only
-the token's SHA-256 hash lives in Firestore (``settings/integrations``), verified
-in constant time with ``hmac.compare_digest``.
+Publishes ``/calendrier-partage/<token>.ics`` (token SHA-256 hash stored in
+``settings/integrations`` and compared via ``hmac.compare_digest``).
 
-Strict secrecy contract:
+Secrecy contract:
 - Non-dossier ``PUBLIC`` hearings render normally.
-- Dossier-linked hearings and ``PRIVATE`` / ``CONFIDENTIAL`` hearings render
-  strictly as sanitized free/busy blocks (``SUMMARY:Occupé``,
-  ``CLASS:CONFIDENTIAL``, ``TRANSP:OPAQUE``, UID/DTSTART/DTEND/DTSTAMP only —
-  zero dossier numbers, client names, locations, descriptions, or URLs).
+- Dossier-linked and ``PRIVATE`` / ``CONFIDENTIAL`` hearings render strictly as
+  free/busy blocks (``SUMMARY:Occupé``, ``CLASS:CONFIDENTIAL``,
+  ``TRANSP:OPAQUE``, zero dossier/client/location/description details).
 """
 
 import hashlib

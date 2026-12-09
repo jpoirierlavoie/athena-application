@@ -1,42 +1,4 @@
-"""Réparation PERMANENTE : recalculer un solde de grand livre qui a dérivé.
-
-(Longtemps intitulé « One-shot » — l'audit du 2026-08-26 a corrigé le mot :
-la valeur écrite est RECALCULÉE des écritures vivantes à chaque exécution,
-il n'y a aucune prémisse figée qui puisse se périmer. Le script est
-convergent par construction et se relance sans danger tant qu'aucun second
-écrivain légitime de `ledger_balance` n'existe — il n'en existe aucun.)
-
-`admin_accounts.ledger_balance` est le SEUL chiffre dénormalisé du registre
-d'administration ; tout le reste se calcule à la lecture. Quand il diverge de
-la somme des écritures, c'est lui qui a tort — le journal, lui, recalcule.
-
-Constaté le 2026-08-18 : le compte d'opérations affichait 1 154,79 $ sur sa
-carte pendant que la dernière ligne de son journal montrait 109,68 $, le vrai
-solde bancaire. Écart de 1 045,11 $, entièrement expliqué par trois documents
-modifiés ou supprimés HORS de l'application (deux encaissements verrouillés
-disparus, une dépense dont le montant avait été relevé sans ajustement).
-
-    python -m scripts.reparer_soldes_administration            # simulation
-    python -m scripts.reparer_soldes_administration --apply    # écrit
-
-DEUX RÉPARATIONS, chacune rétablissant un invariant que le modèle lui-même
-aurait écrit — jamais une valeur devinée :
-
-1. `ledger_balance` ← Σ `admin_delta` sur toutes les écritures du compte.
-   C'est mot pour mot la définition que le contrôle nº 1 de
-   `verify_admin_integrity` applique déjà ; le script ne fait que l'écrire.
-
-2. Ventilation d'un déboursé dont la TPS ET la TVQ valent zéro et dont le net
-   diffère du montant : `net_amount` ← `amount`, le défaut exact que
-   `validate_ventilation` pose sur une ventilation vierge. Une ventilation
-   dont une taxe est non nulle est LAISSÉE INTACTE — le net y est un choix
-   comptable, pas un défaut, et le rétablir serait deviner.
-
-ÉCRITURE HORS MODÈLE, ASSUMÉE : aucune fonction ne corrige `ledger_balance`,
-et une écriture compensée est verrouillée. Ce qui rend le script acceptable
-n'est pas la prudence de l'écriture, mais le fait que la valeur écrite soit
-CALCULÉE. Il est idempotent : une seconde exécution ne trouve plus rien.
-"""
+"""Recalcule de façon idempotente `ledger_balance` et les ventilations sans taxes (`--apply`)."""
 
 import argparse
 import sys
@@ -49,11 +11,7 @@ from utils.format_fr import format_cents_fr as f
 
 
 def _collect() -> tuple[list[dict], list[dict], list[str]]:
-    """(soldes à corriger, ventilations à corriger, refus).
-
-    Les refus ne sont JAMAIS tus : une anomalie que le script écarte est une
-    anomalie que personne n'examinera si elle n'est pas nommée.
-    """
+    """Return ``(soldes à corriger, ventilations à corriger, refus)``."""
     refus: list[str] = []
     comptes: list[dict] = []
     ventilations: list[dict] = []
@@ -66,9 +24,7 @@ def _collect() -> tuple[list[dict], list[dict], list[str]]:
     for snap in db.collection(al.ACCOUNTS_COLLECTION).stream():
         compte = snap.to_dict() or {}
         rows = par_compte.get(snap.id, [])
-        # admin_delta est AVEUGLE AU STATUT : une écriture annulée compte, et
-        # elle nette avec sa contre-passation. Le solde stocké suit la même
-        # règle, donc la comparaison est exacte.
+        # admin_delta is status-blind, matching how ledger_balance accumulates.
         recalcule = sum(
             al.admin_delta(t.get("direction", ""), int(t.get("amount", 0) or 0))
             for t in rows
@@ -146,9 +102,6 @@ def main(argv: list[str]) -> int:
     print()
     now = datetime.now(timezone.utc)
     echecs = 0
-    # Les ventilations D'ABORD : elles ne bougent aucun solde (admin_delta ne
-    # lit que le sens et le montant), mais les faire après reviendrait à
-    # recalculer un solde puis à toucher encore aux écritures.
     for v in ventilations:
         try:
             db.collection(al.TRANSACTIONS_COLLECTION).document(v["id"]).update({
@@ -173,7 +126,6 @@ def main(argv: list[str]) -> int:
             echecs += 1
             print("❌ {} : {}".format(c["nom"], exc))
 
-    # Re-preuve : on relit, et l'invariant doit tenir.
     print()
     restants, rest_vent, _ = _collect()
     if restants or rest_vent:

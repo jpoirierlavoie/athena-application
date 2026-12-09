@@ -1,49 +1,11 @@
-"""Bookings rendez-vous — Réception today, the MCP connector from lot 1b.
+"""Bookings and portal rendez-vous decision orchestration (Réception + MCP connector).
 
-A « Bookings with me » reservation is imported during office hours by the
-Bookings sync
-(``routes/taches_bookings.py``) as a hearing gated behind
-``confirmation == "à_confirmer"`` — invisible to DAV, the connector and the
-dashboard until the lawyer decides. What lives HERE is that decision, so
-that Réception and the connector (lot 1b, ``decide_rendez_vous``) cannot
-make it two ways:
-
-* **reading** what awaits a decision through a STRICT reader
-  (``models.hearing.list_bookings_strict``) — never the fail-open
-  ``list_hearings(include_unconfirmed=True)``, which answered a Firestore
-  outage with « rien en attente ». A failed read raises
-  :class:`LectureImpossible`; the caller says so;
-* **confirming**: the event enters the calendar and DAV (the CTag of its
-  collection is bumped). The linked contact is matched SERVER-SIDE on the
-  requester's exact address — a caller never supplies a ``partie_id``.
-  Confirming an import the CLIENT cancelled is refused;
-* **refusing**: the Outlook meeting is cancelled through Graph — which
-  notifies the client (the Bookings contract): an OUTBOUND effect. So the
-  caller's version is checked BEFORE the Graph call (a page older than the
-  sync's last update is refused with nothing done), the cancellation text
-  is fixed (:data:`REFUS_MOTIF` — never a caller's prose), and the local
-  write that follows the call is UNCONDITIONAL: once the client has been
-  notified, the refusal is the truth, and no concurrency check may turn it
-  into a retryable error — a retry would call Graph again on a cancelled
-  event and tell the lawyer to « cancel manually » a meeting already
-  cancelled. A local failure after a successful cancellation is therefore
-  a SUCCESS carrying a warning (``graph_cancelled`` True), never an error.
-  A refusal bumps no CTag: a pending import was never in DAV.
-
-The intake-invitation email (L3's trigger (a)) and the portal refusal email
-(Lot 2) stay OUT of this service (``routes/reception.rdv_confirmer`` /
-``rdv_refuser``), so no MCP-reachable service ever imports ``utils.courriel``.
-
-Provenance (``updated_via``) comes from the writer's context
-(``models.provenance``) — the request's blueprint or the connector's
-``writing_via`` — never from an argument (Architecture Rule 7). Every function returns ``(hearing, errors, report)``: errors
-non-empty means NOTHING was WRITTEN, and — on every path but one — that
-Outlook was not called either. The exception is :func:`refuser` when the
-Graph cancellation itself FAILED and the local write then failed too:
-``report["graph_attempted"]`` is True there. A retry is still the right
-answer (the cancellation did not take, as far as anything here can know),
-which is why that path is an error and not a warned success. The report
-says what did happen, in flags a banner (or a tool payload) can state.
+Strict-reads pending imports/requests (:class:`LectureImpossible` on outage),
+confirms with server-side email contact matching and DAV CTag bump, and refuses
+with pre-Graph etag checks plus unconditional local write after Graph
+cancellation (post-commit failures return warnings rather than retrying outbound
+Graph calls). Keeps ``utils.courriel`` outside this MCP-reachable module
+(Architecture Rule 7 provenance).
 """
 
 from __future__ import annotations
@@ -66,14 +28,10 @@ from utils.graph import GraphError, GraphNotConfigured
 from utils.logging_setup import log_bookings_event, log_unexpected
 from utils.rendez_vous_defaults import AGENDA_MAX, default_agenda_for_hearing_type
 
-# The text Graph carries into the cancellation the CLIENT receives. Fixed:
-# the connector's first message to a third party is a sentence the lawyer
-# has read, never one a model composed.
+# Fixed cancellation reasons sent to third parties via Graph.
 REFUS_MOTIF = "Rendez-vous refusé par le juriste."
 REFUS_MOTIF_EN = "Appointment declined by counsel."
 
-# What a caller with no banner of its own says on LectureImpossible (lot
-# 1b's connector); Réception's template prints the same sentence.
 LECTURE_IMPOSSIBLE = (
     "Lecture des rendez-vous impossible — réessayez dans un moment."
 )
@@ -102,12 +60,6 @@ ANNULATION_OUTLOOK_ECHOUEE = (
     "Rendez-vous refusé, mais la réunion n'a PAS pu être annulée côté "
     "Outlook — annulez-la manuellement pour prévenir le client."
 )
-# A LIVE import (« à_confirmer ») refused while Outlook cannot be reached at
-# all — the Graph link is not configured, or the import carries no event id.
-# Nothing was attempted, so nothing failed; but the client's meeting is still
-# booked and nobody told him. « Rendez-vous refusé. » alone would read as the
-# whole job done — the old route's silence, which lot 1b's connector would
-# have relayed as a clean refusal.
 ANNULATION_OUTLOOK_NON_TENTEE = (
     "Rendez-vous refusé dans Athéna, mais la réunion Outlook n'a PAS été "
     "annulée : la liaison avec Outlook n'est pas configurée, ou ce "
@@ -192,17 +144,13 @@ def _rendez_vous_en_attente() -> list[dict]:
 
 
 def _chronologique(rows: list[dict]) -> list[dict]:
-    """Oldest start first — the order the tab always showed (the reader is
-    unordered; ``list_hearings`` used to sort for it)."""
     floor = datetime.min.replace(tzinfo=timezone.utc)
     rows.sort(key=lambda h: h.get("start_datetime") or floor)
     return rows
 
 
 def lister_en_attente() -> list[dict]:
-    """The imports/requests awaiting a decision — ``à_confirmer`` and
-    ``annulée_client`` — chronological, each carrying the contact
-    :func:`confirmer` would link. Raises :class:`LectureImpossible`."""
+    """Pending items (``à_confirmer`` and ``annulée_client``) in chronological order."""
     rows = _chronologique(_rendez_vous_en_attente())
     if rows:
         lier_parties(rows, index_parties_par_courriel())
@@ -210,10 +158,7 @@ def lister_en_attente() -> list[dict]:
 
 
 def lister_divergences() -> list[dict]:
-    """Imports carrying an unseen ``bookings_divergence`` — a CONFIRMED
-    event the client moved or cancelled on the Bookings side (the sync
-    never overwrites a confirmed one) — chronological, like the pending
-    list. Raises :class:`LectureImpossible`."""
+    """Confirmed imports with an unseen ``bookings_divergence``."""
     return _chronologique([
         h for h in _bookings(include_confirmed=True)
         if (h.get("bookings_divergence") or {}).get("motif")
@@ -221,13 +166,8 @@ def lister_divergences() -> list[dict]:
     ])
 
 
-# ── Décisions ───────────────────────────────────────────────────────────
-
-
 def _read(hid: str) -> tuple[Optional[dict], list[str]]:
-    """The stored import/request, read strictly. ``get_hearing`` is fail-open:
-    a blip would have answered « introuvable » to a decision about a live
-    reservation."""
+    """Strict read of a Bookings or portal RDV hearing."""
     try:
         hearing = hearing_model.get_hearing_strict(hid)
     except Exception:
@@ -239,17 +179,12 @@ def _read(hid: str) -> tuple[Optional[dict], list[str]]:
 
 
 def _guard(hearing: dict, expected_etag: Optional[str]) -> str:
-    """The version a decision commits against: the caller's when it gave
-    one, else the one this service read (plan rule 3 — never a blind
-    write when nothing external has happened yet)."""
     if expected_etag is not None:
         return expected_etag
     return concurrency.etag_of(hearing)
 
 
 def _enter_dav(hearing: dict, hid: str) -> bool:
-    """The confirmed event enters its DAV collection (``""`` → « Général »
-    for a Bookings/portail import): drop any stale tombstone, bump."""
     try:
         name = collection_for(hearing.get("dossier_id"))
         remove_tombstone(name, hid)
@@ -262,8 +197,7 @@ def _enter_dav(hearing: dict, hid: str) -> bool:
 
 
 def _leave_dav(hearing: dict, hid: str) -> bool:
-    """A CONFIRMED event leaving the live set needs a tombstone — a bump
-    alone leaves it on the phone (RFC 6578)."""
+    """Record DAV tombstone for a previously confirmed hearing leaving live set (RFC 6578)."""
     try:
         name = collection_for(hearing.get("dossier_id"))
         record_tombstone(name, hid)

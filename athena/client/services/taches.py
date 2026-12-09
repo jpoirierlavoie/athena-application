@@ -1,18 +1,7 @@
-"""Cloud Tasks enqueue — the portal's signal channel (spec L1 §8.2).
+"""Cloud Tasks enqueue — the portal's signal channel to ``/taches/portail/evenement``.
 
-The portal never writes invitation state; it enqueues an event onto the
-« portail » queue and the MAIN service's handler
-(``/taches/portail/evenement``, service ``default``) performs the mutation.
-IAM backstop: ``roles/cloudtasks.enqueuer`` on the queue — create tasks,
-nothing else.
-
-No deterministic task names (native dedup adds latency + a tombstone
-window); the HANDLER's idempotence is the guarantee, duplicates are
-harmless (spec §8.2). The client is lazy so tests and an infra-less boot
-never touch the API.
-
-The main service's reconciliation cron imports this same module to
-re-enqueue lost submissions (§8.4).
+IAM restricts the portal to task creation only; handler idempotence handles
+duplicates, and the main service's reconciliation cron replays missed envelopes.
 """
 
 import json
@@ -47,9 +36,7 @@ def _client():
 
 
 def signaler(event: str, invitation_id: str, batch: str | None = None) -> None:
-    """Enqueue one event (schéma Annexe B.3). Raises on enqueue failure —
-    each caller decides whether that failure is fatal (it is NOT at
-    finalization: the envelope is already written, spec §7.4)."""
+    """Enqueue a portal event; raises on enqueue failure (non-fatal at finalization)."""
     if event not in EVENEMENTS:
         raise ValueError(f"unknown portail event: {event}")
     from google.cloud import tasks_v2

@@ -2,9 +2,7 @@
 {% block title %}Comptabilité — Pallas Athena{% endblock %}
 {% block content %}
 <div class="max-w-3xl mx-auto px-4 py-6">
-  {# Le journal des radiations et intérêts (lot 3c) : un lien seulement —
-     sa page lit elle-même les factures, jamais ce hub (« no new Firestore
-     query », la doctrine de routes/comptabilite.py). #}
+  {# Lien vers le journal des radiations et intérêts (page autonome, pas de requête Firestore ici). #}
   <div class="flex flex-wrap items-center justify-between gap-2 mb-6">
     <h1 class="text-xl font-semibold text-gray-900">Comptabilité</h1>
     <div class="flex flex-wrap items-center justify-end gap-2">
@@ -13,18 +11,13 @@
     </div>
   </div>
 
-  {# ── Fidéicommis ──────────────────────────────────────────────────────
-     Deux sections, jamais une liste fusionnée : les fonds détenus en
-     fidéicommis ne sont pas l'argent du cabinet, et le pare-feu visuel
-     entre le registre de l'art. 38 et le grand livre protège contre une
-     écriture dans le mauvais livre. Aucun total combiné, jamais. #}
+  {# ── Fidéicommis : section séparée du grand livre du cabinet (art. 38), aucun total combiné. #}
   <section class="mb-8">
     <div class="flex items-center justify-between mb-3">
       <h2 class="text-lg font-semibold text-gray-900">Fidéicommis</h2>
       {% if not trust_error %}
       <div class="flex flex-wrap items-center justify-end gap-2">
-        {# Le rattrapage des relevés bancaires (2026-11-10, art. 32) : un
-           lien seulement — la liste des conciliations compte et filtre. #}
+        {# Lien de rattrapage des relevés manquants (art. 32). #}
         <a href="{{ url_for('trust.reconciliations_list', releve='manquant') }}" class="inline-flex items-center min-h-[44px] px-4 py-3 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">Relevés manquants</a>
         <a href="{{ url_for('trust.account_new') }}"
            aria-label="Nouveau compte en fidéicommis"
@@ -37,8 +30,7 @@
     </div>
 
     {% if trust_error %}
-    {# Panne de lecture : panneau explicite, SANS bouton de création — un
-       état vide affiché sur une panne inviterait à recréer un compte. #}
+    {# Panne de lecture : ne pas inviter à recréer un compte. #}
     <div class="bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm text-amber-800">
       Les comptes en fidéicommis sont temporairement indisponibles. Réessayez dans un instant.
     </div>
@@ -66,9 +58,7 @@
         <div class="flex flex-wrap items-center gap-2 mt-3">
           <a href="{{ url_for('trust.journal', account_id=a.id) }}" class="inline-flex items-center min-h-[44px] px-3 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">Journal</a>
           <a href="{{ url_for('trust.account_detail', account_id=a.id) }}" class="inline-flex items-center min-h-[44px] px-3 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">Détail</a>
-          {# Un compte fermé est inconciliable (le formulaire ne liste que
-             les actifs) : offrir l'action ferait retomber le select sur le
-             PREMIER compte actif, en silence (revue 2026-08-15). #}
+          {# Un compte fermé est inconciliable. #}
           {% if a.status != 'fermé' %}
           <a href="{{ url_for('trust.entry_new', account_id=a.id) }}"
              aria-label="Nouvelle écriture — {{ a.name }}"
@@ -91,8 +81,7 @@
       <h2 class="text-lg font-semibold text-gray-900">Administration</h2>
       {% if not admin_error %}
       <div class="flex flex-wrap items-center justify-end gap-2">
-        {# Le rattrapage des relevés bancaires (2026-11-10, art. 32) : un
-           lien seulement — la liste des conciliations compte et filtre. #}
+        {# Lien de rattrapage des relevés manquants (art. 32). #}
         <a href="{{ url_for('admin_ledger.reconciliations_list', releve='manquant') }}" class="inline-flex items-center min-h-[44px] px-4 py-3 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50">Relevés manquants</a>
         <a href="{{ url_for('admin_ledger.account_new') }}"
            aria-label="Nouveau compte d'administration"
@@ -125,9 +114,7 @@
             <p class="text-sm text-gray-500">{{ a.institution }}{% if a.account_number_last4 %} · …{{ a.account_number_last4 }}{% endif %}</p>
           </div>
           <div class="text-right">
-            {# Le libellé du solde voyage PAR LIGNE : « Solde » pour un
-               compte d'opérations, « Solde dû » pour une carte (le grand
-               livre court en négatif, l'affichage inverse le signe). #}
+            {# Libellé du solde par compte (« Solde » ou « Solde dû » pour une carte). #}
             <p class="text-xs text-gray-500">{{ a.balance_label }}</p>
             <p class="font-semibold text-gray-900">{{ a.display_balance | cents_fr }}</p>
           </div>
@@ -150,7 +137,6 @@
     </div>
     {% endif %}
   </section>
-  {# Les états financiers ont quitté cette page le 2026-11-10 pour leur
-     propre entrée de menu, « Finances » (/finances/). #}
+  {# États financiers servis sous /finances/. #}
 </div>
 {% endblock %}

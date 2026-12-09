@@ -1,32 +1,13 @@
-"""« Journal de caisse des recettes et déboursés » — the trust cash register.
+"""« Journal de caisse des recettes et déboursés » PDF renderer (legal landscape).
 
-The book art. 38 RLRQ c. B-1, r. 5 requires (« Journal de caisse
-recettes-déboursés en fidéicommis »), rendered on legal paper, landscape.
-Its ten columns are that article's own list:
+Implements the ten-column trust cash register required by art. 38 RLRQ c. B-1,
+r. 5 (with « Mode » covering withdrawal method and cash indication, and
+« N° de chèque » showing ``reference``). Shares the non-wrapping keyed layout of
+``utils/journal_pdf.py``, plus opening balance and closing reconciliation rows.
 
-    1° recette : date (a) · somme reçue (b) · nom de la personne de qui la
-       somme est reçue (c) · nom du client (d) · numéro du dossier (e) ·
-       objet (f) · indication « espèces » le cas échéant (g) · solde après
-       chaque inscription (h)
-    2° débours : date (a) · montant (b) · bénéficiaire (c) · client (d) ·
-       dossier (e) · objet (f) · mode de retrait (g) · numéro de chèque, le
-       cas échéant (h) · solde (i)
-
-« Mode » carries both 2°g and the 1°g cash indication (a « Comptant »
-receipt reads as such). « N° de chèque » shows the entry's ``reference``,
-the field whose own form label reads « Référence (n° chèque…) ».
-
-A sibling of utils/journal_pdf.py rather than a parameterisation of it:
-COLUMNS/TITLE are module globals there, and a second sheet cannot share them
-without turning everything into arguments. Same proven shape — order lives
-in ONE table keyed by ``key``, clipping is reserved to free-text columns,
-money is fr-CA — plus what a cash register needs and a fee journal does not:
-a carried-forward opening row and a closing reconciliation.
-
-Font trap (documented in export_pdf.py): importing utils.export_pdf is what
-registers NotoSerif; SimpleDocTemplate needs ``initialFontName`` and the page
-callbacks must call ``canvas.setFont`` explicitly, or the deploy gate's « no
-Helvetica » assertion fires.
+Font trap (see ``export_pdf.py``): importing ``utils.export_pdf`` registers
+NotoSerif; ``SimpleDocTemplate`` needs ``initialFontName`` and page callbacks
+must call ``canvas.setFont`` explicitly to avoid Helvetica fallback.
 """
 
 import io

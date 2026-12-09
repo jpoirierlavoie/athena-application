@@ -1,27 +1,13 @@
-"""Honorific titles of a natural person — the ONE vocabulary (2026-10-30).
+"""Pure vocabulary for natural-person honorific titles (no Firestore, Flask, or models).
 
-Pure — no Firestore, no Flask, no model import — so the contact model
-(``models/partie.py``), the gabarit fields (``utils/template_fields.py``),
-the conflict-check matcher (``utils/rapprochement.py``), the connector's
-enum (``mcp/tools.py``) and the contact routes all read one definition, and
-a test pins every derived copy to it.
+Stored values follow OQLF conventions (« Dr », « Dre », « Pr », « Pre » take no
+period; « M. » does) plus judicial « L'hon. ». vCard 4.0 carries the title in
+``N`` honorific-prefixes (RFC 6350 §6.2.2), which DAVx5 maps to « Préfixe ».
 
-The stored value is the abbreviation the Office québécois de la langue
-française gives (« Dr », « Dre », « Pr », « Pre » take no period; « M. »
-does), plus « L'hon. », the courts' form for a judge. vCard 4.0 carries it in
-the honorific-prefixes component of ``N`` (RFC 6350 §6.2.2), which DAVx⁵ maps
-to Android's « Préfixe » field.
-
-What a phone sends is NORMALIZED, not refused: a spelling this module knows
-(« Dr. », « Docteure », « Maître », « Mr », « L'honorable »…) becomes its key;
-an unknown one is kept as received (refusing the PUT would stop DavX5 from
-syncing, dropping it would lose the lawyer's data). ``models/partie.py``
-declares that exception; the web form and the connector accept keys only.
-
-DavX5 joins a multi-valued N component with spaces and splits it again on
-the way back (vcard4android ``ContactReader``/``ContactWriter``), so a list
-is joined the same way here: « Ad. E. » leaves as one value, returns as
-``["Ad.", "E."]`` and is joined back to « Ad. E. ».
+Incoming DAV values are normalized rather than rejected: recognized variants
+become keys while unknown strings are preserved as received so DAV sync never
+drops user data or rejects PUTs (web and MCP accept keys only). Space-joined
+multi-token ``N`` prefixes (e.g. « Ad. E. ») round-trip identically.
 """
 
 from __future__ import annotations
@@ -160,9 +146,6 @@ def full_name(partie: dict, *, honorific: bool) -> str:
 
 
 def payee_name(partie: dict) -> str:
-    """The name a counterparty pick writes (the lawyer's decision of
-    2026-11-11): the trade name (« Nom d'emprunt ») if any, else the legal
-    name of an organization or the person's first and last names — never a
-    title such as « Me »."""
+    """Counterparty display name: trade name first, else legal/personal name without title."""
     return _part(partie.get("trade_name", "")).strip() or full_name(
         partie, honorific=False)

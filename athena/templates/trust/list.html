@@ -2,10 +2,7 @@
 {% block title %}Fidéicommis — Journal de caisse — Pallas Athena{% endblock %}
 {% block content %}
 <div class="max-w-5xl mx-auto px-4 py-6">
-  {# flex-wrap : sur 375 px, le groupe de boutons passe SOUS le titre au lieu
-     de déborder — « Comptes » et « Conciliations » sont visibles sur mobile
-     depuis le 2026-08-15 (masqués sous md: auparavant, ces écrans étaient
-     inatteignables au téléphone hors URL directe). #}
+  {# flex-wrap wraps action buttons below title at 375 px without overflowing. #}
   <div class="flex flex-wrap items-center justify-between mb-6">
     <div>
       <h1 class="text-xl font-semibold text-gray-900">Fidéicommis</h1>
@@ -38,8 +35,7 @@
   </div>
   {% else %}
 
-  {# Ré-émis hors bande par _transaction_rows.html à chaque échange HTMX —
-     garder l'id en phase avec ce bloc. #}
+  {# Re-emitted OOB by _transaction_rows.html; keep id in sync. #}
   <div id="trust-header">
     {% include "trust/_header_cards.html" %}
   </div>
@@ -49,9 +45,7 @@
     <div id="filters" class="flex flex-wrap items-end gap-3">
       <div>
         <label class="block text-xs font-medium text-gray-700 mb-1">Compte</label>
-        {# hx-include comme les autres contrôles : sans lui, changer de compte
-           perdrait silencieusement les filtres actifs (revue 2026-08-13 côté
-           administration ; rétroporté au fidéicommis le 2026-08-15). #}
+        {# hx-include preserves active filters across account changes. #}
         <select name="account_id" hx-get="{{ url_for('trust.journal') }}" hx-target="#trust-rows" hx-include="#filters select, #filters input" hx-push-url="true"
                 class="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white">
           {% for a in accounts %}
@@ -89,8 +83,7 @@
         <input type="date" name="date_to" value="{{ filters.date_to }}" hx-get="{{ url_for('trust.journal') }}" hx-target="#trust-rows" hx-include="#filters select, #filters input" hx-push-url="true"
                class="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white">
       </div>
-      {# Re-emitted out-of-band by _transaction_rows.html on every HTMX filter
-         change — keep the id and the classes in step with that block. #}
+      {# Re-emitted OOB by _transaction_rows.html; keep id and classes in sync. #}
       <div id="trust-export" class="ml-auto flex gap-2">
         {% include "trust/_export_links.html" %}
       </div>

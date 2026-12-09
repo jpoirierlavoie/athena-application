@@ -1,7 +1,4 @@
-{#- The Bibliothèque tab bar (2026-11-11): the one list of its tabs, in the
-    lawyer's order. Literal paths, like base.html's menu: the test apps
-    that register a single blueprint render these pages. The including
-    page sets `onglet` ('gabarits' | 'modeles' | 'documents'). #}
+{#- Bibliothèque tabs (literal paths so single-blueprint test apps render); expects `onglet` ('gabarits' | 'modeles' | 'documents'). #}
 <nav aria-label="Sections de la bibliothèque" class="flex border-b border-gray-200 mb-6 overflow-x-auto">
   {% for key, label, path in [('gabarits', 'Gabarits', '/gabarits/'), ('modeles', 'Modèles', '/modeles/'), ('documents', 'Documents', '/documents/')] %}
   <a href="{{ path }}"{% if onglet == key %} aria-current="page"{% endif %}

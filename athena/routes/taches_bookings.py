@@ -1,15 +1,11 @@
-"""Bookings sync cron handler (spec L2 §4).
+"""Bookings sync cron handler.
 
 MACHINE blueprint — no @login_required, CSRF-exempt (main.py), reachable only
-by App Engine cron: the ``X-Appengine-Cron: true`` header is STRIPPED from all
-external traffic, so the in-handler guard is proof of origin (the
-before_request bypasses in security.py rely on the same fact).
+by App Engine cron (``X-Appengine-Cron: true`` stripped from external traffic).
 
-Every 10 minutes during office hours (cron.yaml) it reads « Bookings with me »
-reservations from the juriste's mailbox and upserts them as hearings gated behind ``confirmation="à_confirmer"``
-(invisible to DAV/MCP/Calendar-DavX5 until the juriste confirms in Réception).
-Idempotent: every write is conditioned on a real change, so a re-run writes
-nothing (acceptance criterion §7.6).
+Polls Bookings reservations and upserts them with ``confirmation="à_confirmer"``
+(hidden from DAV/MCP until confirmed in Réception). Idempotent by
+``graph_last_modified``.
 """
 
 import logging
@@ -18,10 +14,7 @@ from datetime import datetime, timedelta, timezone
 from flask import Blueprint, abort, jsonify, request
 
 from config import Config
-# A Bookings IMPORT never bumps a CTag (it stays invisible in DAV until
-# confirmed — the confirmation's own bump lives in Réception). But a write
-# to an import already CONFIRMED does (finitions, sync-2): see
-# _bump_if_dav_listed.
+# Only confirmed Bookings imports live in DAV; unconfirmed imports omit CTag bumps.
 from dav.sync import bump_ctag, collection_for
 from models import hearing
 from tz import to_mtl
@@ -45,24 +38,12 @@ def _fmt(dt) -> str:
 
 
 def _type_audience(mot_cle: str, integ: dict) -> str:
-    """hearing_type dérivé du service Bookings détecté.
-
-    Le juriste publie plusieurs types de rendez-vous (« Consultation »,
-    « Réunion »…) ; les couler tous dans « consultation » perdrait d'emblée
-    l'information que Bookings donne gratuitement. Un mot-clé non mappé
-    retombe sur le défaut mais le DIT : un service ajouté dans app.yaml sans
-    entrée dans la table serait sinon importé sous un type faux, en silence.
-    """
+    """Map detected Bookings service keyword to ``hearing_type`` (falls back with log)."""
     plie = graph_calendrier._plier(mot_cle)
     type_ = (integ.get("bookings_type_par_mot_cle") or {}).get(plie)
     if type_ is None:
         defaut = integ.get("bookings_type_defaut") or Config.BOOKINGS_TYPE_DEFAUT
-        # Événement TYPÉ, plus un `logger.warning` nu : le repli est devenu
-        # probable depuis que la carte s'édite dans l'application, et une
-        # ligne non typée n'apparaît dans aucun tableau de bord. Le mot-clé
-        # est le nom d'un SERVICE choisi par le juriste — une valeur de
-        # configuration, jamais une donnée de client (le SUJET, lui, embarque
-        # le nom du client et n'est journalisé nulle part).
+        # Service keyword only (never subject, which may embed client names).
         log_bookings_event(
             "bookings_mot_cle_non_mappe",
             "refused",
@@ -74,23 +55,7 @@ def _type_audience(mot_cle: str, integ: dict) -> str:
 
 
 def _bump_if_dav_listed(existing: dict, errors: list) -> None:
-    """Bump the collection of a CONFIRMED import this sync just wrote.
-
-    A confirmed Bookings rendez-vous (``confirmation == ""``) is a live DAV
-    member — of « Général », or of its dossier after a D10 move — and
-    ``models.hearing.update_hearing`` regenerates its etag on every write,
-    the server-owned bookkeeping (``graph_last_modified``,
-    ``bookings_divergence``) included. Without a bump the phone never
-    re-fetches and keeps the OLD etag: the lawyer's next edit of that event
-    on the phone goes out with ``If-Match`` on it, is answered 412, and
-    DavX5's next download lets the server version win — the phone's edit
-    discarded, with no error anywhere. (The rule the program set for
-    contacts — ``routes/parties.kyc_confirm``.) An à_confirmer,
-    annulée_client or refusée import is listed nowhere: no bump. A refused
-    write (*errors*) changed nothing: no bump. A bump failure is logged,
-    never raised — the write is committed, and the next cycle's write, or
-    any other write to that collection, bumps again.
-    """
+    """Bump DAV CTag after modifying an already-confirmed import (log non-fatal failures)."""
     if errors or (existing.get("confirmation") or "") != "":
         return
     try:
@@ -101,8 +66,6 @@ def _bump_if_dav_listed(existing: dict, errors: list) -> None:
 
 
 def _creer(r: dict, counters: dict, integ: dict) -> None:
-    """Create a new hearing from a Bookings reservation (NO CTag bump —
-    it stays invisible in DAV until confirmed)."""
     data = {
         "source": "bookings",
         "confirmation": "à_confirmer",
@@ -124,10 +87,6 @@ def _creer(r: dict, counters: dict, integ: dict) -> None:
     }
     _created, errors = hearing.create_hearing(data)
     if errors:
-        # Sans ce journal, un refus de validation était avalé en silence et
-        # retenté à chaque passage, indéfiniment : la réservation ne
-        # paraissait jamais en Réception et rien n'en disait la cause. Les
-        # messages du modèle ne portent ni sujet ni adresse.
         logger.warning("bookings: création refusée par le modèle: %s", errors)
         return
     counters["crees"] += 1
@@ -146,9 +105,6 @@ def _rapprocher_modif(existing: dict, r: dict, counters: dict) -> None:
 
     conf = existing.get("confirmation") or ""
     if conf == "à_confirmer":
-        # The slot and its wording are content; the requester and the
-        # graph_* reconciliation keys are server-owned and travel apart
-        # (models.hearing.update_hearing refuses them in the content dict).
         hearing.update_hearing(existing["id"], {
             "title": r["title"],
             "start_datetime": r["start_datetime"],
@@ -194,12 +150,7 @@ def _rapprocher_modif(existing: dict, r: dict, counters: dict) -> None:
 
 
 def _appliquer_annulation(existing: dict, counters: dict) -> None:
-    """A reservation vanished / was cancelled client-side.
-
-    à_confirmer → confirmation becomes « annulée_client ». CONFIRMED → a
-    « annulé_côté_client » divergence, without touching confirmation (§4.5).
-    Idempotent: an already-annulée or already-flagged hearing is left alone.
-    """
+    """Mark unconfirmed import ``annulée_client``, or flag confirmed one with divergence."""
     conf = existing.get("confirmation") or ""
     if conf == "à_confirmer":
         hearing.update_hearing(
@@ -224,16 +175,7 @@ def _appliquer_annulation(existing: dict, counters: dict) -> None:
 
 
 def _debug_payload(bruts: list[dict], mots_cles: tuple) -> None:
-    """§4.4 predicate tuning: log the first detected + first undetected event.
-    PII-FREE — the meeting SUBJECT is NEVER logged (it embeds the client name);
-    only the predicate booleans + domain-reduced addresses, which is what
-    actually diagnoses why an event matched or not.
-
-    Emitted at INFO, not DEBUG: the root logger sits at INFO in production
-    (utils/logging_setup), so a DEBUG line produced NOTHING there — the one
-    tool meant for tuning the predicate was mute exactly where it is needed.
-    BOOKINGS_DEBUG_PAYLOAD is itself the gate, and it defaults to false.
-    """
+    """Log domain-only sample match booleans at INFO (never log event subjects/PII)."""
     def _domains(ev: dict) -> list[str]:
         out = []
         for att in ev.get("attendees") or []:
@@ -275,42 +217,23 @@ def _debug_payload(bruts: list[dict], mots_cles: tuple) -> None:
 
 
 class ImportsIllisibles(Exception):
-    """The prior Bookings imports could not be read: the cycle is aborted
-    before any write (see the lookup in :func:`_synchroniser`)."""
+    """Prior Bookings imports unreadable; sync cycle aborted before writes."""
 
 
 def _synchroniser(integ: dict, provenance: str) -> dict:
-    """Read the window, reconcile by graph_ical_uid, return the counters.
-
-    *integ* is « Paramètres → Intégrations », resolved ONCE by the view.
-    *provenance* is where it came from (``store`` | ``absent`` |
-    ``unreadable``) and it decides whether the absence loop stays armed — see
-    the loop itself for why that is not a nicety.
-    """
+    """Reconcile calendar window by ``graph_ical_uid``; disarm absence cancellation on fallback config."""
     now = datetime.now(timezone.utc)
     debut = now - timedelta(days=integ["bookings_sync_lookback_days"])
     fin = now + timedelta(days=integ["bookings_sync_lookahead_days"])
 
-    # UN SEUL liage par exécution. `extraire` recalcule le mot-clé pour qu'il
-    # « ne puisse pas diverger du prédicat qui l'a admis » ; cet invariant
-    # tenait par un global de module et tient désormais par cette ligne, donc
-    # le MÊME objet doit atteindre `est_reservation` et `extraire`. Un test
-    # épingle l'identité.
+    # Single keyword tuple binding shared across est_reservation() and extraire().
     mots_cles = integ["bookings_subject_keywords"]
 
     bruts = graph_calendrier.lister_reservations(debut, fin)
     if integ["bookings_debug_payload"]:
         _debug_payload(bruts, mots_cles)
 
-    # THE TRAP: the reconciliation lookup must see EVERY prior import,
-    # including refusée and annulée_client. list_hearings(include_unconfirmed=
-    # True) hides refusée (dropped in both modes), so a refused reservation
-    # whose best-effort Outlook cancel failed would return from calendarView
-    # and be re-imported as a fresh à_confirmer every cycle. list_bookings_all
-    # bypasses the confirmation filter for this ONE sync-internal caller.
-    # It is STRICT: read as « aucun import », an outage would re-create every
-    # reservation of the window as a duplicate card — sharing the real
-    # event's Graph id, so refusing it would cancel the client's meeting.
+    # Strict unfiltered read including refused/cancelled imports so declined bookings are not re-imported.
     try:
         anterieurs = hearing.list_bookings_all()
     except Exception as exc:
@@ -324,9 +247,6 @@ def _synchroniser(integ: dict, provenance: str) -> dict:
     counters = {
         "vus": len(bruts), "detectes": 0, "crees": 0,
         "modifies": 0, "annules": 0, "divergences": 0,
-        # Vrai quand la boucle d'absence a été DÉSARMÉE faute de réglages
-        # fiables (voir la boucle). Dans les compteurs plutôt que dans un
-        # événement séparé : une seule ligne doit raconter le cycle entier.
         "annulations_desarmees": False,
     }
     detected_uids: set[str] = set()
@@ -341,10 +261,7 @@ def _synchroniser(integ: dict, provenance: str) -> dict:
             continue  # no stable key → cannot reconcile
         detected_uids.add(uid)
         existing = existants.get(uid)
-        # A refused booking is a FINAL juriste decision. Never resurrect it,
-        # even if the best-effort Outlook cancellation didn't take and Graph
-        # still returns the event as active (uid is in detected_uids, so the
-        # absence loop below leaves it alone too).
+        # Never resurrect a juriste-refused booking even if Outlook cancel failed.
         if existing is not None and existing.get("confirmation") == "refusée":
             continue
         if r["is_cancelled"]:
@@ -356,25 +273,8 @@ def _synchroniser(integ: dict, provenance: str) -> dict:
         else:
             _rapprocher_modif(existing, r, counters)
 
-    # Absence-based cancellation: a stored booking whose start is IN the window
-    # but which Graph no longer returns was cancelled client-side. Never
-    # conclude cancellation for an out-of-window event (§4.5).
-    #
-    # ⚠ DÉSARMÉE hors provenance « store », et ce n'est pas de la prudence
-    # décorative. Cette boucle conclut une annulation d'une ABSENCE, et
-    # l'absence est produite par le prédicat, qui est piloté par les mots-clés.
-    # Si le juriste a renommé un service Bookings et mis les mots-clés à jour
-    # dans l'application, un repli sur le jeu du DÉPLOIEMENT ne mord sur RIEN —
-    # et la boucle estampillerait alors « annulée_client » sur de vraies
-    # réservations de clients. Non-vide n'est PAS la même chose que
-    # correspondant : c'est l'erreur exacte que la conception de ce lot a
-    # d'abord commise.
-    #
-    # La création reste ARMÉE : c'est le précédent `fenetre_pleine` de
-    # `taches_outlook` — une lecture dégradée désarme les suppressions et
-    # laisse la création, parce qu'un jeu tronqué dit quand même la vérité sur
-    # ce qu'il CONTIENT. Un déploiement neuf (provenance « absent ») tourne
-    # normalement : sans cela le lot livrerait un gel d'amorçage.
+    # Disarm absence cancellation unless settings provenance is "store" or "absent"
+    # (never run absence logic against stale fallback keywords).
     if provenance == "store" or provenance == "absent":
         for uid, existing in existants.items():
             if uid in detected_uids:
@@ -393,43 +293,23 @@ def _synchroniser(integ: dict, provenance: str) -> dict:
 
 @taches_bookings_bp.get("/sync")
 def sync():
-    # Proof of origin: App Engine strips X-Appengine-* from all external
-    # traffic; only a genuine cron dispatch carries this value.
     if request.headers.get("X-Appengine-Cron") != "true":
         abort(403)
 
     if not Config.BOOKINGS_SYNC_ACTIVE:
-        # Le coupe-circuit reste sur l'environnement, à dessein : un
-        # coupe-circuit joignable seulement par l'application est inutile au
-        # moment où c'est l'application qu'on cherche à arrêter.
         return jsonify({"actif": False})
 
-    # Import PARESSEUX (le patron `utils.cabinet.cabinet_dict`) : ce module est
-    # chargé par `main.py` à la création de l'application, donc un import de
-    # `models` au niveau module mettrait une lecture Firestore dans
-    # `create_app()`.
+    # Lazy import: avoids Firestore initialization at blueprint import time.
     from models.integrations import get_integrations_state
     integ, provenance = get_integrations_state()
 
+    # Keep this guard even with model validation: Firestore console edits bypass models.
     if not integ["bookings_subject_keywords"]:
-        # Un BOOKINGS_SUBJECT_KEYWORDS vide (valeur vide, virgule seule,
-        # espaces) produit un tuple vide, et le prédicat ne mord alors JAMAIS :
-        # la synchro tourne à chaque passage sans jamais rien importer, et
-        # rien ne le dit. Pire, la boucle d'absence finirait par déclarer
-        # « annulées côté client » les réservations déjà importées. Le dire
-        # fort est la seule défense contre une panne totale silencieuse.
-        #
-        # ⚠ CE CONTRÔLE N'EST PAS DEVENU REDONDANT parce que
-        # `models/integrations._validate` refuse désormais un jeu vide. Il est
-        # le SEUL rempart contre une édition à la main dans la console
-        # Firestore, chemin que la validation du modèle ne voit jamais. Le
-        # retirer comme superflu restaurerait la panne totale silencieuse.
         log_bookings_event(
             "bookings_sync_erreur_graph", "failure", reason="aucun_mot_cle"
         )
         return jsonify({"actif": True, "mots_cles": 0}), 200
     if not Config.bookings_configured():
-        # Graph creds or the mailbox are absent — nothing to poll. Fail-open.
         log_bookings_event(
             "bookings_sync_erreur_graph", "refused", reason="not_configured"
         )
@@ -438,16 +318,13 @@ def sync():
     try:
         counters = _synchroniser(integ, provenance)
     except (GraphError, GraphNotConfigured):
-        # A Graph outage is transient — log and return 200 (the next run
-        # retries); a 500 would only spawn a cron retry storm.
+        # Return 200 on transient Graph/Firestore failures to avoid cron retry storms.
         logger.exception("bookings sync graph call failed")
         log_bookings_event(
             "bookings_sync_erreur_graph", "failure", reason="graph_error"
         )
         return jsonify({"actif": True, "erreur": "graph"}), 200
     except ImportsIllisibles:
-        # Nothing was written: the lookup precedes every create and update.
-        # 200 for the same reason as a Graph outage — the next cycle retries.
         log_unexpected("bookings sync: prior imports unreadable")
         log_bookings_event(
             "bookings_sync_erreur_graph", "failure", reason="lecture_firestore"

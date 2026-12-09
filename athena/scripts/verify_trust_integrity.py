@@ -1,154 +1,22 @@
-"""Verify trust-register integrity (Phase K §13). READ-ONLY — writes nothing.
+"""Verify trust-register integrity. READ-ONLY — writes nothing.
 
-Run before inspecting the register, and before deploying any change to the
-trust model's rules:
+Checks:
+  1. ``balance_after_account`` == running book balance (legacy inter-dossier
+     transfer déboursé leg carrying pair net balance is a NOTE);
+  2. account ``book_balance`` / ``bank_balance`` == Σ deltas;
+  3. per (dossier, client): ``balance_after_client`` and dossier maps == Σ deltas;
+  4. per dossier: ``trust_balance`` == Σ clients;
+  5. completed reconciliations re-prove at ``period_end`` (pre-as-of rework is NOTE);
+  6. ``cleared_date`` coherence and clearing lock floor against closed periods;
+  7. per account: non-decreasing dates in ``sequence`` order, none in future, unique seqs;
+  8. NOTE history checks (lock floor, art. 57/72 cash, art. 58 fee methods/payee,
+     retainer double-count, unreversed corrections, transfer pair/purpose rules);
+  9. dossier-side trust maps backed by rows, and negative client shortfalls;
+ 10. trust fee-payment / admin recette linkage (and bridged Ops → Trust advances);
+ 11. NOTE: date-only fields carrying a non-midnight UTC time;
+ 12. continuous sequence numbering (missing numbers are :class:`Reviewable`).
 
-    python -m scripts.verify_trust_integrity [--revue FICHIER]
-
-Two kinds of findings, and the exit code says which were found (each
-printed with a key; ``--revue`` names the file of findings the lawyer has
-already reviewed — :mod:`scripts.findings_review` says how a review counts):
-
-* an ÉCART (error) is a figure or an invariant the register cannot stand
-  on today — a denormalized balance that no longer adds up, a completed
-  reconciliation that no longer re-proves, a date order the carried-forward
-  balance relies on, a client in shortfall. Exit 1.
-* a NOTE is history: an entry the model would REFUSE today but accepted
-  when it was written, or a reconciliation completed under semantics the
-  current re-proof does not share. The register is append-only and history
-  is never rewritten, so a note is a decision for the lawyer, never an
-  automatic repair. Exit 2 when there are notes and no écart; 0 when clean.
-
-The reads are not one snapshot (see :func:`_write_marks`): a pass a
-register write crossed is re-read, up to ``STABLE_READ_ATTEMPTS`` passes,
-and when every pass was crossed the first écart says so instead of letting
-a half-old, half-new read pass for a finding.
-
-Checks 1-4 (Phase K) recompute the frozen and denormalized balances:
-
-  1. ``balance_after_account`` on every row == the running book balance in
-     ``sequence`` order. ONE mismatch is history, not an écart: until lot 5
-     an inter-dossier transfer stored the pair's NET balance on BOTH legs,
-     so its FIRST leg (the déboursé) reads high by exactly the amount. That
-     signature — a transfer's déboursé leg, its recette leg the next
-     sequence, the stored figure the recomputed one plus the amount — is a
-     NOTE (the register is append-only; new transfers store the exact
-     figure). Any other mismatch stays an écart;
-  2. the account's ``book_balance`` / ``bank_balance`` == Σ deltas;
-  3. per (dossier, client) couple found in the register:
-     ``balance_after_client`` and the dossier's two maps == Σ deltas;
-  4. per dossier with register rows: ``trust_balance`` == Σ its clients.
-
-Checks 5-10 (lot 5a, 2026-09-28):
-
-  5. every COMPLETED reconciliation still re-proves at its ``period_end``
-     (the as-of context and variance the completion gate itself uses:
-     statement + in transit − outstanding − book as of == 0). A
-     reconciliation completed BEFORE the as-of rework — commit 945572a,
-     2026-07-29 22:37:43 HAE — ran the old completion code, where the
-     tickable set was « en circulation NOW » and a ticked entry dated after
-     the period still got ``cleared_date = period_end``; it may fail a
-     re-proof it was never held to, so it is a NOTE until the lawyer has
-     reviewed it. The plan says « before 2026-07-29 »; the cutoff is the
-     commit instant because a reconciliation completed during the day of the
-     29th could only have run the old code.
-  6. ``cleared_date`` coherence: a compensée entry carries a cleared_date,
-     never before its own date, never in the future (Montréal), and never
-     INSIDE a period whose reconciliation had already been completed when
-     the clear was made. That last one is the defect the clearing lock floor
-     closes: such a clear takes the entry out of the period's resurrection
-     set, so the closed reconciliation silently stops re-proving. The clear
-     instant is exact when a reconciliation made it (its
-     ``completed_date``) or when the clear was the entry's last write
-     (``updated_at`` — a trust entry is written again only when reversed,
-     or rectified by ``scripts/rectify_registers``, whose trail in
-     ``revisions`` keeps the ``updated_at`` it replaced: that one is read);
-     for a reversed entry it is bracketed by ``created_at`` and
-     ``updated_at``, and an undecidable bracket is a NOTE, never a guessed
-     écart. Entries born compensée (transfer legs, their pair reversals) are
-     cleared at creation: check 8's lock floor covers them. Anything tied to
-     a reconciliation completed before the as-of rework is a NOTE (see 5).
-  7. per account, dates are non-decreasing in ``sequence`` order and none is
-     in the future (Montréal). ``book_balance_as_of`` and
-     ``opening_book_balance`` read ONE frozen balance back and are exact
-     only under that invariant; a future date also blocks every later entry
-     through the backdating guard. A duplicated sequence number leaves the
-     order itself undefined.
-  8. NOTES — the rules the model enforces since lot 0b (D14, RLRQ c. B-1,
-     r. 5 verified 2026-09-25), applied to the entries already written:
-     the lock floor on create / reverse / transfer (an entry written after a
-     reconciliation was completed but dated inside its period); art. 57 (no
-     cash withdrawal) with its art. 72 exception (the cash refund of a cash
-     receipt of 7 500 $ or more, which the refund must cite); art. 58 (a fee
-     payment leaves by cheque or by transfer); no fee payment against an
-     invoice carrying a provision (``retainer_applied > 0``); a correction
-     is never reversed again; a two-leg transfer reverses whole; and every
-     SINGLE-leg ``virement_inter_dossiers`` (no linked counter-leg — the
-     create form offered the purpose until decision D24 reserved it to the
-     two-leg transfer, 2026-09-29) is listed, and so is every entry whose
-     objet contradicts its sens (``trust.PURPOSE_DIRECTIONS`` — refused by
-     the connector since lot 5b, by the MODEL for every caller since D24).
-     Since the same day's decisions, two fee-payment rules as well: an
-     invoice addressed to ANOTHER client of the dossier than the one whose
-     funds left (D21), and a payee who is neither the lawyer nor his firm as
-     the firm profile names them (D23, art. 58 — the profile read STRICTLY:
-     unreadable, it is an ÉCART, the payee check not run, never a clean
-     pass judged on the deploy-time seed). Each is refused for every
-     new entry; what the register already holds stays there, and is listed.
-     Annulée entries (a cheque that never left the account) and corrections
-     (which copy their original's method and withdraw nothing of their own)
-     are outside the three withdrawal rules and the two fee-payment ones.
-  9. per-client balances vs Σ deltas from the DOSSIER side: every dossier is
-     read, so a stored map entry — or a ``trust_balance`` — that no register
-     row backs at all is reported; checks 3 and 4 start from the rows and
-     cannot see it. And a client whose book or cleared balance is NEGATIVE
-     is a trust shortfall the lawyer must cover: reversing a compensée
-     recette bypasses the overdraft control by design, so the register can
-     reach one.
- 10. the D-4 linkage between a trust fee payment and the administration
-     register (lot 5a review). A « paiement d'honoraires » moves money OUT of
-     trust INTO the operations account, so the admin register must hold,
-     linked by ``trust_transaction_id``, standing recettes adding up to
-     exactly its amount while the fee payment stands — and none once it is
-     reversed or annulled. Until lot 5a the web wrote that recette AFTER the
-     trust commit and failed open (a banner), and the reversal cascade
-     reversed only the FIRST linked recette, so history can have drifted in
-     both directions in silence: the operations account then under- or
-     over-states the firm's cash, and the invoice's recorded payment follows
-     it (since lot 5a both are ONE transaction, models/fee_payment, so new
-     entries cannot drift this way). A fee payment with NO linked
-     recette at all is a NOTE when it was written before the D-4 rule
-     (commit e719588, 2026-08-17 11:23 HAE — the admin account became
-     mandatory; the reprise of the same day back-filled the history), or
-     when an UNLINKED standing recette of the same amount (an encaissement
-     of the same invoice, when it names one) dated on or after it exists —
-     the one the trust page's banner tells the lawyer to enter by hand, which
-     can never carry the link. Every other mismatch, and a standing recette
-     linked to an entry that is not a trust fee payment, is an écart. An
-     unreadable admin register is an écart too: a check that cannot read
-     must say so, never pass. And, as a NOTE (D16 applied to history), a
-     linked recette dated BEFORE the fee payment it carries.
-
-Checks 11-12 (2026-10-06 — what an edit outside the application leaves):
-
- 11. NOTE — a date-only field (``date``, ``cleared_date``) carrying a time of
-     day. The model stores both at midnight UTC on every path, so any other
-     value was written outside it — the Firestore console edits in LOCAL
-     time, and « 2026-09-01 at 7 PM » is stored 2026-09-01T23:00Z. Every
-     reader still takes its UTC day, and the art. 38 sheet orders by day
-     since the same change (``models/trust.register_order``); before it, the
-     sheet sorted on the full timestamp and printed such an entry after the
-     rest of its day, its frozen balance out of place.
- 12. ÉCART — the numbering. Every number from 1 to the account's counter
-     must be on an entry, and the counter cannot be behind the highest one.
-     The application never deletes a trust entry, so a missing number is an
-     entry deleted outside it: the art. 38 register is incomplete, even when
-     the frozen balances around the gap still add up (a pair that cancelled
-     out) — which is exactly why it needs its own check. The gap is
-     :class:`~scripts.findings_review.Reviewable`: restored from a backup, it
-     disappears; explained instead, the lawyer records the explanation in
-     the review file. A counter behind the highest number would make the
-     next entry reuse a number; that one is never reviewable.
+Exit 1 on écart, 2 on notes only, 0 when clean. Supports ``--revue FICHIER``.
 """
 
 import argparse
@@ -166,26 +34,16 @@ from scripts.findings_review import Reviewable, report
 from tz import to_mtl
 from utils.deadlines import today_mtl
 
-# Every entry the LAST pass of :func:`collect` read, by id — what a finding's
-# review key binds to (:func:`scripts.findings_review.finding_key`).
+# Entries read during the last collect(), keyed by id for finding_key().
 _LAST_ENTRIES: dict[str, dict] = {}
 
-# The instant the as-of reconciliation rework was committed (945572a,
-# « Fidéicommis : conciliation rétroactive (as-of) », 2026-07-29 22:37:43
-# -04:00). A reconciliation completed before it ran the old completion code.
+# Cutoff instant separating legacy non-as-of reconciliations from current ones.
 AS_OF_REWORK_AT = datetime(2026, 7, 30, 2, 37, 43, tzinfo=timezone.utc)
 
-# The instant the D-4 rule was committed (e719588, « un paiement d'honoraires
-# nomme son compte d'administration », 2026-08-17 11:23:44 -04:00): from then
-# on a fee payment could not be written without naming the admin account its
-# recette goes to. One written before it may have none (check 10).
+# Cutoff instant when naming an administration account became mandatory on fee payments.
 D4_RULE_AT = datetime(2026, 8, 17, 15, 23, 44, tzinfo=timezone.utc)
 
-# The trust purpose whose money lands in the administration register.
 _FEE_PAYMENT_PURPOSE = "virement_honoraires"
-
-# The purposes an entry can be BORN compensée under (a transfer leg, and the
-# correction of a two-leg transfer): cleared at creation, never by a clear.
 _BORN_CLEARED_PURPOSES = (trust.TRANSFER_PURPOSE, trust.REVERSAL_PURPOSE)
 
 
@@ -251,13 +109,7 @@ def _born_cleared(tx: dict) -> bool:
 
 
 def _legacy_transfer_leg(tx: dict, stored: int, expected: int, by_sequence: dict) -> bool:
-    """The one check-1 mismatch that is history: the FIRST leg of a two-leg
-    inter-dossier transfer written before lot 5, which stored the pair's net
-    balance — high by exactly its amount — where the running balance after a
-    déboursé is lower. Recognized by its whole signature, never by a figure
-    alone: a transfer déboursé, linked to a recette leg of the same transfer
-    that is the NEXT sequence (both legs are written together), and a
-    difference of exactly the amount. Anything else is an écart."""
+    """True for legacy first-leg inter-dossier transfers that froze the pair's net balance."""
     if tx.get("purpose") != trust.TRANSFER_PURPOSE or tx.get("direction") != "déboursé":
         return False
     pair_id = tx.get("related_transaction_id")
@@ -483,11 +335,7 @@ def _check_history_rules(
     aid: str, txs: list[dict], by_period: list[dict], invoices: dict,
     problems: list, notes: list, payees: list[str],
 ) -> None:
-    """Check 8. ``payees`` — the names a fee payment may carry (D23: the
-    firm profile's), read ONCE per run by :func:`collect` through
-    ``fee_payment.guard_fee_payees`` — strictly, never the fail-open display
-    list. Empty skips the payee check: an empty profile names no rule, and
-    an unreadable one is an écart :func:`collect` has already reported."""
+    """Check 8 historical rule audits (empty *payees* skips payee matching)."""
     by_id = {t.get("id"): t for t in txs}
     refunds_by_receipt: dict = defaultdict(int)
     for t in txs:
@@ -500,7 +348,7 @@ def _check_history_rules(
         purpose = tx.get("purpose")
         is_correction = purpose == trust.REVERSAL_PURPOSE or bool(tx.get("reverses_id"))
 
-        # The lock floor on create / reverse / transfer (D14).
+        # Lock floor on create / reverse / transfer.
         created_at = _instant(tx.get("created_at"))
         d = _day(tx.get("date"))
         if created_at is not None and d is not None:
@@ -517,7 +365,6 @@ def _check_history_rules(
                     )
                     break
 
-        # A correction is never reversed again (lot 0b).
         if is_correction and tx.get("reversed_by_id"):
             notes.append(
                 f"{where}: correction contre-passée à son tour (par "
@@ -526,7 +373,6 @@ def _check_history_rules(
                 f"fidéicommis sans facture ni recette d'administration."
             )
 
-        # A two-leg transfer reverses whole (lot 0b).
         if trust.is_transfer_pair_leg(tx) and tx.get("reversed_by_id"):
             other = by_id.get(tx.get("related_transaction_id"))
             if other is None or not other.get("reversed_by_id"):
@@ -537,11 +383,6 @@ def _check_history_rules(
                     f"dossier a bougé, sans mouvement bancaire ni contrepartie."
                 )
 
-        # A SINGLE-leg « virement inter-dossiers » (the create form offered
-        # the purpose): one dossier's balance moved with no linked counter-
-        # leg. Still reversible alone; the purpose is reserved to the
-        # two-leg transfer since decision D24 (2026-09-29), so every such leg
-        # is history (design review, S1).
         if (purpose == trust.TRANSFER_PURPOSE and not is_correction
                 and not tx.get("related_transaction_id")):
             notes.append(
@@ -552,13 +393,6 @@ def _check_history_rules(
                 f"a été inscrite."
             )
 
-        # An objet whose NAME contradicts the sens (« Dépôt du client » paid
-        # out, « Remise au client » paid in): the connector refused the pair
-        # from lot 5b, the MODEL refuses it for every caller since decision
-        # D24 (2026-09-29) — the web form included —, so every such entry is
-        # history. From the MODEL's map, never a copy (the lot 5a review).
-        # Listed whatever the status: the register prints the line either
-        # way.
         implied = trust.PURPOSE_DIRECTIONS.get(purpose)
         if implied and tx.get("direction") != implied:
             notes.append(
@@ -570,8 +404,7 @@ def _check_history_rules(
                 f"décision D24 (2026-09-29)."
             )
 
-        # The three withdrawal rules — never on a correction, never on an
-        # annulée entry (that cheque never left the account).
+        # Withdrawal rules exclude corrections and annulled cheques.
         if is_correction or tx.get("status") == "annulée":
             continue
         method = tx.get("method", "")
@@ -607,8 +440,6 @@ def _check_history_rules(
                     f"cents — la provision est comptée deux fois (refusé depuis "
                     f"le lot 0b)."
                 )
-            # D21 (2026-09-29): the funds of one client never settle the
-            # invoice of another — ids only, never a name.
             invoice_client = str((invoice or {}).get("client_id") or "").strip()
             if invoice and invoice_client and invoice_client != tx.get("client_id"):
                 notes.append(
@@ -618,9 +449,6 @@ def _check_history_rules(
                     f"{invoice_client} du dossier — refusé depuis la décision "
                     f"D21 (2026-09-29)."
                 )
-        # D23 (2026-09-29, art. 58): the payee is the lawyer or his firm, as
-        # the firm profile names them. Listed without the name (a payee may
-        # be a person); an empty profile lists nothing — it names no rule.
         if (purpose == "virement_honoraires" and payees
                 and fee_payment.match_fee_payee(tx.get("counterparty"), payees) is None):
             notes.append(
@@ -712,19 +540,11 @@ def _admin_rows_by_trust_link(problems: list) -> Optional[tuple[dict, list]]:
 
 
 def _manual_recettes(fee: dict, unlinked: list) -> list[dict]:
-    """The UNLINKED standing recettes that can be the one the lawyer entered
-    by hand for *fee* — the model's predicate since lot B
-    (``models/fee_payment.manual_recette_candidates``, which the financial
-    statements share). A candidate turns a missing link into a NOTE to
-    confirm, never into a silent pass."""
+    """Unlinked standing admin recettes that may correspond manually to *fee*."""
     return fee_payment.manual_recette_candidates(fee, unlinked)
 
 
 def _admin_standing(row: dict) -> bool:
-    """An admin recette whose effect still stands: neither annulée nor
-    contre-passée (a compensée recette corrected by contre-passation stays
-    « compensée » with ``reversed_by_id`` set — the ``sum_invoice_receipts``
-    predicate)."""
     return row.get("status") != "annulée" and not row.get("reversed_by_id")
 
 
@@ -741,8 +561,6 @@ def _check_fee_payment_linkage(
         standing_total = sum(int(r.get("amount", 0)) for r in standing)
         fee_standing = tx.get("status") != "annulée" and not tx.get("reversed_by_id")
 
-        # D16 on history: the money reaches the operations account on or
-        # after the day it leaves trust, never before.
         fee_day = _day(tx.get("date"))
         for r in standing:
             r_day = _day(r.get("date"))
@@ -955,22 +773,7 @@ STABLE_READ_ATTEMPTS = 3
 
 
 def _write_marks() -> dict:
-    """The ``update_time`` of every trust and administration ACCOUNT.
-
-    The checks read the registers in several NON-transactional passes — the
-    accounts (their denormalized balances) first, then each account's
-    entries, then the dossiers, then the administration register. A write
-    committed between two of those reads (the lawyer in another tab, Claude
-    through the connector) makes a stored figure read BEFORE it disagree
-    with the entries read AFTER it: an « écart » no data carries. Every
-    write to either register rewrites its account in the same transaction
-    (a creation, a clear, a reversal, a transfer, a reconciliation's
-    completion — the balance, or at least the etag the reconciliation
-    sentinel watches; ``test_chaque_ecriture_des_deux_registres_deplace_le_
-    releve`` pins it verb by verb), so two equal marks around a pass prove
-    no register write committed during it. A read failure raises: the run
-    then stops loudly, never concludes.
-    """
+    """Read ``update_time`` of all trust and admin accounts to detect concurrent writes."""
     marks: dict = {}
     for collection in (trust.ACCOUNTS_COLLECTION, admin_ledger.ACCOUNTS_COLLECTION):
         for snap in db.collection(collection).stream():
@@ -1024,11 +827,7 @@ def collect() -> tuple[list[str], list[str]]:
     invoices: dict = {}
     fee_payments: list[tuple[str, dict]] = []
     bridged_advances: list[tuple[str, dict]] = []
-    # D23 — the accepted payees, read ONCE and STRICTLY: a check that cannot
-    # read must say so. Degraded to the deploy-time seed (the fail-open
-    # reader every RENDER of the profile uses), it judged the register
-    # against names the lawyer may have cleared or replaced — a note built
-    # out of a failed read, or a clean run where the check never ran.
+    # Strict payee allowlist from settings/cabinet (never fail-open fallback).
     try:
         payees = fee_payment.guard_fee_payees()
     except settings_model.CabinetIllisible:
@@ -1151,7 +950,7 @@ def collect() -> tuple[list[str], list[str]]:
     # 9. Per-client balances from the dossier side, and shortfalls.
     _check_client_balances(couple_rows, dossier_book, problems)
 
-    # 10. Every fee payment's administration recette (D-4), both directions.
+    # 10. Every fee payment's administration recette, both directions.
     admin_rows = _admin_rows_by_trust_link(problems)
     if admin_rows is not None:
         by_link, unlinked = admin_rows

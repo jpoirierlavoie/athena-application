@@ -1,7 +1,4 @@
-{# Gabarit cadre commun pour tous les courriels sortants du portail client.
-   Utilisé par les 11 modèles HTML de réception / RDV / accusés via
-   {% extends "reception/_courriel_cadre.html" %}. Styles EN LIGNE uniquement :
-   les clients de messagerie ignorent les classes CSS et les balises <style>. #}
+{# Gabarit cadre commun des courriels du portail (styles en ligne uniquement). #}
 {% set _en = (lang is defined and lang == 'en') %}
 {% set _cab_titre = firm_name if (firm_name is defined and firm_name) else (cabinet.organisation or cabinet.nom if (cabinet is defined and cabinet) else '') %}
 <div style="background-color: #F3F4F6; padding: 20px 12px; font-family: Arial, sans-serif; color: #111827;">

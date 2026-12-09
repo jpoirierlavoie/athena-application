@@ -1,25 +1,14 @@
-"""Invitations du portail client — base Firestore NOMMÉE « portail » (spec L1 §5).
+"""Invitations du portail client — base Firestore nommée « portail ».
 
-Single-writer principle: the MAIN service writes everything (creation,
-statuses, submission entries, the accusé marker); the portal service only
-READS this database and signals through Cloud Tasks. This module is that
-single write path.
+Single-writer principle: the main service performs all writes while the portal
+service only reads this database and signals via Cloud Tasks. Uses its own lazy
+``firestore.Client(database=...)`` (not ``models.db`` or ``firebase_admin``)
+so imports succeed even before provisioning.
 
-The client targets the named database « portail » through its own lazy
-``firestore.Client(database=...)`` — deliberately NOT the ``models.db``
-default-database singleton, and deliberately not ``firebase_admin.firestore``
-(whose ``database_id`` support varies by version — spec §5). Lazy so
-importing this module never requires the database to exist: until
-provisioning creates it (DEPLOYMENT.md §6.9), every function degrades (None / empty / False) and the
-routes show French empty states instead of crashing.
-
-Confidentiality trap (spec §5): every field of an invitation document is
-readable by the PUBLIC portal service. Nothing beyond the necessary ever
-goes in — ``display_label`` is the ONLY designation the client sees (no
-dossier title revealing the opposing party, no internal memo).
-
-No ``etag`` — the collection is not DAV-exposed (documented exception, like
-the OAuth collections).
+Confidentiality boundary: every invitation field is readable by the public
+portal service, so only minimal display data (``display_label`` etc.) is
+stored here — never opposing-party titles or internal memos. Documented Rule 7
+exception (no ``etag``, not DAV-exposed).
 """
 
 import logging
@@ -89,7 +78,7 @@ def _col():
 
 
 def est_expiree(invitation: dict, now: Optional[datetime] = None) -> bool:
-    """Logical expiry (spec §5) — no « expirée » status is ever written."""
+    """Logical expiry — no ``expirée`` status is ever persisted."""
     expires_at = invitation.get("expires_at")
     if expires_at is None:
         return True
@@ -106,14 +95,11 @@ def langue_de(invitation: Optional[dict]) -> str:
 
 
 def peut_relancer(invitation: dict) -> bool:
-    """May another sign-in link be sent for this invitation? (D-2 + D-4)
+    """May another sign-in link be sent for this invitation?
 
-    MIRRORS ``client.services.invitations.peut_relancer`` — the two services
-    MUST agree. If the portal enqueued a renvoi that this side refused, the
-    handler would drop it with a 200 while the client read « un nouveau lien
-    vient d'être transmis »: a phantom email. The statut vocabulary and the
-    cap both come from ``client/config.py``, which both services import, so
-    there is no third hand-maintained copy.
+    Must match ``client.services.invitations.peut_relancer`` (both import
+    status constants and caps from ``client/config.py``) so the portal never
+    promises an email that the main handler silently drops.
     """
     return (
         invitation.get("statut") in STATUTS_SESSION
@@ -123,19 +109,11 @@ def peut_relancer(invitation: dict) -> bool:
 
 
 def prefill_depuis_partie(partie: Optional[dict]) -> Optional[dict]:
-    """Snapshot d'une partie destiné au formulaire d'ouverture (L3 §2).
+    """Liste blanche de champs d'une partie pour préremplir le portail.
 
-    LISTE BLANCHE, jamais une copie du document. Tout ce qui entre ici devient
-    lisible par le service PUBLIC du portail (piège §5) : ni notes, ni
-    conformité/KYC, ni liaison de dossier — et pas la date de naissance non
-    plus, que le client retapera. Ce sont ses propres coordonnées, qu'il ne
-    verra qu'après s'être authentifié sur son invitation.
-
-    L'occupation, le poste et l'employeur d'une personne physique (2026-11-05)
-    en font partie au même titre : ce sont ses réponses, que le formulaire lui
-    redemande. Jamais les coordonnées de l'employeur, que le portail ne
-    recueille pas. Réserve connue : un employeur qui serait aussi partie
-    adverse reste nommé dans l'invitation, comme l'adresse du client l'est.
+    Seules les coordonnées et renseignements demandés au formulaire sont
+    exposés au service public du portail : aucune note, donnée KYC ni liaison
+    de dossier, ni coordonnées de l'employeur (seulement nom/poste/occupation).
     """
     if not partie:
         return None
@@ -176,12 +154,9 @@ def creer_invitation(
 ) -> tuple[Optional[dict], list[str]]:
     """Create an invitation document (statut « envoyée »).
 
-    ``client_name`` is the sender name shown on the accusé bordereau. It is
-    portail-readable (confidentiality trap §5) — a low-sensitivity string on
-    par with the ``email`` already stored; the richer contact (address,
-    phone) is NEVER stored, only resolved main-side from ``partie_id`` when
-    the accusé is built. For ``type == "rdv"``, opposing parties, phone,
-    topic, discussion points, and custom agenda stay strictly in the bucket.
+    ``client_name`` is stored for the accusé bordereau (comparable to ``email``);
+    richer contact fields and RDV conflict/phone/agenda details never leave the
+    main service.
     """
     errors: list[str] = []
     if type_ not in VALID_TYPES:
@@ -231,10 +206,7 @@ def creer_invitation(
         "quota_mb": PORTAIL_MAX_TOTAL_MB,
         "soumissions": [],
         "accuses": {},
-        # Instantané NON SENSIBLE pour préremplir le formulaire d'ouverture
-        # (L3). Toujours passer par prefill_depuis_partie : ce document est lu
-        # par le service PUBLIC. Chaque valeur est assainie et bornée, comme
-        # tout ce qui traverse cette frontière.
+        # Instantané non sensible pour préremplir le portail public : assaini et borné.
         "prefill": (
             {
                 str(c): sanitize(str(v), max_length=200)
@@ -365,12 +337,7 @@ def lister_invitations(
     statuts: Optional[tuple[str, ...]] = None,
     limit: int = _LISTE_MAX,
 ) -> list[dict]:
-    """Bounded newest-first listing.
-
-    Single-field order only (automatic index); the type/status filters are
-    applied in Python so no composite index is ever needed on the named
-    database (spec §9.1).
-    """
+    """Bounded newest-first listing using single-field index with Python filtering."""
     try:
         snaps = (
             _col()
@@ -457,19 +424,10 @@ def ajouter_soumission(
 ) -> bool:
     """Append a submission entry if that batch is not recorded yet.
 
-    Transactional read-modify-write (an ArrayUnion cannot express « append
-    if absent » because ``recu_at`` differs per attempt). Idempotent: a
-    replayed task or a reconciliation replay leaves an existing entry alone.
-
-    The statut is promoted to « soumise » ONLY from a live statut. Writing it
-    unconditionally used to be inert — the upload gate was « envoyée »/
-    « ouverte », so an invitation knocked back to « soumise » stayed shut. Now
-    that D-2 makes « soumise » an upload-capable statut (STATUTS_SESSION), an
-    unconditional write would UNDO A REVOCATION: a late task or a 15-minute
-    reconciliation replay would lift « révoquée » back into a usable state,
-    and ``peut_relancer`` would even mint a fresh sign-in link for it. The
-    submission is still recorded — the register must stay faithful; only the
-    statut is left alone.
+    Idempotent transactional read-modify-write (``ArrayUnion`` cannot match on
+    varying ``recu_at``). Promotes ``statut`` to « soumise » only from a live
+    session status so late task/reconciliation replays cannot un-revoke
+    ``révoquée`` invitations.
     """
     ref = _col().document(inv_id)
     transaction = _pdb().transaction()
@@ -508,12 +466,10 @@ def ajouter_soumission(
 
 
 def poser_accuse(inv_id: str, batch: str) -> bool:
-    """Transactional test-and-set on ``accuses[batch]`` (spec §8.3.e).
+    """Transactional test-and-set on ``accuses[batch]``.
 
-    Returns True exactly ONCE per (invitation, batch) — the single guard of
-    the single non-idempotent effect (the accusé email). Also protects a
-    replayed task racing the reconciliation. Any failure → False (fail
-    closed: better a missing accusé, replayed later, than a duplicate).
+    Returns True once per ``(invitation, batch)`` to guard accusé email delivery
+    across replayed tasks and reconciliation; fails closed to False on error.
     """
     ref = _col().document(inv_id)
     transaction = _pdb().transaction()

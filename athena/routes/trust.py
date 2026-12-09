@@ -1,10 +1,7 @@
-"""Trust accounting routes — « comptabilité en fidéicommis » (Phase K).
+"""Trust accounting routes — « comptabilité en fidéicommis ».
 
-Journal de caisse + carte-client (two views of one register), account
-management, bank reconciliation, and CSV/PDF exports. All @login_required,
-French UI. Standard POST+redirect with inline error boxes; HTMX only for the
-autocompletes and the reconciliation live variance. No request-size or CSRF
-exemption is needed (ordinary form POSTs).
+Journal de caisse + carte-client, account management, bank reconciliation,
+and CSV/PDF exports. All @login_required; French UI.
 """
 
 import json
@@ -98,8 +95,6 @@ _is_htmx = is_htmx
 _parse_date = parse_date_input
 
 
-# Amount parsing lives in utils.format_fr — this module's copy and admin
-# ledger's had silently DRIFTED on narrow-NBSP handling (audit 2026-08-26).
 _parse_cents = parse_cents_or_none
 
 
@@ -117,20 +112,12 @@ def _labels() -> dict:
         "valid_directions": VALID_DIRECTIONS,
         "valid_tx_statuses": VALID_TX_STATUSES,
         "valid_account_types": VALID_ACCOUNT_TYPES,
-        # MONTRÉAL, not UTC: the model refuses a future date on today_mtl(),
-        # so a UTC « today » would make the form's own default bounce every
-        # evening after 20:00 EDT (admin_ledger's _labels has the same line).
+        # Rule 5: Montréal today avoids post-20:00 EDT future-date refusals.
         "today": today_mtl().strftime("%Y-%m-%d"),
     }
 
 
-#: The purposes the entry form offers, in its « Objet » menu's order: every
-#: purpose but the two the model reserves — « correction » (a reversal mints
-#: it) and, since decision D24 (2026-09-29), « virement inter-dossiers »,
-#: which only the two-leg transfer screen writes
-#: (``trust.create_inter_dossier_transfer``) — family by family
-#: (``trust.PURPOSE_FAMILIES``, 2026-11-11), the table's order inside each.
-#: « Avance d'honoraires » stays first: the form's default.
+#: Entry form purposes ordered by family, excluding reserved system purposes.
 ENTRY_FORM_PURPOSES = tuple(
     p for family in trust.PURPOSE_FAMILIES
     for p, purpose_type in trust.PURPOSE_TYPES.items()
@@ -140,23 +127,7 @@ ENTRY_FORM_PURPOSES = tuple(
 
 
 def _entry_form_extras(method: str = "", *, entry=None, errors=()) -> dict:
-    """What the entry form needs beyond the labels (D23, D24): the purposes
-    it offers, grouped by family for the « Objet » menu; the direction each
-    unambiguous purpose implies (the model's map, plus the fee payment,
-    always a déboursé) so the form sets the sens when the objet is chosen;
-    the payees a fee payment may name — the lawyer and his firm, as the
-    firm profile names them (art. 58) — with the one preselected: the
-    model's default for *method*, the mode the form shows (« virement »
-    when none was posted) — the firm on a transfer, the lawyer on a
-    cheque (art. 58).
-
-    And the counterparty field (2026-11-11): its label by direction
-    (``trust.PAYEE_LABELS``), the purposes whose field a NEW entry
-    pre-fills — with the chosen client, or with the account's bank — and
-    those whose dossier may stay empty. *entry* is what the form shows (a
-    refused POST's data), *errors* its refusals: the pre-fill applies only
-    with no errors and no counterparty arriving with the page (D6). Both
-    renders call this one helper, so every key is on both paths."""
+    """Build form metadata (purposes, direction hints, art. 58 payees, counterparty prefill)."""
     directions = dict(trust.PURPOSE_DIRECTIONS)
     directions[trust.FEE_PAYMENT_PURPOSE] = "déboursé"
     shown = entry or {}
@@ -190,7 +161,7 @@ def _entry_form_extras(method: str = "", *, entry=None, errors=()) -> dict:
             shown.get("direction") or VALID_DIRECTIONS[0], trust.PAYEE_LABEL_FALLBACK),
         "dossier_optional": (shown.get("purpose") or ENTRY_FORM_PURPOSES[0])
                             in optional_dossier,
-        # « Que fait chaque type ? » (lot 7).
+        # « Que fait chaque type ? » link.
         "types_url": types_ecritures_url(),
     }
 
@@ -222,7 +193,7 @@ def _account_header(account: dict) -> dict:
         "in_transit_count": len(in_transit),
         "in_transit_total": sum(int(e.get("amount", 0)) for e in in_transit),
         "last_reconciliation_date": last_date,
-        # Aucune conciliation n'est due après clôture (revue 2026-08-15).
+        # Closed accounts require no reconciliation.
         "reconciliation_overdue": (
             False if account.get("status") == "fermé"
             else trust._reconciliation_overdue(last_date)
@@ -255,7 +226,7 @@ def dossier_search() -> str:
 @trust_bp.route("/client-search")
 @login_required
 def client_search() -> str:
-    """Clients of ONE dossier only (§4.3 scope) — funds are held for a client."""
+    """Return clients belonging to one dossier."""
     dossier_id = request.args.get("dossier_id", "").strip()
     if not dossier_id:
         return '<div class="px-3 py-2 text-sm text-gray-500">Choisissez d\'abord un dossier</div>'
@@ -278,12 +249,7 @@ def client_search() -> str:
 @trust_bp.route("/counterparty-suggest")
 @login_required
 def counterparty_suggest():
-    """The counterparty field's suggestions for the « Objet » chosen — its
-    sources in the declared table (``trust.PURPOSE_TYPES``, lot 6 of
-    2026-11-11), with the dossier the form shows; TEXT, stored as typed,
-    never a key. A request without a purpose (a page rendered before lot
-    6) gets the dossier's parties, as before. A purpose the table ignores,
-    or one that suggests nothing, answers an empty list and reads nothing."""
+    """Return counterparty suggestions for the chosen purpose and dossier."""
     purpose = request.args.get("purpose", "")
     typed = request.args.get("counterparty", "")
     if not purpose:
@@ -327,22 +293,13 @@ def journal():
     pagination = None
     truncated = False
     if filtered:
-        # The COMPLETE register of the period (2026-11-10) — the reader the
-        # art. 38 sheet prints, its dates pushed to Firestore and its
-        # truncation REPORTED —, then newest first, one page at a time. The
-        # old path read the account's oldest 600 entries and kept 200, so a
-        # filter silently lost every later entry.
+        # Read full period register (reporting truncation) before reversing/paging.
         rows, truncated = trust.list_register(account_id, date_from, date_to)
         if status:
             rows = [r for r in rows if r.get("status") == status]
         if direction:
             rows = [r for r in rows if r.get("direction") == direction]
-        # The unfiltered journal's own order, newest sequence first: the
-        # order the stored balances were frozen in, so a filter never
-        # reorders the rows its « Solde » chains through. list_register
-        # returns the art. 38 sheet's (day, sequence) order — the same
-        # whenever days never decrease in sequence order (integrity check 7),
-        # not for a date edited outside the model.
+        # Preserve frozen-balance sequence order when unfiltered.
         rows.sort(key=lambda r: int(r.get("sequence") or 0), reverse=True)
         rows, pagination = paginate(rows, request.args.get("page", 1, type=int))
         pagination["url"] = url_for("trust.journal")
@@ -412,9 +369,7 @@ def _entry_form_data() -> dict:
         "reference": f.get("reference", "").strip(),
         "description": f.get("description", "").strip(),
         "date": _parse_date(f.get("date", "")),
-        # D16 (lot 5a) — the day the fees reached the operations account;
-        # blank = the trust date. The raw text rides along so a refusal's
-        # re-render shows what was typed.
+        # Optional fee deposit date at administration (defaults to trust date).
         "admin_date": _parse_date(f.get("admin_date", "")),
         "admin_date_raw": f.get("admin_date", "").strip(),
     }
@@ -460,26 +415,12 @@ def _resolve_cash_receipt(data: dict) -> list[str]:
 
 
 def _factures_emises(dossier_id) -> list[dict]:
-    """Factures ÉMISES du dossier, pour le sélecteur du paiement d'honoraires.
-
-    Exactement les statuts que la vérification transactionnelle accepte
-    (models.trust._ISSUED_INVOICE_STATUSES), avec le solde dû qu'elle
-    plafonne. Le sélecteur n'est qu'une aide à la transcription — depuis le
-    retour au schéma annuel (décision 2026-08-12), DEUX formes de numéros
-    coexistent dans le registre — et le verdict final reste
-    services.comptabilite.resolve_fee_invoice (lecture STRICTE) + la
-    transaction du paiement d'honoraires.
-    """
+    """Return issued dossier invoices eligible for fee transfer picker (fail-open)."""
     if not dossier_id:
         return []
     from models.invoice import balance_of, list_invoices, standing_write_offs
 
-    # balance_of (amount_due − amount_paid), never the frozen amount_due:
-    # the figure shown must be the one the transactional cap enforces, or
-    # the picker itself invites an over-transfer of the client's funds on a
-    # partially paid invoice (2026-08-13 review). Fully paid → not offered.
-    # Nor an invoice where a radiation stands (lot 3b): the transaction
-    # refuses it (facture_radiee) until « Annuler la radiation ».
+    # Cap at live balance_of; exclude paid invoices and standing write-offs.
     out = []
     for inv in list_invoices(dossier_id=dossier_id):
         if inv.get("status") not in trust._ISSUED_INVOICE_STATUSES:
@@ -492,9 +433,7 @@ def _factures_emises(dossier_id) -> list[dict]:
         out.append({
             "invoice_number": inv.get("invoice_number", ""),
             "solde_fmt": format_cents_fr(solde),
-            # Shown but NOT selectable — the transaction refuses a fee
-            # payment on an invoice that imputes a provision (D14), and a
-            # silently missing invoice would leave the lawyer guessing why.
+            # Displayed disabled when invoice already draws on a trust provision.
             "provision": int(inv.get("retainer_applied") or 0) > 0,
         })
     return out
@@ -552,9 +491,7 @@ def entry_create():
         request.form.get("staged_receipt_name", "").strip()
         or (staged_objet.rsplit("/", 1)[-1] if "/" in staged_objet else "recu")
     )
-    # correction is reserved for reversals — refuse it at the route (spec §7).
-    # (virement_inter_dossiers is reserved too since D24, and refused by the
-    # MODEL with its own message, naming the transfer screen.)
+    # Reserve system-only reversal and inter-dossier transfer purposes.
     if data.get("purpose") == "correction":
         data["purpose"] = ""
     errors = _resolve_cash_receipt(data)
@@ -570,13 +507,7 @@ def entry_create():
         payload = {k: v for k, v in data.items()
                    if k not in ("cash_receipt_sequence", "admin_date", "admin_date_raw")}
         if fee_payment:
-            # ONE transaction (lot 5a): the trust entry, its recette at the
-            # administration account — REQUIRED (D-4), the model refuses
-            # without it — at its own deposit date (D16), and the invoice's
-            # payment. A refusal on EITHER side writes nothing: the old route
-            # committed the withdrawal first and followed with a fail-open
-            # recette under a banner. The paper-invoice path stays the
-            # lawyer's (decision 2026-07-17), atomic with its recette too.
+            # Single transaction commits trust debit, admin receipt, and invoice payment.
             report = comptabilite.enregistrer_paiement_honoraires(
                 payload, admin_account_id=admin_account_id,
                 admin_date=data["admin_date"], allow_external_ref=True,
@@ -641,12 +572,7 @@ _TRUST_LOCAL_WARNINGS = {
 
 
 def _warning_param(codes: list) -> dict:
-    """The service's warning CODES across the POST → redirect, for the
-    detail page to say (lot 5a review — a warning the route dropped was one
-    the lawyer never read: on the web, the check that a fee payment draws on
-    the invoiced client's own funds was no check at all). Codes only: the
-    texts are ``comptabilite.WARNING_MESSAGES``, and a URL never carries a
-    client's name."""
+    """Return URL query dict with closed warning codes only (never client names)."""
     known = [
         c for c in codes
         if c in comptabilite.WARNING_MESSAGES or c in _TRUST_LOCAL_WARNINGS
@@ -679,12 +605,7 @@ def entry_detail(tx_id: str):
         trust.get_transaction(entry["related_transaction_id"])
         if entry.get("related_transaction_id") else None
     )
-    # A fee payment's recette at the administration account (written in the
-    # same transaction, models/fee_payment) — and a correction of one, its
-    # original's. Read through the registers' door (services/comptabilite:
-    # this blueprint reaches no admin_ledger function, pinned by
-    # tests/test_admin_integration.py), strictly, only for those entries; a
-    # failed read says « indisponible » and the page still answers (lot 8).
+    # Read linked admin receipt strictly via services/comptabilite (pinned boundary).
     fee_tx_id = None
     if entry.get("purpose") == trust.FEE_PAYMENT_PURPOSE or entry.get("admin_transaction_id"):
         fee_tx_id = entry.get("id")
@@ -905,11 +826,7 @@ def entry_clear(tx_id: str):
     # that default HERE — the service itself requires a statement date.
     cleared_date = _parse_date(request.form.get("cleared_date", "")) or _today_default()
     errors = comptabilite.compenser_fideicommis([tx_id], cleared_date)["errors"]
-    # A refusal used to be DISCARDED here: the page came back unchanged and
-    # nothing said the entry had not been cleared. It now travels on the
-    # redirect (a plain POST → 302 → GET; the detail page reads ?erreur=),
-    # MERGED into the return_to's own query (routes/_helpers.with_query: a
-    # filtered journal keeps its filters, a stale ?erreur= is replaced).
+    # Preserve return_to query filters and pass refusal via ?erreur= (Rule 8).
     return redirect_after_post(
         with_query(return_to, erreur=errors[0] if errors else ""))
 
@@ -941,17 +858,7 @@ def entry_reverse_confirm(tx_id: str):
 
 def _render_reverse_confirm(entry: dict, errors: list[str], *,
                             stale: bool = False, reason: str = "") -> str:
-    """The confirmation page, told what the model WILL do: refuse outright
-    (a correction, an entry already reversed — no form is offered), or
-    reverse both legs of an inter-dossier transfer at once. The model stays
-    the verdict; this only keeps the page from promising something else.
-
-    The form carries the entry's etag (lot 5b review): what the page says —
-    both entries annulée, or a reversal en circulation — depends on the
-    status it was rendered from, and the connector now clears entries. A
-    submission made on a status that changed since is refused by the model
-    (``stale``); the page is then rendered again over the entry as it is
-    NOW, with its current etag, and the lawyer confirms knowingly."""
+    """Render reversal confirmation page reflecting current status and etag."""
     refusal = trust.reversal_refusal(entry)
     both_legs = False
     if refusal is None and trust.is_transfer_pair_leg(entry):
@@ -971,15 +878,9 @@ def _render_reverse_confirm(entry: dict, errors: list[str], *,
 @login_required
 def entry_reverse(tx_id: str):
     reason = request.form.get("reason", "").strip()
-    # D9 (lot 5b review): the version the confirmation page described. None
-    # for a page rendered before the field — the model then checks nothing,
-    # as before; a malformed value is a French 400 and nothing runs.
+    # Concurrency etag check (Rule 7).
     expected = edit_conflict.submitted_etag()
-    # A fee payment reverses with its administration recettes and their
-    # invoices' payments in ONE transaction (lot 5a) — the service chooses
-    # the path on a STRICT read of the entry. The old route reversed the
-    # trust leg, then each recette after the commit, fail-open, under a
-    # banner when one did not follow.
+    # Fee payment reversal commits linked admin and invoice updates atomically.
     report = comptabilite.contrepasser_ecriture_fideicommis(
         tx_id, reason, expected_etag=expected)
     if report["errors"]:
@@ -1039,9 +940,7 @@ def card(dossier_id: str, client_id: str):
         return render_template("errors/404.html"), 404
     date_from = _parse_date(request.args.get("date_from", ""))
     date_to = _parse_date(request.args.get("date_to", ""))
-    # Newest first, one page at a time (2026-11-10), over the card's
-    # COMPLETE read — its truncation reported, never silent. The card's
-    # exports keep list_card_transactions: oldest first, whole.
+    # Reverse chronological paging over complete read (truncation reported).
     rows, truncated = trust.list_card_register(
         dossier_id, client_id, date_from, date_to)
     rows.reverse()
@@ -1170,9 +1069,6 @@ def _account_form_data() -> dict:
 @trust_bp.route("/conciliations/")
 @login_required
 def reconciliations_list():
-    # « Relevés manquants » (2026-11-10): the catch-up of the statements a
-    # completed reconciliation lacks — counted and filtered over the WHOLE
-    # list this page reads (no cap), by the model's one predicate.
     recs = trust.list_reconciliations()
     releve = releve_routes.list_filter()
     return render_template(
@@ -1261,15 +1157,7 @@ def reconciliation_complete(rec_id: str):
 @trust_bp.route("/conciliations/<rec_id>/abandonner", methods=["POST"])
 @login_required
 def reconciliation_abandon(rec_id: str):
-    """Abandon a draft reconciliation — the escape hatch a brouillon lacked
-    (an unbalanceable draft used to block the account forever, the
-    one-brouillon guard having no other exit).
-
-    A refusal re-renders its worksheet; a worksheet that cannot be re-read
-    lands on the list, which SAYS the abandon was not confirmed (the
-    refusals lot, 2026-11-06 — it used to land there without a word, like
-    an abandon) — unless the model found it gone: the list, quietly. Both
-    landings answer through ``redirect_after_post`` (Rule 8)."""
+    """Abandon a draft reconciliation; redirect refusals/deletes via Rule 8."""
     ok, errors = trust.delete_reconciliation(rec_id)
     if errors:
         current = trust.get_reconciliation(rec_id)
@@ -1287,10 +1175,7 @@ def reconciliation_abandon(rec_id: str):
 
 
 
-# ── The bank statement a reconciliation rests on (2026-11-10) ──────────────
-# Four twin URLs, one-line calls into routes/_releve_conciliation — every
-# rule is models/releve_conciliation's (art. 32: required to complete,
-# frozen once completed).
+# ── Bank statement uploads ─────────────────────────────────────────────────
 
 
 @trust_bp.route("/conciliations/<rec_id>/releve/televersement", methods=["POST"])
@@ -1317,15 +1202,11 @@ def reconciliation_statement_consult(rec_id: str):
     return releve_routes.consult(rc.TRUST, rec_id)
 
 
-# ── Exports (spec §8) — TWO-column « Recette » / « Crédit » ─────────────────
+# ── Exports (CSV / Carte-client PDF) ──────────────────────────────────────
 
-# CSV (journal + carte) and the CARTE-CLIENT PDF consume to_barreau_row.
-# The JOURNAL PDF does NOT: since August 2026 it is the art. 38 register
-# built by utils/trust_journal_pdf.py, with its own ten columns. Do not fold
-# the two back together — these widths and BARREAU_COLUMNS are pinned by
-# nine tests and still serve the carte.
+# CSV and carte-client PDF consume to_barreau_row (distinct from art. 38 journal PDF).
 _CSV_COLUMNS = list(BARREAU_COLUMNS)
-# 1l: Carte-client PDF omits the « Mode » column (kept in web & CSV).
+# Carte-client PDF omits the Mode column.
 _PDF_WIDTHS = {
     "date": 9,
     "n_ref": 10,
@@ -1345,9 +1226,7 @@ _CENTS_KEYS = list(trust.BARREAU_CENTS_KEYS)
 
 
 def _export_rows(txs: list[dict], view: str) -> list[dict]:
-    """Project + mark rows for export (§8.3): the date is pre-rendered to a
-    string so an « * » can flag an en_circulation (uncleared) row; « (annulée) »
-    is already applied to « Objet » by to_barreau_row."""
+    """Project rows for CSV/carte-client export (`*` marks uncleared date)."""
     out = []
     for tx in txs:
         row = trust.to_barreau_row(tx, view)
@@ -1462,28 +1341,19 @@ def journal_export(fmt: str):
 
 
 def _journal_pdf(account: dict, account_id: str, date_from, date_to):
-    """The art. 38 register. Deliberately IGNORES the screen's status and
-    direction filters: a book of account is complete, and only a complete one
-    lets « report + Σ recettes − Σ déboursés = solde de clôture » verify.
-    The period is honoured."""
+    """Render art. 38 register PDF for the period (ignores status/direction filters)."""
     from utils.trust_journal_pdf import build_trust_journal_pdf
 
     notices: list[str] = []
 
-    # The register itself. Both reads fail CLOSED in the model; here they
-    # DEGRADE, because a lawyer asking for their journal should get one that
-    # states its own gaps rather than a generic error page.
+    # Degrade with explicit sheet notices rather than returning a generic 500.
     try:
         txs, truncated = trust.list_register(
             account_id, date_from=date_from, date_to=date_to
         )
     except Exception:
         log_unexpected("trust register read failed")
-        # Second path on a DIFFERENT index (account_id + sequence) — which is
-        # what makes it worth having: the failure this covers, in practice, is
-        # a missing or still-building composite. Same order either way, dates
-        # being non-decreasing in sequence order. It is announced on the sheet:
-        # a degraded read that looks like a normal one is the whole problem.
+        # Secondary index fallback when period query fails; disclosed on sheet.
         try:
             txs = trust.list_transactions(
                 account_id=account_id, date_from=date_from, date_to=date_to,
@@ -1527,10 +1397,7 @@ def _journal_pdf(account: dict, account_id: str, date_from, date_to):
                 f"SOLDE REPORTÉ AU {date_from.strftime('%Y-%m-%d')} — "
                 "aucune inscription antérieure"
             )
-        # Free cross-check: the first entry's own frozen balance implies what
-        # the period opened on. A mismatch means the date/sequence invariant
-        # was broken (an entry written outside create_transaction, a reset
-        # counter) — say so on the sheet rather than print a wrong report.
+        # Cross-check period opening against first entry's frozen balance.
         if txs and carried is not None:
             implied = trust.implied_opening_balance(txs[0])
             if implied != carried:

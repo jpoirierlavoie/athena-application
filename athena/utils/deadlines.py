@@ -1,66 +1,27 @@
-"""Quebec judicial deadline computation (art. 83 C.p.c.).
+"""Québec judicial deadline computation and lateness evaluation.
 
-Two distinct families live here, and conflating them is the bug this module
-exists to prevent:
-
+Two distinct families:
 * **Computation** (``compute_deadline``, ``is_juridical_day``,
   ``next_juridical_day``, ``prev_juridical_day``, ``add_jours_ouvrables``) —
-  pure calendar arithmetic implementing art. 83: every day counts, and a raw
-  deadline landing on a non-juridical day is pushed further in the direction
-  of computation. **No clock is ever read here.** These functions are pinned
-  by a frozen reference table in ``tests/test_deadlines.py``. All take a
-  ``regime`` except ``compute_deadline`` (art. 83 — procedural by
-  definition) and ``last_action_day`` (procedural on purpose; see its
-  docstring) — see « Two calendars » below.
+  pure art. 83 C.p.c. calendar arithmetic pushing non-juridical deadlines outward
+  without reading any clock.
 * **Lateness** (``today_mtl``, ``effective_due``, ``is_past_due``,
-  ``days_until``) — the single answer to « is this deadline in the past? »,
-  on the **Montréal** calendar, evaluated against the PROROGUED deadline
-  (lawyer's decision, 2026-08-02): a due date landing on a non-juridical day
-  is actionable until the next juridical day, so it is not « late » until
-  the day after that. Due Saturday → actionable Monday → late Tuesday.
-  Prorogation can only make lateness start LATER, never earlier — and it is
-  a no-op on the computed deadlines (steps, prescription), which already
-  land on juridical days by construction.
+  ``days_until``) — Montréal-calendar evaluation against the prorogued deadline
+  (due on a non-juridical day -> actionable on the next juridical day -> past due
+  the day after).
 
-``today_mtl`` is the « today » of every surface. Every surface that needs
-"today" must go through it, or two surfaces drift by up to a day: UTC runs
-ahead of Montréal by 4-5 hours, so a UTC-based comparison declares a deadline
-past from 20:00 (EDT) / 19:00 (EST) the evening BEFORE.
+``today_mtl`` is the app-wide "today" (UTC crosses midnight 4–5 h early).
+``today_utc`` is the sole deliberate exception, used only for invoice dates and
+the invoice creation form's default date.
 
-One deliberate exception reads the same clock: ``today_utc``, for invoice
-dates ALONE — the model's future-date guard (``models.invoice.plan_invoice``)
-and the web creation form's pre-filled date, which must agree with it
-(pinned in ``tests/test_deadlines.py``). Invoice dates are UTC by the
-lawyer's decision of 2026-11-07: an invoice dated with the UTC day — already
-tomorrow on a Montréal evening — is not dated in the future. Nothing else may
-use it.
+Two holiday calendars (``regime``):
+* ``PROCEDURAL`` (default; art. 82–83 C.p.c.): Saturdays, art. 61(23) L.i.
+  holidays (including Sundays), plus 26 December and 2 January every year.
+* ``CIVIL`` (art. 2879 C.c.Q. prescription, business days): Saturdays + art. 61(23)
+  L.i. holidays only (26 December and 2 January are civil juridical days).
 
-**Two calendars, not one.** Which days are « fériés » depends on the text
-that governs the délai, and the two texts that matter here disagree on two
-dates a year:
-
-* ``PROCEDURAL`` — art. 82-83 C.p.c.: Saturdays, the jours fériés of art.
-  61(23) L.i. (Sundays included), **plus 26 December and 2 January, which
-  art. 82 makes « en matière de procédure civile, considérés jours fériés »
-  EVERY year** (whatever weekday they fall on). The default of every helper:
-  « jour juridique » is procedural vocabulary, and ``compute_deadline`` —
-  art. 83 — is this module's reason to exist.
-* ``CIVIL`` — art. 2879 C.c.Q. (prescription: « Lorsque le dernier jour est
-  un samedi ou un jour férié ») and the business-day notion of « jours
-  ouvrables » (Monday to Friday, excluding the art. 61(23) L.i. list —
-  the definition art. 3 of the Règlement de la Cour d'appel spells out):
-  Saturdays + the art. 61(23) L.i. list, and NOTHING else. Art. 82's two
-  days are confined by their own words to civil procedure; the legislature
-  adds them expressly where it wants them elsewhere (art. 269 L.p.c., art.
-  87 of the TAL act), and neither the C.c.Q. nor the L.i. does.
-
-Neither calendar knows a « Sunday → Monday » substitute for 1 January, 24
-June or 25 December: art. 61(23) L.i. provides ONE substitute, 2 July when
-1 July is a Sunday, and that is the only one here. (The earlier code added
-2 January / 25 June / 26 December only when the holiday before them fell on
-a Sunday — wrong for procedure whenever 26 December or 2 January is a
-Tuesday to Friday, wrong for prescription on the Monday it did add, and
-wrong for both calendars on 25 June.)
+Neither calendar substitutes Monday for 1 January, 24 June, or 25 December on a
+Sunday; art. 61(23) L.i. only substitutes 2 July when 1 July falls on Sunday.
 """
 
 from datetime import date, datetime, timedelta, timezone
@@ -112,16 +73,8 @@ def compute_deadline(
         non-juridical day, it is pushed further in the direction of
         computation until it lands on a juridical day.
 
-    Always the PROCEDURAL calendar (art. 82 C.p.c.): this IS art. 83, so a
-    deadline landing on 26 December or 2 January is extended like one
-    landing on a Saturday — whatever weekday those dates fall on.
-
-    Examples:
-        # 15 days after March 1, 2025 = March 16 (Sunday) → March 17 (Monday)
-        compute_deadline(date(2025, 3, 1), 15, "after")
-
-        # 10 days before March 14, 2025 = March 4 (Tuesday) → March 4 (no change)
-        compute_deadline(date(2025, 3, 14), 10, "before")
+    Always uses the PROCEDURAL calendar (art. 82–83 C.p.c.), so a raw deadline
+    landing on 26 December or 2 January extends regardless of weekday.
     """
     if direction == "after":
         raw = start_date + timedelta(days=delay_days)
@@ -180,17 +133,13 @@ def last_action_day(deadline: date) -> tuple[date, bool]:
     date. Shared by the dashboard and the MCP get_agenda alert row so the
     two surfaces can never drift.
 
-    Deliberately the PROCEDURAL calendar, even though its one consumer is
-    the prescription alert, whose date is computed on the CIVIL one: the act
-    that interrupts a prescription is the DÉPÔT of a demande « avant
-    l'expiration du délai » (art. 2892 C.c.Q.), the courts do not sit on the
-    days art. 82 C.p.c. lists — 26 December and 2 January included — and a
-    greffe is closed on a jour férié (e.g. art. 5, Règlement de la Cour du
-    Québec; art. 111 al. 2 C.p.c. defers a technological notification made
-    on one to the next jour ouvrable). So a prescription
-    running out on Friday 26 December 2025 (a jour ouvrable for art. 2879)
-    has a last day to FILE of Wednesday the 24th — which is what this
-    returns, with ``differs`` True.
+    Uses the PROCEDURAL calendar even for prescription dates (computed on
+    CIVIL): interrupting prescription requires filing before expiry (art. 2892
+    C.c.Q.), and court offices are closed on art. 82 C.p.c. holidays (26
+    December and 2 January; art. 5 Règlement de la Cour du Québec, art. 111
+    al. 2 C.p.c.). When a civil deadline lands on such a procedural holiday, the
+    last filing day moves back to the prior procedural juridical day
+    (``differs=True``).
     """
     last = prev_juridical_day(deadline, regime=PROCEDURAL)
     return last, last != deadline
@@ -209,17 +158,12 @@ def today_mtl() -> date:
 
 
 def today_utc() -> date:
-    """The current calendar date in UTC — this module's deliberate UTC read.
+    """Current calendar date in UTC — used strictly for invoice-date bounds.
 
-    It serves invoice dates alone — the future-date guard of
-    ``models.invoice.plan_invoice`` and the web creation form's pre-filled
-    date: invoice dates are UTC (the lawyer's decision, 2026-11-07), so the
-    model holds a date in the future only once it is AFTER this day — the
-    UTC day itself, a day ahead of Montréal every evening, never is. (The
-    connector's ``create_invoice`` keeps its own stricter Montréal check.)
-    Every other « today » is ``today_mtl``'s, for the reason that function
-    gives. Same clock as ``today_mtl`` (this module's ``datetime``), so one
-    freeze pins both.
+    ``models.invoice.plan_invoice`` and the invoice creation form treat UTC
+    dates as non-future (even during Montréal evenings when UTC is one day ahead);
+    all other surfaces use :func:`today_mtl`. Shares the module clock so freezes
+    keep both synchronized.
     """
     return datetime.now(timezone.utc).date()
 
@@ -275,19 +219,11 @@ def effective_due(deadline, *, regime: Regime = PROCEDURAL) -> Optional[date]:
 def is_past_due(
     deadline, *, today: Optional[date] = None, regime: Regime = PROCEDURAL
 ) -> bool:
-    """True when the PROROGUED deadline fell strictly BEFORE today (Montréal).
+    """True when the prorogued deadline fell strictly before today (Montréal).
 
-    Two rules compose here, both the lawyer's:
-    * a deadline falling ON its (effective) day is NOT past due — the day is
-      not over and the act can still be posed;
-    * a deadline landing on a non-juridical day prorogues to the next
-      juridical day before lateness is evaluated (decision 2026-08-02).
-      Due Saturday → actionable Monday → past due Tuesday.
-
-    A missing deadline is never past due (an undated task cannot be late).
-    ``today`` is injectable so the rule is testable without a clock.
-    ``regime`` names the calendar the prorogation runs on — see
-    ``effective_due``: a prescription date passes ``CIVIL``.
+    A due date on the effective day is not late; a non-juridical due date
+    prorogues to the next juridical day before evaluating lateness. Missing
+    deadlines are never past due. Pass ``CIVIL`` for prescription dates.
     """
     when = effective_due(deadline, regime=regime)
     if when is None:
@@ -298,13 +234,10 @@ def is_past_due(
 def days_until(
     deadline, *, today: Optional[date] = None, regime: Regime = PROCEDURAL
 ) -> Optional[int]:
-    """Whole days from today (Montréal) to the PROROGUED deadline.
+    """Whole days from today (Montréal) to ``effective_due(deadline, regime=regime)``.
 
-    None when undated. Evaluated on ``effective_due`` so the countdown and
-    ``is_past_due`` can never disagree: the count reaches zero on the last
-    actionable day and goes negative only once the deadline is truly past —
-    never « -1 » on something that is not yet late (the dashboard's old
-    evening artifact). Pass the SAME ``regime`` to both, or they can.
+    Returns ``None`` when undated, reaches ``0`` on the last actionable day, and
+    turns negative only once :func:`is_past_due` is True (pass the same ``regime``).
     """
     when = effective_due(deadline, regime=regime)
     if when is None:
@@ -315,21 +248,11 @@ def days_until(
 def add_jours_ouvrables(
     start: date, n: int, *, regime: Regime = PROCEDURAL
 ) -> date:
-    """Add *n* business days: each counted day skips Saturdays, Sundays and
-    the holidays of ``regime`` (the same table ``next_juridical_day`` uses via
-    ``is_juridical_day``).
+    """Add *n* business days skipping weekends and ``regime`` holidays.
 
-    Serves the notice delays expressed in jours ouvrables (art. 3, Loi sur la
-    presse — the ``3_jours_ouvrables`` key of ``utils.recours.AVIS_PERIODS``),
-    which ``utils.recours`` counts on the ``CIVIL`` calendar: a notice to a
-    newspaper is not civil procedure, so art. 82 C.p.c.'s 26 December and
-    2 January are ordinary business days for it (the implementation's
-    reading — the Loi sur la presse text was not verified; since that avis
-    precedes the action, CIVIL yields the EARLIER, less conservative, first
-    day to sue, and the choice is the lawyer's). ``n == 0`` returns *start*
-    unchanged, even when *start* itself is not a juridical day — but the
-    ``regime`` is still validated first: a typo must fail on every call,
-    not only on those that happen to count a day.
+    Used with ``CIVIL`` for ``3_jours_ouvrables`` newspaper notices (art. 3 Loi
+    sur la presse), since art. 82 C.p.c. does not apply outside civil procedure.
+    Validates ``regime`` upfront even when ``n == 0``.
     """
     _check_regime(regime)
     current = start

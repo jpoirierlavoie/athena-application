@@ -14,8 +14,7 @@
        aria-label="Nouvelle conciliation" title="Nouvelle conciliation">{{ ms('add', 20) }}<span class="sr-only">Nouvelle</span></a>
   </div>
 
-  {# Un abandon refusé dont la feuille n'a pas pu être relue
-     (routes/admin_ledger.reconciliation_abandon) — un code fermé. #}
+  {# Code fermé émis lorsque l'abandon échoue et que la feuille ne peut être relue. #}
   {% if avertissement == 'abandon' %}
   <div role="alert" class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     L'abandon de la conciliation n'a pas pu être confirmé, et elle n'a pas pu
@@ -23,9 +22,7 @@
   </div>
   {% endif %}
 
-  {# Les relevés manquants (2026-11-10, art. 32) : les conciliations
-     complétées sans leur relevé bancaire — le rattrapage, sans échéance.
-     Compté sur la liste entière (releve_conciliation.statement_missing). #}
+  {# Rattrapage des relevés manquants sur conciliations complétées (art. 32). #}
   {% if releves_manquants %}
   <div class="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-800">
     {{ releves_manquants }} conciliation{{ 's' if releves_manquants > 1 }} complétée{{ 's' if releves_manquants > 1 }} sans relevé —
@@ -38,8 +35,7 @@
   {% endif %}
 
   {% if not reconciliations %}
-  {# Sous le filtre, le bandeau vert « Aucun relevé manquant » répond déjà :
-     la carte générique dirait à tort le registre vide. #}
+  {# Évite le message « registre vide » quand le bandeau « Aucun relevé manquant » est déjà affiché. #}
   {% if releve_filtre != 'manquant' %}
   <div class="bg-white rounded-xl border border-gray-200 p-8 text-center text-gray-500 text-sm">Aucune conciliation.</div>
   {% endif %}

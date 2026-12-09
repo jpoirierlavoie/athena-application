@@ -1,4 +1,4 @@
-"""Dashboard route — Phase 11: at-a-glance summary after login."""
+"""Dashboard route — at-a-glance summary after login."""
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -17,10 +17,7 @@ dashboard_bp = Blueprint("dashboard", __name__)
 _DASHBOARD_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="dash")
 _STATS_POOL = ThreadPoolExecutor(max_workers=5, thread_name_prefix="dash-stats")
 
-# The « Factures impayées » tile's links: one per issued status — the pair
-# invoice.get_outstanding_totals sums (its _ISSUED_STATUSES, pinned equal by
-# tests/test_dashboard_invoice_tile.py), in that order — each to that
-# status' own list. Plural, under the tile's « Factures impayées ».
+# Issued statuses matching ``invoice.get_outstanding_totals``.
 _OUTSTANDING_LINK_LABELS = {"envoyée": "Envoyées", "en_retard": "En retard"}
 
 
@@ -31,7 +28,6 @@ def index() -> str:
     now = datetime.now(timezone.utc)
     today = now.astimezone(MTL).date()
 
-    # ── Fetch independent dashboard sections concurrently ─────────────
     f_short_term = _DASHBOARD_POOL.submit(_get_hearings_from_day, today, now + timedelta(days=7))
     f_long_term = _DASHBOARD_POOL.submit(_get_hearings_in_range, now + timedelta(days=7), now + timedelta(days=60))
     f_urgent_tasks = _DASHBOARD_POOL.submit(_get_urgent_tasks, now)
@@ -58,16 +54,8 @@ def index() -> str:
     )
 
 
-# ── Data helpers ─────────────────────────────────────────────────────────
-
-
 def _get_hearings_in_range(date_from: datetime, date_to: datetime) -> list[dict]:
-    """Return non-cancelled hearings in a date range, chronologically.
-
-    The date range, ordering, and bound (100 rows) run server-side via
-    ``list_hearings_in_range``; only the cancelled-status exclusion stays
-    in Python, over the already-small result.
-    """
+    """Return non-cancelled hearings in a date range, chronologically."""
     try:
         from models.hearing import list_hearings_in_range
         hearings = list_hearings_in_range(date_from, date_to)
@@ -80,16 +68,7 @@ def _get_hearings_in_range(date_from: datetime, date_to: datetime) -> list[dict]
 
 
 def _get_hearings_from_day(day: date, date_to: datetime) -> list[dict]:
-    """Non-cancelled hearings whose CIVIL day is *day* or later, starting no
-    later than *date_to*, chronologically.
-
-    The read opens at ``civil_day_floor(day)`` — midnight UTC, the earlier
-    of the day's two starts (an all-day hearing's) — and every row is then
-    judged by ``occurrence_day``, the one rule for a hearing's civil day
-    (the MCP ``get_agenda`` and the dossier « Calendrier » tab read the same
-    way). Today's timed hearings stay listed for the whole day, as they do
-    on those two surfaces.
-    """
+    """Return non-cancelled hearings on or after civil ``day`` through ``date_to``."""
     try:
         from models.hearing import (
             civil_day_floor,
@@ -108,26 +87,15 @@ def _get_hearings_from_day(day: date, date_to: datetime) -> list[dict]:
 
 
 def _get_urgent_tasks(now: datetime) -> list[dict]:
-    """Return tasks due within 14 days or overdue (not completed/cancelled).
-
-    The status/due-date filters, ordering, and bound run server-side via
-    ``list_urgent_tasks`` (tasks without a due_date are excluded by the
-    range filter, matching the previous behaviour); the overdue-first
-    re-sort happens here over the bounded result.
-    """
+    """Return open tasks due within 14 days or overdue, overdue first."""
     try:
         from models.task import list_urgent_tasks
         cutoff = now + timedelta(days=14)
         urgent = list_urgent_tasks(cutoff)
-        # ONE rule on every surface (2026-08-02): Montréal day, prorogued
-        # deadline. The old wall-clock compare flipped a task to overdue at
-        # 00:00 UTC — 20:00 the previous evening here — which is how three
-        # tasks due Monday read « en retard » on a Sunday night.
         today = now.astimezone(MTL).date()
         for t in urgent:
             t["_overdue"] = deadlines.is_past_due(t.get("due_date"), today=today)
             t["_days_left"] = deadlines.days_until(t.get("due_date"), today=today)
-        # Overdue first, then by due_date ascending
         urgent.sort(key=lambda t: (not t.get("_overdue", False), t.get("due_date") or now))
         return urgent
     except Exception:
@@ -135,18 +103,11 @@ def _get_urgent_tasks(now: datetime) -> list[dict]:
 
 
 def _get_urgent_protocol_steps(now: datetime) -> list[dict]:
-    """Return protocol steps due within 14 days or overdue.
-
-    One collection-group query plus one batched parent-protocol fetch
-    (``list_urgent_steps``) replaces the previous per-protocol N+1 scan.
-    The model attaches ``_protocol_title`` / ``_protocol_id`` /
-    ``_dossier_file_number``; the overdue flag and re-sort happen here.
-    """
+    """Return protocol steps due within 14 days or overdue."""
     try:
         from models.protocol import list_urgent_steps
         cutoff = now + timedelta(days=14)
         urgent_steps = list_urgent_steps(cutoff)
-        # Montréal day + prorogation — the same predicate as everywhere.
         today = now.astimezone(MTL).date()
         for step in urgent_steps:
             deadline = step.get("deadline_date")
@@ -162,12 +123,7 @@ def _get_urgent_protocol_steps(now: datetime) -> list[dict]:
 
 
 def _get_prescription_alerts(now: datetime) -> list[dict]:
-    """Return dossiers with prescription dates within 60 days.
-
-    Both filters (status actif OR en_attente — one query per status —
-    and prescription_date <= cutoff) run server-side, bounded, via
-    ``list_prescription_alerts``; the juridical-day computation stays here.
-    """
+    """Return active/pending dossiers with prescription dates within 60 days."""
     try:
         from models.dossier import list_prescription_alerts
         from utils.deadlines import last_action_day
@@ -175,16 +131,12 @@ def _get_prescription_alerts(now: datetime) -> list[dict]:
         cutoff = now + timedelta(days=60)
         alerts = []
         for d in list_prescription_alerts(cutoff):
-            # The EFFECTIVE date (WP13: events may have pushed it past the
-            # raw one); falls back to the raw date for event-less dossiers.
             pdate = d.get("prescription_date_effective") or d.get(
                 "prescription_date"
             )
             if not pdate:
-                continue  # a_verifier row with no computable date
-            # Calendar days on the Montréal day — the wall-clock delta
-            # under-counted by one for most of each day. CIVIL calendar:
-            # the date is a prescription date (art. 2879 C.c.Q.).
+                continue
+            # CIVIL calendar for prescription expiry (art. 2879 C.c.Q.).
             d["_days_remaining"] = max(
                 0,
                 deadlines.days_until(
@@ -195,8 +147,7 @@ def _get_prescription_alerts(now: datetime) -> list[dict]:
                 or 0,
             )
             pdate_as_date = pdate.date() if hasattr(pdate, "date") else pdate
-            # PROCEDURAL, on purpose: the last day the demande can be FILED
-            # (art. 2892 C.c.Q.; art. 82 C.p.c.) — see last_action_day.
+            # PROCEDURAL calendar for last filing day (art. 2892 C.c.Q.; art. 82 C.p.c.).
             last_action, differs = last_action_day(pdate_as_date)
             d["_last_action_date"] = last_action
             d["_last_action_differs"] = differs
@@ -212,15 +163,7 @@ def _get_prescription_alerts(now: datetime) -> list[dict]:
 
 
 def _get_quick_stats(today: date | None = None) -> dict:
-    """Return financial pulse amounts for the 4 top dashboard tiles (1b).
-
-    Every tile fails CLOSED to an explicit ``*_unavailable`` flag so the
-    UI renders « indisponible » rather than a false « 0,00 $ »:
-    (1) Facturé ce mois / trimestre,
-    (2) Travail non facturé (hours + $ including unbilled disbursements),
-    (3) Factures impayées (Envoyées vs En retard),
-    (4) Solde opérations & Fidéicommis (strictly separated, never merged).
-    """
+    """Return financial pulse totals for the 4 top dashboard tiles (fail-closed)."""
     today = today or deadlines.today_mtl()
     stats: dict = {
         "billed_month": 0,
@@ -277,8 +220,7 @@ def _get_quick_stats(today: date | None = None) -> dict:
         by_status = pulse.get("outstanding") or {}
         stats["outstanding_invoices"] = sum(by_status.values())
     except Exception as exc:
-        # A failed read never passes for « nothing is billed/owed »: log the
-        # exception type only and render « indisponible » on both tiles.
+        # Fail closed: exception class only, never echo stored amounts/details.
         stats["billed_unavailable"] = True
         stats["outstanding_unavailable"] = True
         logger.warning(

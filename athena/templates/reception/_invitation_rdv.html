@@ -1,4 +1,4 @@
-{# Invitation à choisir un créneau de rendez-vous (portail RDV Lot 2). #}
+{# Invitation à choisir un créneau de rendez-vous (portail RDV). #}
 {% extends "reception/_courriel_cadre.html" %}
 {% set _en = (lang is defined and lang == 'en') %}
 {% block email_kicker %}{{ 'Appointment scheduling' if _en else 'Prise de rendez-vous' }}{% endblock %}

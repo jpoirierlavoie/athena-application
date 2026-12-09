@@ -448,7 +448,7 @@ def record_classe(
     return doc, []
 
 
-# ── GCS staging & deterministic document reservation (Phase 3) ──────────
+# GCS staging & deterministic document reservation
 
 
 @dataclass(frozen=True)

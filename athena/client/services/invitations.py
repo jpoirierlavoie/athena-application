@@ -1,14 +1,8 @@
-"""Read-only access to the « portail » invitation database (spec L1 §5-6).
+"""Read-only access to the ``portail`` invitation database.
 
-The PORTAL never writes Firestore (single-writer principle — the main
-service owns every mutation; the portal signals through Cloud Tasks). The
-IAM backstop is ``roles/datastore.viewer`` conditioned to the named
-database, so even a bug here could not write.
-
-The expiry/active helpers are a small deliberate duplication of
-``models/portail_invitation.py``: importing ``models`` would construct the
-main service's default-database client singleton at import time, which the
-portal process must never do.
+The portal never writes Firestore (single-writer via Cloud Tasks; IAM enforces
+``datastore.viewer``). Deliberately duplicates expiry/session predicates from
+``models/portail_invitation`` so the portal never imports ``models``.
 """
 
 import logging
@@ -27,19 +21,11 @@ from client.config import (
 
 logger = logging.getLogger(__name__)
 
-# « not yet submitted » — still the vocabulary the emission paths use.
 ACTIVE_STATUTS = ("envoyée", "ouverte")
-# STATUTS_SESSION (« may still upload ») is re-exported from client.config so
-# BOTH services read one definition — see the note there.
 
 
 class LectureIndisponible(Exception):
-    """The invitation could not be READ (Firestore outage, IAM, network).
-
-    Deliberately distinct from « the document does not exist »: conflating the
-    two made a transient blip look like a revocation, which cleared the
-    session — unrecoverable, because the email link is single-use.
-    """
+    """Read outage distinct from missing document so callers answer 503 without clearing sessions."""
 
 
 @lru_cache(maxsize=1)
@@ -63,19 +49,7 @@ def est_active(invitation: dict) -> bool:
 
 
 def peut_relancer(invitation: dict) -> bool:
-    """May we send this invitation ANOTHER sign-in link? (D-2 + D-4)
-
-    Same statut window as :func:`peut_televerser` — a client who submitted a
-    lot may still need a link to add a forgotten page — plus a hard per-
-    invitation cap so one invitation can never become an unbounded outbound-
-    email tap (the 5/h limit is per IP and resets).
-
-    The cap is enforced SILENTLY: /api/renvoi returns a byte-identical
-    response either way (§6.3 anti-enumeration), so a distinct « cap reached »
-    message would turn the endpoint into an existence oracle. The standard
-    message carries the firm's phone number instead, so a client who stops
-    receiving links always has a way through.
-    """
+    """True when invitation can receive another sign-in link (within ``INVITATION_MAX_RENVOIS``)."""
     return (
         peut_televerser(invitation)
         and int(invitation.get("resend_count") or 0) < INVITATION_MAX_RENVOIS
@@ -83,12 +57,7 @@ def peut_relancer(invitation: dict) -> bool:
 
 
 def peut_televerser(invitation: dict) -> bool:
-    """May this invitation still open a session / receive files? (D-2)
-
-    A COMBINED test on purpose: substituting a bare membership check at a call
-    site that used ``est_active`` would drop the expiry check and let an
-    EXPIRED invitation upload.
-    """
+    """True when invitation status is active/open/submitted and not expired."""
     return (
         invitation.get("statut") in STATUTS_SESSION
         and not est_expiree(invitation)
@@ -96,12 +65,7 @@ def peut_televerser(invitation: dict) -> bool:
 
 
 def lire(inv_id: str) -> Optional[dict]:
-    """Return the invitation, or None when it genuinely does not exist.
-
-    Raises :class:`LectureIndisponible` when the read itself failed — the
-    caller must answer 503 and LEAVE THE SESSION ALONE rather than treat the
-    outage as a revocation.
-    """
+    """Return invitation dict or None if absent; raise :class:`LectureIndisponible` on error."""
     if not inv_id:
         return None
     try:
@@ -113,12 +77,7 @@ def lire(inv_id: str) -> Optional[dict]:
 
 
 def chercher_par_email(email: str, limit: int = 100) -> list[dict]:
-    """Bounded lookup for the no-``i`` renvoi path (single-field equality —
-    automatic index; NO order_by, which would demand a composite index on
-    the named database — Firestore's default order is by document id, so
-    the window must be wide enough to cover ALL of an address's invitations
-    or the newest active one could fall outside it). Callers filter for
-    active themselves."""
+    """Bounded single-field lookup (avoids composite index on named DB)."""
     if not email:
         return []
     try:

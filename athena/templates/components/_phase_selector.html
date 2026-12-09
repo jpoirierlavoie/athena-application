@@ -1,19 +1,5 @@
-{# Phase O — cascading litigation-phase picker (phase → sous-code).
-   Include AFTER setting in context:
-     phase_value / sous_phase_value  — current values ("" when new)
-     is_edit                         — editing an existing document
-     phase_recents                   — list of recent sous-codes (may be empty)
-   Route context must provide phases_payload + phase_labels
-   (routes/*._template_context).
-
-   Self-contained Alpine scope (no coupling to the host form's x-data): it
-   notifies the host via a bubbling « phase-changed » event carrying
-   { facturable } so the time form can uncheck « Facturable » on ADM/HOR
-   (D-8) with a simple listener. The data block is NON-EXECUTABLE JSON (the
-   taxonomie-data pattern — no fetch(): a raw fetch carries no App Check
-   header, and the cascade must work on first paint). The sub-code resets to
-   the phase's « -00 » on a phase change — a CONCRETE value, so the POST can
-   never carry an incoherent pair. #}
+{# Cascading litigation-phase picker (phase -> sous-code). Context: phase_value, sous_phase_value, is_edit, phase_recents, phases_payload, phase_labels.
+   Self-contained Alpine scope emitting bubbling `phase-changed` ({ facturable }); non-executable JSON seed avoids fetch without App Check. #}
 <script type="application/json" id="phases-data">{{ phases_payload | tojson }}</script>
 <div x-data="{
        phasesData: JSON.parse(document.getElementById('phases-data').textContent),
@@ -62,7 +48,7 @@
             {% if not is_edit %}required{% endif %}
             class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
       {% if is_edit and not phase_value %}
-      {# A legacy document stays saveable without forcing a choice (D-6). #}
+      {# Keep legacy blank value selectable when editing. #}
       <option value="">Non renseignée</option>
       {% elif not is_edit %}
       <option value="">— Choisir une phase —</option>
@@ -76,11 +62,7 @@
 
   <div x-show="phase" x-cloak>
     <label for="sous_phase" class="block text-sm font-medium text-gray-700 mb-1">Sous-code</label>
-    {# Options come from x-for, so the Jinja `selected` idiom cannot be used.
-       x-model alone can apply its value before x-for has rendered the
-       options, which would silently blank a saved sub-code on the edit form
-       — the $nextTick re-application closes that window (the domaine/action
-       cascade's own fix). #}
+    {# Re-apply sousPhase after x-for renders options ($nextTick closes the x-model race). #}
     <select id="sous_phase" name="sous_phase" x-model="sousPhase"
             x-init="$nextTick(() => { $el.value = sousPhase })"
             class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent">

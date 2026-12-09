@@ -2,18 +2,13 @@
 {% block title %}{{ 'Modifier le contact' if partie and partie.id else 'Nouveau contact' }} — Pallas Athena{% endblock %}
 
 {% block content %}
-{# The contact's role, as stored or as posted — « client » only for a new
-   contact. The menu marks it `selected` on the server too: a save from a
-   page where Alpine never ran must post THIS role, never the first option. #}
+{# Server marks selected role so non-JS submit preserves stored role. #}
 {% set current_role = partie.contact_role if partie and partie.contact_role else 'client' %}
 <div class="max-w-2xl mx-auto px-4 py-6"
      data-self-id="{{ partie.id if partie and partie.id else '' }}"
      data-mandataires-init='{{ mandataires|tojson }}'
      data-mandataire-kind-labels='{{ mandataire_kind_labels|tojson }}'
-     {# Every value through |jsattr (Security Rules): a title such as
-        « L'hon. », or one a phone sent, carries an apostrophe that ended the
-        hand-quoted string and broke the whole component — its hidden
-        mandataires field then posted an empty list. #}
+     {# Every string passed via |jsattr so apostrophes (e.g. « L'hon. ») cannot break Alpine attribute parsing. #}
      x-data="{
        partieType: {{ (partie.type if partie else 'individual')|jsattr }},
        contactRole: {{ current_role|jsattr }},
@@ -122,9 +117,7 @@
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
         <div>
           <label class="block text-sm text-gray-700 mb-1">Titre</label>
-          {# The vocabulary is utils/civilite's. A title it does not know —
-             one a phone sent, which the model keeps — is offered as its own
-             option, so saving the form re-posts it instead of erasing it. #}
+          {# Unknown titles from DAV sync remain selectable via prefix_extra instead of being erased. #}
           <select name="prefix" x-model="prefix"
                   class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
             <option value="">—</option>
@@ -162,8 +155,7 @@
         </div>
         <div>
           <label class="block text-sm text-gray-700 mb-1">Date de naissance</label>
-          {# Date SEULE stockée à minuit UTC : le rendu passe par strftime,
-             jamais par to_mtl (Montréal la reculerait d'un jour). #}
+          {# UTC midnight date-only field — format via strftime, never to_mtl. #}
           <input type="date" name="birth_date"
                  value="{{ partie.birth_date.strftime('%Y-%m-%d') if partie and partie.birth_date else '' }}"
                  class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500">
@@ -292,23 +284,13 @@
       </div>
     </div>
 
-    {# ═══ Section 4 — Coordonnées professionnelles ═══════════════ #}
-    {# Pour une personne morale, c'est le SEUL bloc d'adresse offert (la
-       section 3 est masquée) : les intitulés le disent, sinon rien n'indique
-       où saisir l'adresse d'une entreprise. Deux <span> gardés par x-show
-       plutôt qu'une expression JS — « l'entreprise » porte une apostrophe qui
-       terminerait la chaîne dans l'attribut (leçon jsattr du 2026-08-13). #}
+    {# ═══ Section 4 — Coordonnées professionnelles (sole address block for organizations) ═══ #}
     <div class="bg-white rounded-xl border border-gray-200 p-5">
       <h2 class="text-sm font-semibold text-gray-900 mb-4">
         <span x-show="partieType !== 'organization'">Coordonnées professionnelles</span>
         <span x-show="partieType === 'organization'" x-cloak>Coordonnées de l'entreprise</span>
       </h2>
-      {# Occupation: what art. 14 of the lawyers' accounting regulation
-         requires of a client (utils/occupations). The organization field's
-         label follows it — one <span> per occupation, its key through
-         |jsattr, and the default when none matches; the text lives in the
-         element, never in the expression (« Établissement d'enseignement »
-         carries an apostrophe). #}
+      {# Art. 14 accounting regulation occupation (utils/occupations); x-show spans avoid apostrophes in expressions. #}
       <div x-show="partieType === 'individual'" class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
         <div>
           <label class="block text-sm text-gray-700 mb-1">Occupation</label>
@@ -357,8 +339,7 @@
         </div>
       </div>
 
-      {# Work address — « Adresse » tout court pour une personne morale : c'est
-         SON adresse, et la seule saisissable pour elle. #}
+      {# Organization displays « Adresse » since personal address block is hidden. #}
       <h3 class="text-xs font-medium text-gray-500 uppercase tracking-wide mb-3 mt-5">
         <span x-show="partieType !== 'organization'">Adresse professionnelle</span>
         <span x-show="partieType === 'organization'" x-cloak>Adresse</span>
@@ -433,11 +414,7 @@
       </div>
     </div>
 
-    {# ═══ Section 5a — Informations de fournisseur (2026-11-11) ═══════════
-       A supplier's or a professional's record (contact_roles.PAYEE_ROLES).
-       The fieldset is DISABLED for any other role — on the server too, so a
-       page Alpine never ran on posts nothing: a record kept from a former
-       role stays dormant (models/partie._supplier_record_errors). #}
+    {# ═══ Section 5a — Informations de fournisseur (disabled outside PAYEE_ROLES so dormant data stays untouched) ═══ #}
     <div x-show="payeeRoles.includes(contactRole)"
          class="bg-white rounded-xl border border-gray-200 p-5"
          x-cloak>
@@ -492,9 +469,7 @@
       {# Hidden serialization of the full list — sent to the server on submit. #}
       <input type="hidden" name="mandataires_json" :value="JSON.stringify(mandataires)">
 
-      {# Hidden exclude list — self + every already-picked mandataire id, used by
-         the search endpoint to filter out invalid candidates. Re-evaluated by
-         Alpine each time `mandataires` or `selfId` changes. #}
+      {# Self + picked mandataire IDs excluded from search results via Alpine. #}
       <input type="hidden" id="mandataire-exclude-input" name="exclude"
              :value="[selfId, ...mandataires.map(m => m.id)].filter(Boolean).join(',')">
 
@@ -551,10 +526,7 @@
       <div id="mandataire-results"></div>
     </div>
 
-    {# ═══ Section 6 — Conformité ══════════════════════════════════ #}
-    {# A client — or a client of a dossier whatever its role (lot 4a): the
-       coverage report checks every dossier client, and the fiche shows
-       their Conformité card, so the form must let the lawyer decide it. #}
+    {# ═══ Section 6 — Conformité (shown for « client » role or any dossier client) ═══ #}
     <div x-show="contactRole === 'client' || isDossierClient" class="bg-white rounded-xl border border-gray-200 p-5" x-cloak>
       <h2 class="text-sm font-semibold text-gray-900 mb-4">Conformité</h2>
 
@@ -563,11 +535,7 @@
         <div>
           <h3 class="text-xs font-medium text-gray-500 uppercase tracking-wide mb-3">Vérification d'identité</h3>
           <label for="kyc-statut-identite" class="block text-sm text-gray-700 mb-1">Statut</label>
-          {# The options derive from utils/kyc, in D1's order. The current
-             value is `selected` on the server as well, and a stored value
-             the vocabulary does not know is offered as its own option
-             (routes/parties._form_context): the list opens on « Identifié »,
-             which a select left without a match would post. #}
+          {# Options from utils/kyc with server selected + unknown-value fallback so select never defaults to « Identifié ». #}
           <select id="kyc-statut-identite" name="identity_verified" x-model="identityVerified"
                   class="w-full px-3 py-2.5 text-sm border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 mb-3">
             {% for cle, libelle in kyc_choices.identity_verified %}
@@ -578,8 +546,7 @@
             {% endif %}
           </select>
           {% if (kyc_presumed or {}).get('identity_verified') %}
-          {# D7 — a Claude inscription stays presumed until « Confirmer » on
-             the fiche; re-saving it unchanged here keeps it presumed. #}
+          {# Presumed entries stay presumed unless confirmed on fiche or changed here. #}
           <p class="text-xs text-amber-700 mb-3">Inscrit par Claude — à confirmer depuis la fiche. Changer le statut ici vaut décision du juriste.</p>
           {% endif %}
           <label class="block text-sm text-gray-700 mb-1">Notes</label>

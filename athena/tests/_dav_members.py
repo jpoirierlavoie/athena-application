@@ -1,18 +1,5 @@
-"""Serve a DAV collection's member readers from in-memory rows.
-
-Since the finitions (sync-1) ``dav/dossier_collections._collection_members``
-reads through the STRICT model readers — a failed read raises and the
-collection answers 503, never an empty 207 — so a test that stages a
-collection's contents patches those six names, not the fail-open
-``list_hearings`` / ``list_tasks`` / ``list_notes`` it used to.
-
-Rows are scoped the way the models scope them: a dossier collection lists
-the rows whose ``dossier_id`` equals its id, « Général » (``""``) the rows
-with NO dossier (``""`` on a hearing or a note, ``None`` on a task). The
-hearings are also passed through ``models.hearing._filter_confirmation`` on
-the DAV default (``include_unconfirmed=False``), so a staged unconfirmed
-Bookings import is dropped exactly as the real reader drops it.
-"""
+"""Patch dav/dossier_collections strict readers with in-memory hearings, tasks, and notes,
+scoped by dossier_id and filtered through hearing confirmation defaults."""
 
 from typing import Iterable
 
@@ -24,8 +11,7 @@ def _scoped(rows: Iterable[dict], dossier_id: str) -> list[dict]:
 
 
 def patch_members(monkeypatch, dc, *, hearings=(), tasks=(), notes=()) -> None:
-    """Point *dc*'s six strict member readers at *hearings* / *tasks* /
-    *notes* (lists of stored-shaped rows)."""
+    """Point dc's six strict member readers at in-memory row lists."""
     from models import hearing as hearing_model
 
     hearings, tasks, notes = list(hearings), list(tasks), list(notes)

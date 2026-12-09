@@ -42,12 +42,7 @@
     {% endif %}
   </div>
 
-  {# The pager's controls include "#filters input, #filters select"
-     (components/pagination.html). The card has no filter bar, so its period
-     rides here: the PARSED dates the route re-formatted, never the raw
-     query string, and always both inputs — htmx logs an error when an
-     hx-include selector matches nothing. Outside #card-rows, so a page turn
-     keeps it. #}
+  {# Hidden #filters outside #card-rows so pager hx-include preserves parsed period bounds. #}
   <div id="filters" hidden>
     <input type="hidden" name="date_from" value="{{ period.date_from }}">
     <input type="hidden" name="date_to" value="{{ period.date_to }}">

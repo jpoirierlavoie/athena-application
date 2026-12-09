@@ -1,44 +1,17 @@
-"""Integration-settings vocabulary, defaults and parsers — PURE, stdlib only.
+"""Integration-settings vocabulary, defaults, and parsers (pure stdlib only).
 
-Imported by BOTH ``config.py`` (class body) and ``models/integrations.py``, so
-there is exactly ONE parser for each value. Today those parsers live inline in
-the ``Config`` class body; a second copy in the model is precisely the drift
-this repo already tracks as debt for every hand-mirrored vocabulary.
+Imported by both ``config.py`` (class body) and ``models/integrations.py`` so
+there is a single parser per value. **Never import ``models`` or ``config``
+here** to prevent import cycles and accidental Firestore client construction.
 
-**Never import ``models`` here, and never import ``config``.** ``config.py``
-imports this at class-body evaluation, and ``models/__init__.py`` builds a
-Firestore client at import — either direction would make a cycle, and a
-``models`` import would put a Firestore client construction inside the four
-credential-less Graph test files.
-
-THE 9/4 LINE. Nine integration values are editable in « Paramètres →
-Intégrations »; four are deploy-time only. The line is not drawn on
-convenience — each of the four is HALF of an operation whose other half is not
-in this application:
-
-* ``GRAPH_TENANT_ID`` / ``GRAPH_CLIENT_ID`` are two-thirds of a credential
-  triple whose third member (``graph-client-secret``) lives in Secret Manager.
-  Edited alone they make the Entra token POST answer 401, which stops outbound
-  email, the Bookings sync AND the Outlook mirror at once.
-* ``GRAPH_SENDER_UPN`` / ``BOOKINGS_JURISTE_UPN`` are mailbox identities gated
-  by Exchange RBAC scope — certificate-authenticated PowerShell that
-  ``graph-client-secret`` cannot administer, with a 30 min-2 h propagation
-  cache. Repointed from a web form without the Exchange half, every call
-  answers 403.
-
-A field whose only reachable effect when used alone is an outage is worse than
-a read-only row that names the out-of-band half.
-
-THE STRUCTURAL DIVIDEND, and the reason this is the right line rather than
-merely a smaller one: ``Config.graph_configured()`` reads TENANT_ID +
-CLIENT_ID + CLIENT_SECRET + SENDER_UPN, and ``bookings_configured()`` adds
-BOOKINGS_JURISTE_UPN. **All five are on the deploy-time side.** So both
-classmethods and all eight of their call sites are untouched, and the
-class-attribute trap never arises: ``Config`` is never instantiated, so a
-``@property`` read on the class would return the truthy property OBJECT and
-``graph_configured()`` would answer True with no credentials — fail-open and
-silent. That failure has no code path here, by construction rather than by
-care.
+Editable vs. deploy-time split (9/4):
+* Nine fields are editable in « Paramètres → Intégrations ».
+* Four stay deploy-time only because each depends on an out-of-band credential/
+  Exchange half: ``GRAPH_TENANT_ID``/``GRAPH_CLIENT_ID`` (paired with Secret
+  Manager ``graph-client-secret``) and ``GRAPH_SENDER_UPN``/``BOOKINGS_JURISTE_UPN``
+  (Exchange RBAC scope). Keeping all five auth settings on ``Config`` also
+  ensures ``Config.graph_configured()``/``bookings_configured()`` never read
+  truthy descriptor objects on the uninstantiated class.
 """
 
 import unicodedata
@@ -124,21 +97,11 @@ JOURS_FIELDS: tuple[str, ...] = tuple(JOURS_BORNES)
 # ── The fold ───────────────────────────────────────────────────────────────
 
 def plier(texte: str) -> str:
-    """Case and diacritics neutralized, for comparing French subjects.
+    """Case- and diacritic-folded normalization for comparing French subjects.
 
-    Hoisted verbatim from ``utils/graph_calendrier._plier`` (which now
-    re-exports this) so the type-map keys are folded by the SAME function the
-    predicate folds with. A second implementation here would reproduce the
-    accent-folding trap: « é » precomposed (NFC,
-    U+00E9) and decomposed (NFD, e + U+0301) are different strings to Python,
-    nothing guarantees which form Bookings stored, and a mapping typed with an
-    accent would simply never match — silently, on a page that looked like it
-    accepted the value.
-
-    ⚠ NOT the same fold as ``utils/rapprochement._plier``, which additionally
-    reduces punctuation to spaces and strips. Do not merge them: that one
-    tokenizes names for conflict-check candidates, this one compares a subject
-    suffix.
+    Normalizes NFD and strips combining marks so NFC/NFD differences from
+    Bookings never break keyword matching. Distinct from
+    ``utils/rapprochement._plier``, which also converts punctuation to spaces.
     """
     decompose = unicodedata.normalize("NFD", texte or "")
     return "".join(
@@ -146,11 +109,7 @@ def plier(texte: str) -> str:
     ).casefold()
 
 
-# ── Parsers / formatters (the form round trip) ─────────────────────────────
-#
-# No regex anywhere in this section, deliberately: every function is a split
-# and a strip, so the CWE-1333 linearity invariant the docx engine documents
-# holds here for free rather than by inspection.
+# No regexes here: pure split/strip guarantees CWE-1333 linearity.
 
 def parse_keywords(raw: str) -> tuple[str, ...]:
     """Comma-separated → tuple, empties dropped. The ``Config`` parser.
