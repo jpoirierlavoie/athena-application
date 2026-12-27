@@ -53,6 +53,8 @@ _STARTUP_SECRET_IDS = (
     "cf-origin-secret",
     "graph-client-secret",
     "courrier-graph-client-secret",
+    "supernote-cf-access-secret",
+    "supernote-api-key",
 )
 
 
@@ -248,6 +250,31 @@ class Config:
             and cls.MIROIR_SHAREPOINT_DOSSIERS_DRIVE_ID
             and cls.MIROIR_SHAREPOINT_BIBLIOTHEQUE_DRIVE_ID
             and cls.MIROIR_SHAREPOINT_CABINET_DRIVE_ID
+        )
+
+    # Two-way Supernote Private Cloud To-Do sync (MAIN SERVICE ONLY).
+    MIROIR_SUPERNOTE_ACTIF: bool = (
+        os.environ.get("MIROIR_SUPERNOTE_ACTIF", "false").lower() == "true"
+    )
+    SUPERNOTE_URL: str = os.environ.get("SUPERNOTE_URL", "").strip().rstrip("/")
+    SUPERNOTE_CF_ACCESS_CLIENT_ID: str = os.environ.get(
+        "SUPERNOTE_CF_ACCESS_CLIENT_ID", ""
+    ).strip()
+    SUPERNOTE_CF_ACCESS_SECRET: str = _secret(
+        "supernote-cf-access-secret", "SUPERNOTE_CF_ACCESS_SECRET", required=False
+    )
+    SUPERNOTE_API_KEY: str = _secret(
+        "supernote-api-key", "SUPERNOTE_API_KEY", required=False
+    )
+
+    @classmethod
+    def miroir_supernote_configured(cls) -> bool:
+        """True when Supernote URL, API key, and Cloudflare Access service token are set."""
+        return bool(
+            cls.SUPERNOTE_URL
+            and cls.SUPERNOTE_API_KEY
+            and cls.SUPERNOTE_CF_ACCESS_CLIENT_ID
+            and cls.SUPERNOTE_CF_ACCESS_SECRET
         )
 
     FEATURE_INTAKE: bool = (

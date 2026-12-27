@@ -174,6 +174,10 @@ def create_app() -> Flask:
     app.register_blueprint(taches_onedrive_bp)
     csrf.exempt(taches_onedrive_bp)
 
+    from routes.taches_supernote import taches_supernote_bp
+    app.register_blueprint(taches_supernote_bp)
+    csrf.exempt(taches_supernote_bp)
+
     from mcp import mcp_bp, register_mcp
     register_mcp(app)
     # /mcp uses Bearer auth; /oauth/authorize keeps CSRF via mcp/oauth.py per-view exemptions.

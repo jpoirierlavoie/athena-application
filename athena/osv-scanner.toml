@@ -5,7 +5,21 @@
 # suppresses nothing. The workflow is a BLOCKING check: it exits non-zero on
 # any finding, and only vulnerabilities listed below are exempted.
 #
-# ── Currently: NO suppressions. ──────────────────────────────────────────
+# ── Pillow: GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940 ──────────────────────────
+# PIL.ImageMath integer division/modulo hardware exception; Pillow 13.0.0 is
+# the latest release on PyPI (no upstream patch yet). Unreachable in Athena:
+# PIL.ImageMath is never imported anywhere in the repo, and
+# tests/documents/test_receipt_image.py pins utils/receipt_image.py as the sole
+# PIL consumer (JPEG/PNG open + exif_transpose/thumbnail only). Remove once a
+# patched Pillow release ships.
+
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+reason = "Pillow PIL.ImageMath integer division/modulo exception (no patched release past 13.0.0 yet); PIL.ImageMath is never imported or called anywhere in Athena (utils/receipt_image.py is the sole AST-pinned PIL importer and uses JPEG/PNG Image.open and ImageOps.exif_transpose only)."
+
+[[IgnoredVulns]]
+id = "CVE-2026-137940"
+reason = "Alias of GHSA-rr9w-vmjp-9cg9 (Pillow PIL.ImageMath unreachable in Athena) — see the entry above."
 #
 # This file used to carry three entries (PYSEC-2026-3447 / CVE-2026-59890 /
 # GHSA-h35f-9h28-mq5c) for a setuptools sdist-packaging bug that was

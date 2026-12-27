@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from unittest import mock
 
 import pytest
@@ -22,6 +23,7 @@ from flask import Flask  # noqa: E402
 from markupsafe import escape  # noqa: E402
 
 from tz import mtl_to_utc, to_mtl  # noqa: E402
+from utils.html_attr import jsattr  # noqa: E402
 from utils.icons import ms  # noqa: E402
 
 with mock.patch("google.cloud.firestore.Client"):
@@ -45,7 +47,7 @@ def client(monkeypatch):
         csrf_token=lambda: "tok", ms=ms, csp_nonce=lambda: "n"
     )
     app.jinja_env.filters["to_mtl"] = to_mtl
-    app.jinja_env.filters["jsattr"] = lambda v: v
+    app.jinja_env.filters["jsattr"] = jsattr
     app.register_blueprint(rh.hearings_bp)
     monkeypatch.setattr(rh, "get_dossier", DOSSIERS.get)
     c = app.test_client()
@@ -334,3 +336,185 @@ def test_saving_a_timed_hearing_unchanged_through_the_real_model(
     stored = real_store.peek("hearings/h1")
     assert _stored_dt(stored["start_datetime"]) == start
     assert _stored_dt(stored["end_datetime"]) == start + timedelta(hours=1)
+
+
+# ── Alpine x-data & time-edit DOM invariants ─────────────────────────────
+
+
+class _FormParser(HTMLParser):
+    """Collect parsed Alpine x-data blocks, inputs (with wrapper attrs), and selects."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._div_stack: list[dict[str, str | None]] = []
+        self.div_attrs: list[dict[str, str | None]] = []
+        self.inputs: list[tuple[dict[str, str | None], dict[str, str | None]]] = []
+        self.selects: list[tuple[dict[str, str | None], list[tuple[str, bool]]]] = []
+        self._current_select: tuple[dict[str, str | None], list[tuple[str, bool]]] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        d = dict(attrs)
+        if tag == "div":
+            self._div_stack.append(d)
+            if "x-data" in d:
+                self.div_attrs.append(d)
+        elif tag == "input":
+            wrapper = self._div_stack[-1] if self._div_stack else {}
+            self.inputs.append((d, wrapper))
+        elif tag == "select":
+            self._current_select = (d, [])
+            self.selects.append(self._current_select)
+        elif tag == "option" and self._current_select is not None:
+            self._current_select[1].append((d.get("value") or "", "selected" in d))
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "div" and self._div_stack:
+            self._div_stack.pop()
+        elif tag == "select":
+            self._current_select = None
+
+
+def _parse_form(html: str) -> _FormParser:
+    parser = _FormParser()
+    parser.feed(html)
+    return parser
+
+
+def test_hearing_form_x_data_parses_intact_on_new_and_timed_edit(
+    client, monkeypatch
+):
+    new_dom = _parse_form(client.get("/audiences/new").get_data(as_text=True))
+    new_xdata = next(
+        d["x-data"] for d in new_dom.div_attrs if "allDay:" in (d.get("x-data") or "")
+    )
+    assert new_xdata.strip().startswith("{") and new_xdata.strip().endswith("}")
+    assert "allDay: false," in new_xdata
+    assert 'teamsLang: "",' in new_xdata
+    assert "setForum(" in new_xdata
+    assert 'oldType: "audience"' in new_xdata
+
+    start = mtl_to_utc(datetime(2026, 10, 15, 13, 30))
+    monkeypatch.setattr(rh, "get_hearing", lambda hid: {
+        "id": hid,
+        "title": "Consultation",
+        "all_day": False,
+        "hearing_type": "consultation",
+        "status": "confirmée",
+        "dossier_id": "d1",
+        "dossier_file_number": "2026-001",
+        "dossier_title": "Tremblay c. Lavoie",
+        "start_datetime": start,
+        "end_datetime": start + timedelta(hours=1),
+    })
+    edit_dom = _parse_form(client.get("/audiences/h-timed/edit").get_data(as_text=True))
+    edit_div = next(
+        d for d in edit_dom.div_attrs if "allDay:" in (d.get("x-data") or "")
+    )
+    edit_xdata = edit_div["x-data"] or ""
+    assert edit_xdata.strip().startswith("{") and edit_xdata.strip().endswith("}")
+    assert "allDay: false," in edit_xdata
+    assert 'teamsLang: "",' in edit_xdata
+    assert 'dossierId: "d1",' in edit_xdata
+    assert 'forum: "extrajudiciaire",' in edit_xdata
+    assert 'hearingType: "consultation",' in edit_xdata
+    assert "setForum(" in edit_xdata
+    assert 'oldType: "consultation"' in edit_xdata
+    assert '", ' not in edit_div and '}"' not in edit_div
+
+    for field in ("start_time", "end_time"):
+        inp, wrapper = next(
+            (i, w) for i, w in edit_dom.inputs if i.get("name") == field
+        )
+        assert inp.get("type") == "time"
+        assert "disabled" not in inp
+        assert wrapper.get("x-show") == "!allDay"
+        assert "style" not in wrapper
+
+
+def test_editing_an_all_day_hearing_to_timed_preserves_dossier_and_type(
+    client, real_store
+):
+    start = datetime(2026, 10, 15, tzinfo=UTC)
+    real_store.seed("hearings/h1", {
+        "id": "h1",
+        "title": "Rencontre client",
+        "all_day": True,
+        "hearing_type": "rencontre",
+        "status": "confirmée",
+        "dossier_id": "d1",
+        "dossier_file_number": "2026-001",
+        "dossier_title": "Tremblay c. Lavoie",
+        "start_datetime": start,
+        "end_datetime": start + timedelta(days=1),
+        "vevent_uid": "u-h1",
+        "etag": "e0",
+        "modalite": "présentiel",
+    })
+
+    edit_html = client.get("/audiences/h1/edit").get_data(as_text=True)
+    dom = _parse_form(edit_html)
+
+    x_data = next(
+        d["x-data"] for d in dom.div_attrs if "allDay:" in (d.get("x-data") or "")
+    )
+    assert x_data.strip().startswith("{") and x_data.strip().endswith("}")
+    assert "allDay: true," in x_data
+    assert 'teamsLang: "",' in x_data
+    assert "setForum(" in x_data
+    assert 'oldType: "rencontre"' in x_data
+
+    all_day_cb, _ = next(
+        (i, w) for i, w in dom.inputs if i.get("name") == "all_day"
+    )
+    assert all_day_cb.get("x-model") == "allDay"
+    assert "checked" in all_day_cb
+
+    for field in ("start_time", "end_time"):
+        inp, wrapper = next(
+            (i, w) for i, w in dom.inputs if i.get("name") == field
+        )
+        assert inp.get("type") == "time"
+        assert "disabled" not in inp
+        assert wrapper.get("x-show") == "!allDay"
+
+    dossier_inp, _ = next(
+        (i, w) for i, w in dom.inputs if i.get("name") == "dossier_id"
+    )
+    assert dossier_inp.get("value") == "d1"
+
+    ht_selects = [
+        (attrs, opts)
+        for attrs, opts in dom.selects
+        if attrs.get("name") == "hearing_type"
+    ]
+    assert len(ht_selects) == 2
+    jud_attrs, _ = ht_selects[0]
+    ext_attrs, ext_opts = ht_selects[1]
+    assert "disabled" in jud_attrs
+    assert "disabled" not in ext_attrs
+    assert ("rencontre", True) in ext_opts
+
+    r = client.post("/audiences/h1", data={
+        "title": "Rencontre client",
+        "dossier_id": "d1",
+        "hearing_type": "rencontre",
+        "start_date": "2026-10-15",
+        "start_time": "14:15",
+        "end_time": "15:45",
+        "status": "confirmée",
+        "reminder_minutes": "1440",
+        "modalite": "présentiel",
+        "etag": "e0",
+    })
+    assert r.status_code == 302
+
+    stored = real_store.peek("hearings/h1")
+    assert stored["all_day"] is False
+    assert _stored_dt(stored["start_datetime"]) == mtl_to_utc(
+        datetime(2026, 10, 15, 14, 15)
+    )
+    assert _stored_dt(stored["end_datetime"]) == mtl_to_utc(
+        datetime(2026, 10, 15, 15, 45)
+    )
+    assert stored["dossier_id"] == "d1"
+    assert stored["hearing_type"] == "rencontre"
