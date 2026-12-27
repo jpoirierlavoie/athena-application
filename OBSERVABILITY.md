@@ -456,7 +456,7 @@ Two-way Supernote Private Cloud To-Do sync (`services/miroir_supernote.py`, `rou
 
 | `event` | Typical outcome | Notes |
 |---|---|---|
-| `miroir_supernote_sweep` | success / refused / failure | Periodic cron sweep (`/taches/supernote/sync`) counters (`active_dossiers`, `created_remote`, `updated_remote`, `drained_remote`, `created_local`, `updated_local`, `cancelled_local`, `conflicts`, `errors`, `remaining`) or refusal/failure `reason` (`not_configured`, `redirect_refused`, `http_*`, `network_error`, `unexpected`) |
+| `miroir_supernote_sweep` | success / refused / failure | Periodic cron sweep (`/taches/supernote/sync`) counters (`active_dossiers`, `groups_created`, `groups_deleted`, `created_remote`, `updated_remote`, `drained_remote`, `created_local`, `updated_local`, `cancelled_local`, `conflicts`, `errors`, `remaining`) or refusal/failure `reason` (`not_configured`, `redirect_refused`, `http_*`, `network_error`, `unexpected`) |
 | `miroir_supernote_task_error` | refused / failure | Per-task refusal or API error (`direction` ∈ `inbound`\|`outbound`, `reason`, optional `task_id`, `status_code`) |
 
 

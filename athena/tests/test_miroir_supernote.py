@@ -32,7 +32,6 @@ with mock.patch("google.cloud.firestore.Client"):
     from routes.taches_supernote import taches_supernote_bp
     from services import miroir_supernote
     from tz import MTL
-    from utils import deadlines
     from utils.supernote_client import (
         SupernoteApiError,
         SupernoteClient,
@@ -50,6 +49,8 @@ class FakeSupernoteClient:
         self.tasks: dict[str, dict[str, Any]] = {}
         self._seq = 0
         self.create_group_calls = 0
+        self.update_group_calls = 0
+        self.delete_group_calls = 0
         self.create_task_calls = 0
         self.update_task_calls = 0
         self.delete_task_calls = 0
@@ -67,6 +68,21 @@ class FakeSupernoteClient:
         gid = self._next_id("grp")
         self.groups[gid] = {"taskListId": gid, "title": title, "isDeleted": "N"}
         return gid
+
+    def update_group(self, task_list_id: str, title: str) -> None:
+        self.update_group_calls += 1
+        self.groups[task_list_id]["title"] = title
+
+    def delete_group(self, task_list_id: str) -> bool:
+        self.delete_group_calls += 1
+        existed = self.groups.pop(task_list_id, None) is not None
+        # Mirror real ScheduleService.delete_group cascade so tests fail loudly
+        # if a non-empty list is ever deleted.
+        for tid in [
+            k for k, v in self.tasks.items() if v.get("taskListId") == task_list_id
+        ]:
+            del self.tasks[tid]
+        return existed
 
     def list_tasks(self) -> list[dict[str, Any]]:
         return [dict(t) for t in self.tasks.values()]
@@ -166,15 +182,25 @@ def fake_db(monkeypatch):
     )
 
 
-def _create_dossier(file_number: str, *, title: str = "Dossier test", status: str = "actif") -> dict:
+def _create_dossier(
+    file_number: str,
+    *,
+    title: str = "Dossier test",
+    client_name: str = "Tremblay Inc.",
+    status: str = "actif",
+) -> dict:
     doc, errs = dossier_model.create_dossier({
         "file_number": file_number,
         "title": title,
-        "clients": [{"id": "p-1", "name": "Tremblay Inc."}],
+        "clients": [{"id": "p-1", "name": client_name}],
         "status": status,
     })
     assert not errs and doc is not None
     return doc
+
+
+def _group_id_by_title(sn: FakeSupernoteClient, title: str) -> str:
+    return next(g["taskListId"] for g in sn.groups.values() if g["title"] == title)
 
 
 # ── 1. SupernoteClient HTTP wire tests ──────────────────────────────────
@@ -230,7 +256,6 @@ def test_client_refuses_redirects_and_errors_fail_closed():
         "https://supernote.poirierlavoie.ca",
         "sn_1234567890abcdef1234567890abcdef",
     )
-    # _NoRedirectHandler must raise SupernoteApiError without following 302.
     from utils.supernote_client import _NoRedirectHandler
 
     no_redir = next(h for h in client._opener.handlers if isinstance(h, _NoRedirectHandler))
@@ -239,7 +264,6 @@ def test_client_refuses_redirects_and_errors_fail_closed():
     assert exc_info.value.reason == "redirect_refused"
     assert exc_info.value.status_code == 302
 
-    # HTTP 500 -> SupernoteApiError
     err_500 = urllib.error.HTTPError(
         "https://supernote.poirierlavoie.ca/api/file/schedule/task/all",
         500,
@@ -253,7 +277,6 @@ def test_client_refuses_redirects_and_errors_fail_closed():
     assert exc500.value.status_code == 500
     assert "secret server body" not in str(exc500.value)
 
-    # success: false -> SupernoteApiError
     with mock.patch.object(
         client._opener,
         "open",
@@ -297,6 +320,40 @@ def test_client_update_task_clears_timestamps_with_zero_and_omits_links():
     assert decode_task_link_path("not-valid-b64!!!") == ""
 
 
+def test_client_update_and_delete_group():
+    client = SupernoteClient(
+        "https://supernote.poirierlavoie.ca",
+        "sn_1234567890abcdef1234567890abcdef",
+    )
+    seen: list[tuple[str, str, Optional[dict[str, Any]]]] = []
+
+    def fake_open(req, timeout=15.0):
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        seen.append((req.get_method(), req.full_url, body))
+        return _FakeHttpResponse({"success": True})
+
+    with mock.patch.object(client._opener, "open", side_effect=fake_open):
+        client.update_group("grp-1", "2026-014 — Nouveau nom")
+        assert client.delete_group("grp-1") is True
+
+    assert seen[0][0] == "PUT"
+    assert seen[0][1].endswith("/api/file/schedule/group")
+    assert seen[0][2]["taskListId"] == "grp-1"
+    assert seen[0][2]["title"] == "2026-014 — Nouveau nom"
+    assert seen[1][0] == "DELETE"
+    assert seen[1][1].endswith("/api/file/schedule/group/grp-1")
+
+    err_404 = urllib.error.HTTPError(
+        "https://supernote.poirierlavoie.ca/api/file/schedule/group/grp-missing",
+        404,
+        "Not Found",
+        hdrs={},
+        fp=io.BytesIO(b""),
+    )
+    with mock.patch.object(client._opener, "open", side_effect=err_404):
+        assert client.delete_group("grp-missing") is False
+
+
 # ── 2. Cron route guard & provenance tests ──────────────────────────────
 
 
@@ -305,25 +362,21 @@ def test_cron_route_guards_and_stamps_cron_provenance(fake_db, monkeypatch):
     app.register_blueprint(taches_supernote_bp)
     client_http = app.test_client()
 
-    # Missing X-Appengine-Cron -> 403
     assert client_http.get("/taches/supernote/sync").status_code == 403
 
-    # Disabled switch -> 200 no-op
     monkeypatch.setattr(Config, "MIROIR_SUPERNOTE_ACTIF", False)
     resp = client_http.get("/taches/supernote/sync", headers={"X-Appengine-Cron": "true"})
     assert resp.status_code == 200
     assert resp.get_json() == {"actif": False}
 
-    # Unconfigured -> 200 configured=False
     monkeypatch.setattr(Config, "MIROIR_SUPERNOTE_ACTIF", True)
     monkeypatch.setattr(Config, "SUPERNOTE_URL", "")
     resp = client_http.get("/taches/supernote/sync", headers={"X-Appengine-Cron": "true"})
     assert resp.status_code == 200
     assert resp.get_json() == {"actif": True, "configured": False}
 
-    # Enabled & configured -> runs sync and stamps created_via == "cron"
     sn = FakeSupernoteClient()
-    gid = sn.create_group("Athéna")
+    gid = sn.create_group(miroir_supernote.GENERAL_GROUP_TITLE)
     sn.tasks["sn-in-1"] = {
         "taskId": "sn-in-1",
         "taskListId": gid,
@@ -352,14 +405,14 @@ def test_cron_route_guards_and_stamps_cron_provenance(fake_db, monkeypatch):
     assert tasks[0]["updated_via"] == "cron"
 
 
-# ── 3. Outbound push & Montréal civil-day due-date round-trip ───────────
+# ── 3. Per-dossier lists, open-only push & Montréal civil-day due dates ─
 
 
-def test_outbound_push_prefixes_active_dossiers_and_roundtrips_due_dates(fake_db):
+def test_outbound_push_per_dossier_lists_open_only_and_roundtrips_due_dates(fake_db):
     sn = FakeSupernoteClient()
-    d_act = _create_dossier("2026-014", status="actif")
-    d_att = _create_dossier("2026-015", status="en_attente")
-    d_closed = _create_dossier("2025-001", status="fermé")
+    d_act = _create_dossier("2026-014", client_name="Tremblay Inc.", status="actif")
+    d_att = _create_dossier("2026-015", client_name="Gagnon Ltée", status="en_attente")
+    d_closed = _create_dossier("2025-001", client_name="Archive Inc.", status="fermé")
 
     t_act, _ = task_model.create_task({
         "title": "Déposer demande",
@@ -369,37 +422,52 @@ def test_outbound_push_prefixes_active_dossiers_and_roundtrips_due_dates(fake_db
         "status": "en_cours",
         "due_date": datetime(2026, 12, 31, 0, 0, tzinfo=timezone.utc),
     })
-    t_att, _ = task_model.create_task({
+    task_model.create_task({
         "title": "Attendre réponse",
         "dossier_id": d_att["id"],
         "dossier_number": "2026-015",
     })
-    t_gen, _ = task_model.create_task({"title": "Appeler syndic"})
+    task_model.create_task({"title": "Appeler syndic"})
     task_model.create_task({
         "title": "Archive fermée",
         "dossier_id": d_closed["id"],
         "dossier_number": "2025-001",
     })
+    task_model.create_task({
+        "title": "Tâche déjà terminée",
+        "dossier_id": d_act["id"],
+        "dossier_number": "2026-014",
+        "status": "terminée",
+    })
     task_model.create_task({"title": "Tâche annulée", "status": "annulée"})
 
     res = miroir_supernote.executer_synchro(client=sn)
     assert res["created_remote"] == 3
-    assert sn.create_group_calls == 1
-    titles = sorted(t["title"] for t in sn.tasks.values())
-    assert titles == [
-        "Appeler syndic",
-        "[2026-014] Déposer demande",
-        "[2026-015] Attendre réponse",
+    assert res["groups_created"] == 3
+    assert sorted(g["title"] for g in sn.groups.values()) == [
+        "2026-014 — Tremblay Inc.",
+        "2026-015 — Gagnon Ltée",
+        "Athéna — Général",
     ]
 
+    # Tasks sit in their own lists with clean unprefixed titles.
+    gid_14 = _group_id_by_title(sn, "2026-014 — Tremblay Inc.")
+    gid_15 = _group_id_by_title(sn, "2026-015 — Gagnon Ltée")
+    gid_gen = _group_id_by_title(sn, "Athéna — Général")
+    by_title = {t["title"]: t for t in sn.tasks.values()}
+    assert sorted(by_title) == ["Appeler syndic", "Attendre réponse", "Déposer demande"]
+    assert by_title["Déposer demande"]["taskListId"] == gid_14
+    assert by_title["Attendre réponse"]["taskListId"] == gid_15
+    assert by_title["Appeler syndic"]["taskListId"] == gid_gen
+
     # Verify Montréal noon encoding (never shifts to 2026-12-30 in America/Toronto).
-    sn_act = next(t for t in sn.tasks.values() if t["title"].startswith("[2026-014]"))
+    sn_act = by_title["Déposer demande"]
     assert sn_act["importance"] == "high"
     decoded_mtl = datetime.fromtimestamp(sn_act["dueTime"] / 1000.0, tz=MTL)
     assert decoded_mtl.date() == date(2026, 12, 31)
     assert decoded_mtl.hour == 12
 
-    # Tablet modifies dueTime to 10:22:47 EST on the SAME day -> zero ping-pong!
+    # Same-day Manta time change -> zero ping-pong, keeps en_cours and etag.
     sn_act["dueTime"] = int(datetime(2026, 12, 31, 10, 22, 47, tzinfo=MTL).timestamp() * 1000)
     sn_act["lastModified"] += 5000
     before_etag = task_model.get_task_strict(t_act["id"])["etag"]
@@ -407,28 +475,39 @@ def test_outbound_push_prefixes_active_dossiers_and_roundtrips_due_dates(fake_db
     res2 = miroir_supernote.executer_synchro(client=sn)
     assert res2["updated_local"] == 0
     assert res2["updated_remote"] == 0
-    assert sn.create_group_calls == 1
-    # Still en_cours (not demoted to à_faire) and same etag.
+    assert res2["groups_created"] == 0
     reloaded = task_model.get_task_strict(t_act["id"])
     assert reloaded["status"] == "en_cours"
     assert reloaded["etag"] == before_etag
 
-    # Tablet moves due date to 2027-01-05 10:22 EST -> updates Athena to 2027-01-05 00:00 UTC.
+    # Different-day Manta edit -> updates Athena civil date without altering dossier_id.
     sn_act["dueTime"] = int(datetime(2027, 1, 5, 10, 22, tzinfo=MTL).timestamp() * 1000)
     res3 = miroir_supernote.executer_synchro(client=sn)
     assert res3["updated_local"] == 1
     assert res3["updated_remote"] == 0
     reloaded2 = task_model.get_task_strict(t_act["id"])
     assert reloaded2["due_date"] == datetime(2027, 1, 5, 0, 0, tzinfo=timezone.utc)
+    assert reloaded2["dossier_id"] == d_act["id"]
     assert reloaded2["status"] == "en_cours"
 
+    # Renaming the dossier client renames its Supernote list in place without recreating.
+    dossier_model.update_dossier(
+        d_act["id"],
+        {"clients": [{"id": "p-1", "name": "Tremblay & Associés"}]},
+    )
+    res4 = miroir_supernote.executer_synchro(client=sn)
+    assert res4["groups_created"] == 0
+    assert sn.update_group_calls == 1
+    assert sn.groups[gid_14]["title"] == "2026-014 — Tremblay & Associés"
 
-# ── 4. Inbound completions, protocol cascade, reopen refusal & deletion ─
+
+# ── 4. Completions, protocol cascade, drain, list moves & deletion ──────
 
 
-def test_inbound_completion_protocol_cascade_and_closed_protocol_reopen_refusal(fake_db):
+def test_inbound_completion_cascades_protocol_and_drains_and_refuses_protocol_move(fake_db):
     sn = FakeSupernoteClient()
-    d = _create_dossier("2026-020", status="actif")
+    d = _create_dossier("2026-020", client_name="Bouchard Inc.", status="actif")
+    _create_dossier("2026-022", client_name="Roy Ltée", status="actif")
     proto, errs = protocol_model.create_protocol(
         d["id"],
         "cs_ordinaire",
@@ -441,16 +520,30 @@ def test_inbound_completion_protocol_cascade_and_closed_protocol_reopen_refusal(
     step_id = step["id"]
     linked_task_id = step["linked_task_id"]
 
-    # Initial outbound push
     miroir_supernote.executer_synchro(client=sn)
     link_doc = fake_db.collection(miroir_supernote.COLLECTION).document(f"task:{linked_task_id}").get().to_dict()
     sn_id = link_doc["supernote_task_id"]
-    ctag_before = dav_sync.get_ctag(dav_sync.collection_for(d["id"]))
+    gid_20 = _group_id_by_title(sn, "2026-020 — Bouchard Inc.")
+    gid_22 = _group_id_by_title(sn, "2026-022 — Roy Ltée")
+    assert sn.tasks[sn_id]["taskListId"] == gid_20
 
-    # User checks off the task on Manta -> Athena task terminée, step complété, DAV CTag bumped.
+    # Moving a protocol-linked task to another dossier list on Manta is refused
+    # fail-closed by models/task.py and restored to its protocol list on Pass 2.
+    sn.tasks[sn_id]["taskListId"] = gid_22
+    res_move = miroir_supernote.executer_synchro(client=sn)
+    assert res_move["updated_local"] == 0
+    assert res_move["updated_remote"] == 1
+    assert task_model.get_task_strict(linked_task_id)["dossier_id"] == d["id"]
+    assert sn.tasks[sn_id]["taskListId"] == gid_20
+
+    # Checking off on Manta marks Athena terminée, advances protocol step, bumps DAV CTag,
+    # and drains the completed task off Supernote in the same pass!
+    ctag_before = dav_sync.get_ctag(dav_sync.collection_for(d["id"]))
     sn.tasks[sn_id]["status"] = "completed"
     res = miroir_supernote.executer_synchro(client=sn)
     assert res["updated_local"] == 1
+    assert res["drained_remote"] == 1
+    assert sn_id not in sn.tasks
     assert task_model.get_task_strict(linked_task_id)["status"] == "terminée"
     assert dav_sync.get_ctag(dav_sync.collection_for(d["id"])) != ctag_before
     step_after = (
@@ -463,16 +556,37 @@ def test_inbound_completion_protocol_cascade_and_closed_protocol_reopen_refusal(
     )
     assert step_after["status"] == "complété"
 
-    # Suspend the protocol -> reopening the step is now forbidden!
-    fake_db.collection("protocols").document(proto["id"]).update({"status": "suspendu"})
 
-    # User unchecks the task on Manta -> fail-closed refusal keeps Athena terminée and reverts Manta to completed!
-    sn.tasks[sn_id]["status"] = "needsAction"
+def test_manta_list_move_reassigns_dossier_and_relocates_dav_ctags(fake_db):
+    sn = FakeSupernoteClient()
+    d = _create_dossier("2026-025", client_name="Lavoie Inc.", status="actif")
+    t, _ = task_model.create_task({"title": "Appeler expert"})
+    miroir_supernote.executer_synchro(client=sn)
+    sn_id = next(iter(sn.tasks))
+    gid_gen = _group_id_by_title(sn, "Athéna — Général")
+    gid_25 = _group_id_by_title(sn, "2026-025 — Lavoie Inc.")
+    assert sn.tasks[sn_id]["taskListId"] == gid_gen
+
+    ctag_gen_before = dav_sync.get_ctag(dav_sync.collection_for(None))
+    ctag_dos_before = dav_sync.get_ctag(dav_sync.collection_for(d["id"]))
+
+    # Move task from Général into 2026-025 on Manta
+    sn.tasks[sn_id]["taskListId"] = gid_25
+    res = miroir_supernote.executer_synchro(client=sn)
+    assert res["updated_local"] == 1
+    assert res["updated_remote"] == 0
+    reloaded = task_model.get_task_strict(t["id"])
+    assert reloaded["dossier_id"] == d["id"]
+    assert reloaded["dossier_number"] == "2026-025"
+    assert reloaded["title"] == "Appeler expert"
+    assert dav_sync.get_ctag(dav_sync.collection_for(None)) != ctag_gen_before
+    assert dav_sync.get_ctag(dav_sync.collection_for(d["id"])) != ctag_dos_before
+
+    # Move back to Général
+    sn.tasks[sn_id]["taskListId"] = gid_gen
     res2 = miroir_supernote.executer_synchro(client=sn)
-    assert res2["updated_local"] == 0
-    assert res2["updated_remote"] == 1
-    assert task_model.get_task_strict(linked_task_id)["status"] == "terminée"
-    assert sn.tasks[sn_id]["status"] == "completed"
+    assert res2["updated_local"] == 1
+    assert task_model.get_task_strict(t["id"])["dossier_id"] is None
 
 
 def test_manta_deletion_marks_athena_task_annulee_and_bumps_ctag(fake_db):
@@ -487,7 +601,6 @@ def test_manta_deletion_marks_athena_task_annulee_and_bumps_ctag(fake_db):
     sn_id = next(iter(sn.tasks))
     ctag_before = dav_sync.get_ctag(dav_sync.collection_for(d["id"]))
 
-    # Delete on Manta
     del sn.tasks[sn_id]
     res = miroir_supernote.executer_synchro(client=sn)
     assert res["cancelled_local"] == 1
@@ -498,18 +611,21 @@ def test_manta_deletion_marks_athena_task_annulee_and_bumps_ctag(fake_db):
     assert not fake_db.collection(miroir_supernote.COLLECTION).document(f"task:{t['id']}").get().exists
 
 
-# ── 5. Inbound new-task pickup rules (Athéna list vs Inbox + Lasso) ─────
+# ── 5. Inbound new-task pickup rules (per-dossier lists + Inbox + Lasso) ─
 
 
 def test_inbound_pickup_rules_and_personal_inbox_privacy(fake_db):
     sn = FakeSupernoteClient()
-    d = _create_dossier("2026-014", status="actif")
-    gid = sn.create_group("Athéna")
+    d = _create_dossier("2026-014", client_name="Tremblay Inc.", status="actif")
+    # Bootstrap managed lists first
+    miroir_supernote.executer_synchro(client=sn)
+    gid_gen = _group_id_by_title(sn, "Athéna — Général")
+    gid_14 = _group_id_by_title(sn, "2026-014 — Tremblay Inc.")
 
     lasso_link = _encode_link("/Note/Athéna/2026-014/Audience.note", page=2)
     sn.tasks["sn-1"] = {
         "taskId": "sn-1",
-        "taskListId": gid,
+        "taskListId": gid_gen,
         "title": "Relancer assureur",
         "detail": "",
         "status": "needsAction",
@@ -521,8 +637,8 @@ def test_inbound_pickup_rules_and_personal_inbox_privacy(fake_db):
     }
     sn.tasks["sn-2"] = {
         "taskId": "sn-2",
-        "taskListId": gid,
-        "title": "[2026-014] Vérifier signification",
+        "taskListId": gid_14,  # Unprefixed directly inside dossier list!
+        "title": "Vérifier signification",
         "detail": "Huissier",
         "status": "needsAction",
         "importance": "high",
@@ -584,12 +700,12 @@ def test_inbound_pickup_rules_and_personal_inbox_privacy(fake_db):
     assert verif["priority"] == "haute"
     assert verif["description"] == "Huissier"
 
-    # Both Inbox-captured tasks were moved to the Athéna list with [2026-014] prefix,
+    # Both Inbox-captured tasks were moved to 2026-014's list with clean titles,
     # and the lassoed task preserved its handwriting deep-link!
-    assert sn.tasks["sn-3"]["taskListId"] == gid
-    assert sn.tasks["sn-3"]["title"] == "[2026-014] Préparer interrogatoire"
-    assert sn.tasks["sn-4"]["taskListId"] == gid
-    assert sn.tasks["sn-4"]["title"] == "[2026-014] Demander pièces manquantes"
+    assert sn.tasks["sn-3"]["taskListId"] == gid_14
+    assert sn.tasks["sn-3"]["title"] == "Préparer interrogatoire"
+    assert sn.tasks["sn-4"]["taskListId"] == gid_14
+    assert sn.tasks["sn-4"]["title"] == "Demander pièces manquantes"
     assert sn.tasks["sn-4"]["links"] == lasso_link
 
     # Personal Inbox task was never imported and never touched on Manta!
@@ -597,12 +713,85 @@ def test_inbound_pickup_rules_and_personal_inbox_privacy(fake_db):
     assert sn.tasks["sn-personal"]["title"] == "Acheter du lait"
 
 
-# ── 6. Drain, 30-day completed window, conflicts & fail-closed outages ──
+# ── 6. Legacy single-list migration, closure cleanup, conflicts & errors ─
 
 
-def test_dossier_closure_drains_and_reopen_restores_and_30_day_retention(fake_db, monkeypatch):
+def test_legacy_single_group_migration_moves_open_drains_done_and_deletes_old_group(fake_db):
     sn = FakeSupernoteClient()
-    d = _create_dossier("2026-030", status="actif")
+    d = _create_dossier("2026-014", client_name="Tremblay Inc.", status="actif")
+    t_open_dos, _ = task_model.create_task({
+        "title": "Déposer demande",
+        "dossier_id": d["id"],
+        "dossier_number": "2026-014",
+    })
+    t_open_gen, _ = task_model.create_task({"title": "Appeler syndic"})
+    t_done_dos, _ = task_model.create_task({
+        "title": "Signifier requête",
+        "dossier_id": d["id"],
+        "dossier_number": "2026-014",
+        "status": "terminée",
+    })
+
+    # Seed exact single-list legacy state (v1 _meta and v1 task links without sn_group_id)
+    legacy_gid = sn.create_group("Athéna")
+    sn_dos = sn.create_task(title="[2026-014] Déposer demande", task_list_id=legacy_gid)
+    sn_gen = sn.create_task(title="Appeler syndic", task_list_id=legacy_gid)
+    sn_done = sn.create_task(
+        title="[2026-014] Signifier requête",
+        task_list_id=legacy_gid,
+        status="completed",
+    )
+    sn_new_in_legacy = sn.create_task(title="Vérifier frais", task_list_id=legacy_gid)
+
+    now = datetime.now(timezone.utc)
+    fake_db.collection(miroir_supernote.COLLECTION).document("_meta").set({
+        "athena_group_id": legacy_gid,
+        "updated_at": now,
+    })
+    for aid, sn_id, task_doc, sn_title, sn_status in (
+        (t_open_dos["id"], sn_dos, t_open_dos, "[2026-014] Déposer demande", "needsAction"),
+        (t_open_gen["id"], sn_gen, t_open_gen, "Appeler syndic", "needsAction"),
+        (t_done_dos["id"], sn_done, t_done_dos, "[2026-014] Signifier requête", "completed"),
+    ):
+        fake_db.collection(miroir_supernote.COLLECTION).document(f"task:{aid}").set({
+            "athena_task_id": aid,
+            "supernote_task_id": sn_id,
+            "athena_etag": task_doc["etag"],
+            "supernote_update_time": 1000,
+            "sn_title": sn_title,
+            "sn_detail": "",
+            "sn_status": sn_status,
+            "sn_importance": "",
+            "sn_due_iso": "",
+            "updated_at": now,
+        })
+
+    res = miroir_supernote.executer_synchro(client=sn)
+    assert res["errors"] == 0
+    assert res["conflicts"] == 0
+    assert res["updated_local"] == 0
+    assert res["created_local"] == 1
+    assert res["drained_remote"] == 1
+    assert res["groups_deleted"] == 1
+
+    # Legacy "Athéna" group is gone; only Général and 2026-014 remain.
+    assert legacy_gid not in sn.groups
+    gid_gen = _group_id_by_title(sn, "Athéna — Général")
+    gid_14 = _group_id_by_title(sn, "2026-014 — Tremblay Inc.")
+
+    # Completed task drained; all 3 open tasks preserved and relocated cleanly!
+    assert sn_done not in sn.tasks
+    assert task_model.get_task_strict(t_done_dos["id"])["status"] == "terminée"
+    assert sn.tasks[sn_dos]["taskListId"] == gid_14
+    assert sn.tasks[sn_dos]["title"] == "Déposer demande"
+    assert task_model.get_task_strict(t_open_dos["id"])["dossier_id"] == d["id"]
+    assert sn.tasks[sn_gen]["taskListId"] == gid_gen
+    assert sn.tasks[sn_new_in_legacy]["taskListId"] == gid_gen
+
+
+def test_dossier_closure_drains_and_deletes_group_and_reopen_restores(fake_db):
+    sn = FakeSupernoteClient()
+    d = _create_dossier("2026-030", client_name="Mercier Inc.", status="actif")
     t_open, _ = task_model.create_task({
         "title": "Préparer plan",
         "dossier_id": d["id"],
@@ -615,31 +804,30 @@ def test_dossier_closure_drains_and_reopen_restores_and_30_day_retention(fake_db
         "completed_date": datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc),
     })
 
-    # Day 1: Dec 20 (10 days after completion) -> both pushed.
-    monkeypatch.setattr(deadlines, "today_mtl", lambda: date(2026, 12, 20))
+    # Completed tasks are never pushed; only the open task lands in 2026-030's list.
     res = miroir_supernote.executer_synchro(client=sn)
-    assert res["created_remote"] == 2
-    assert len(sn.tasks) == 2
+    assert res["created_remote"] == 1
+    assert len(sn.tasks) == 1
+    gid_30 = _group_id_by_title(sn, "2026-030 — Mercier Inc.")
 
-    # Close dossier -> dossier task drained from Manta, stays open in Athena.
+    # Close dossier -> open task drained AND empty dossier list deleted; Athena task stays open.
     dossier_model.update_dossier(d["id"], {"status": "fermé"})
     res2 = miroir_supernote.executer_synchro(client=sn)
     assert res2["drained_remote"] == 1
-    assert len(sn.tasks) == 1
+    assert res2["groups_deleted"] == 1
+    assert gid_30 not in sn.groups
+    assert len(sn.tasks) == 0
     assert task_model.get_task_strict(t_open["id"])["status"] == "à_faire"
+    assert task_model.get_task_strict(t_done["id"])["status"] == "terminée"
 
-    # Reopen dossier -> restored to Manta!
+    # Reopen dossier -> list recreated and open task restored!
     dossier_model.update_dossier(d["id"], {"status": "actif"})
     res3 = miroir_supernote.executer_synchro(client=sn)
+    assert res3["groups_created"] == 1
     assert res3["created_remote"] == 1
-    assert len(sn.tasks) == 2
-
-    # Advance past 30-day retention (Jan 15 = 36 days after Dec 10) -> completed task drained!
-    monkeypatch.setattr(deadlines, "today_mtl", lambda: date(2027, 1, 15))
-    res4 = miroir_supernote.executer_synchro(client=sn)
-    assert res4["drained_remote"] == 1
     assert len(sn.tasks) == 1
-    assert task_model.get_task_strict(t_done["id"])["status"] == "terminée"
+    new_gid_30 = _group_id_by_title(sn, "2026-030 — Mercier Inc.")
+    assert next(iter(sn.tasks.values()))["taskListId"] == new_gid_30
 
 
 def test_simultaneous_conflict_preserves_manta_detail_with_athena_structure(fake_db):
@@ -652,7 +840,6 @@ def test_simultaneous_conflict_preserves_manta_detail_with_athena_structure(fake
     miroir_supernote.executer_synchro(client=sn)
     sn_id = next(iter(sn.tasks))
 
-    # Both sides edit during the same 15-min window:
     task_model.update_task(
         t["id"],
         {"title": "Rédiger défense (final)", "priority": "haute"},
@@ -681,14 +868,13 @@ def test_fail_closed_on_supernote_or_firestore_read_error(fake_db, monkeypatch):
     miroir_supernote.executer_synchro(client=sn)
     assert len(sn.tasks) == 1
 
-    # Supernote API read failure -> raises, zero Athena cancellations, zero remote deletes.
     with mock.patch.object(sn, "list_tasks", side_effect=SupernoteApiError("http_503", status_code=503)):
         with pytest.raises(SupernoteApiError):
             miroir_supernote.executer_synchro(client=sn)
     assert task_model.get_task_strict(t["id"])["status"] == "à_faire"
     assert sn.delete_task_calls == 0
+    assert sn.delete_group_calls == 0
 
-    # Firestore strict read failure -> raises, zero remote deletes.
     monkeypatch.setattr(
         task_model,
         "list_tasks_without_dossier_strict",
@@ -697,4 +883,5 @@ def test_fail_closed_on_supernote_or_firestore_read_error(fake_db, monkeypatch):
     with pytest.raises(RuntimeError):
         miroir_supernote.executer_synchro(client=sn)
     assert sn.delete_task_calls == 0
+    assert sn.delete_group_calls == 0
     assert len(sn.tasks) == 1

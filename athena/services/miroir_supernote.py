@@ -1,5 +1,8 @@
 """Two-way Supernote Manta To-Do mirror (``Athéna <-> Supernote``).
 
+Maintains one To-Do list per active dossier (``YYYY-NNN — Client``) plus
+``Athéna — Général`` with unprefixed task titles, syncing open tasks
+(``à_faire``, ``en_cours``) and draining completed/closed tasks off the tablet.
 Bookkeeping collection ``supernote_miroir`` uses keyed IDs (``_meta`` and
 ``task:{athena_task_id}``) and omits ``etag`` (Architecture Rules 6 & 7
 bookkeeping exception). All reads fail closed so transient Supernote or
@@ -8,9 +11,8 @@ Firestore errors never cancel tasks or drain the tablet.
 
 from __future__ import annotations
 
-import logging
 import time
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from google.cloud.firestore_v1.base_query import FieldFilter
@@ -18,8 +20,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from config import Config
 from dav import sync as dav_sync
 from models import db, dossier as dossier_model, task as task_model
-from tz import MTL, to_mtl
-from utils import deadlines
+from tz import MTL
 from utils.logging_setup import log_supernote_mirror_event
 from utils.noms_fichiers import extraire_prefixe_dossier
 from utils.supernote_client import (
@@ -29,13 +30,11 @@ from utils.supernote_client import (
     decode_task_link_path,
 )
 
-logger = logging.getLogger(__name__)
-
 COLLECTION = "supernote_miroir"
 META_DOC_ID = "_meta"
 TASK_KEY_PREFIX = "task:"
-ATHENA_GROUP_TITLE = "Athéna"
-COMPLETED_RETENTION_DAYS = 30
+GENERAL_GROUP_TITLE = "Athéna — Général"
+LEGACY_GROUP_TITLE = "Athéna"
 MAX_DETAIL_LENGTH = 2000
 _PLAFOND_MUTATIONS = 150
 _DEFAULT_TASK_TITLE = "Tâche Supernote"
@@ -76,25 +75,6 @@ def _due_iso_from_athena(due_date: Any) -> str:
     return due_date.date().isoformat() if isinstance(due_date, datetime) else ""
 
 
-def _completed_ms_from_athena(task_doc: dict[str, Any]) -> int:
-    dt = task_doc.get("completed_date") or task_doc.get("updated_at")
-    if isinstance(dt, datetime):
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return max(1, int(dt.timestamp() * 1000))
-    return int(time.time() * 1000)
-
-
-def _completed_within_days(task_doc: dict[str, Any], today: date, days: int) -> bool:
-    dt = task_doc.get("completed_date") or task_doc.get("updated_at")
-    if not isinstance(dt, datetime):
-        return False
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    completed_day = to_mtl(dt).date()
-    return (today - completed_day).days <= days
-
-
 def _first_client_name(dossier_doc: Optional[dict[str, Any]]) -> str:
     if not dossier_doc:
         return ""
@@ -102,6 +82,17 @@ def _first_client_name(dossier_doc: Optional[dict[str, Any]]) -> str:
     if clients and isinstance(clients[0], dict):
         return str(clients[0].get("name") or "")
     return ""
+
+
+def _format_dossier_group_title(dossier_doc: dict[str, Any]) -> str:
+    fn = str(dossier_doc.get("file_number") or "").strip()
+    label = (_first_client_name(dossier_doc) or str(dossier_doc.get("title") or "")).strip()
+    full = f"{fn} — {label}" if (fn and label) else (fn or label or "Dossier")
+    return full[:MAX_TITLE_LENGTH]
+
+
+def _format_task_title(base_title: str) -> str:
+    return (str(base_title or "").strip() or "Tâche")[:MAX_TITLE_LENGTH]
 
 
 def _parse_title_prefix(raw_title: str) -> tuple[str, str]:
@@ -135,13 +126,6 @@ def _parse_link_info(links_b64: Optional[str]) -> tuple[bool, str]:
     if len(parts) >= 4:
         return True, extraire_prefixe_dossier(parts[2])
     return True, ""
-
-
-def _format_supernote_title(base_title: str, file_number: str) -> str:
-    cleaned = str(base_title or "").strip() or "Tâche"
-    fn = str(file_number or "").strip()
-    full = f"[{fn}] {cleaned}" if fn else cleaned
-    return full[:MAX_TITLE_LENGTH]
 
 
 def _normalize_sn_fields(sn_task: dict[str, Any]) -> dict[str, Any]:
@@ -180,7 +164,6 @@ def _build_link_doc(
     sn_importance: str,
     sn_due_iso: str,
     sn_group_id: str,
-    had_dossier_prefix: bool,
     now: datetime,
 ) -> dict[str, Any]:
     return {
@@ -194,7 +177,6 @@ def _build_link_doc(
         "sn_importance": sn_importance,
         "sn_due_iso": sn_due_iso,
         "sn_group_id": sn_group_id,
-        "had_dossier_prefix": bool(had_dossier_prefix),
         "updated_at": now,
     }
 
@@ -205,6 +187,21 @@ def _save_link(athena_task_id: str, link_doc: dict[str, Any]) -> None:
 
 def _delete_link(athena_task_id: str) -> None:
     db.collection(COLLECTION).document(f"{TASK_KEY_PREFIX}{athena_task_id}").delete()
+
+
+def _save_meta(
+    *,
+    general_group_id: str,
+    dossier_groups: dict[str, dict[str, str]],
+    legacy_group_id: str,
+    now: datetime,
+) -> None:
+    db.collection(COLLECTION).document(META_DOC_ID).set({
+        "general_group_id": general_group_id,
+        "dossier_groups": dossier_groups,
+        "legacy_group_id": legacy_group_id,
+        "updated_at": now,
+    })
 
 
 def _resolve_dossier_by_file_number_strict(
@@ -235,6 +232,29 @@ def _resolve_dossier_by_file_number_strict(
     return found
 
 
+def _get_dossier_by_id_strict(
+    dossier_id: str,
+    active_by_id: dict[str, dict[str, Any]],
+    cache: dict[str, Optional[dict[str, Any]]],
+) -> Optional[dict[str, Any]]:
+    did = str(dossier_id or "").strip()
+    if not did:
+        return None
+    if did in active_by_id:
+        return active_by_id[did]
+    if did in cache:
+        return cache[did]
+    snap = db.collection(dossier_model.COLLECTION).document(did).get()
+    if snap.exists:
+        doc = snap.to_dict() or {}
+        if not doc.get("id"):
+            doc["id"] = snap.id
+        cache[did] = doc
+    else:
+        cache[did] = None
+    return cache[did]
+
+
 def _build_default_client() -> SupernoteClient:
     return SupernoteClient(
         Config.SUPERNOTE_URL,
@@ -244,35 +264,101 @@ def _build_default_client() -> SupernoteClient:
     )
 
 
-def _ensure_athena_group(
+def _ensure_active_groups(
     client: SupernoteClient,
     groups: list[dict[str, Any]],
+    active_dossiers: list[dict[str, Any]],
     meta_doc: dict[str, Any],
     now: datetime,
-) -> str:
-    by_id = {
-        str(g.get("taskListId") or "").strip(): g
-        for g in groups
-        if str(g.get("taskListId") or "").strip()
-    }
-    stored_id = str(meta_doc.get("athena_group_id") or "").strip()
-    if stored_id and stored_id in by_id:
-        return stored_id
-
+) -> tuple[str, dict[str, dict[str, str]], str, int]:
+    """Ensure ``Athéna — Général`` and one list per active dossier exist on Supernote."""
+    remote_by_id: dict[str, dict[str, Any]] = {}
+    remote_by_title: dict[str, str] = {}
     for g in groups:
-        if (g.get("title") or "").strip() == ATHENA_GROUP_TITLE:
-            gid = str(g.get("taskListId") or "").strip()
-            if gid:
-                db.collection(COLLECTION).document(META_DOC_ID).set(
-                    {"athena_group_id": gid, "updated_at": now}
-                )
-                return gid
+        gid = str(g.get("taskListId") or "").strip()
+        if not gid:
+            continue
+        remote_by_id[gid] = g
+        gtitle = str(g.get("title") or "").strip()
+        if gtitle and gtitle not in remote_by_title:
+            remote_by_title[gtitle] = gid
 
-    gid = client.create_group(ATHENA_GROUP_TITLE)
-    db.collection(COLLECTION).document(META_DOC_ID).set(
-        {"athena_group_id": gid, "updated_at": now}
+    stored_general = str(meta_doc.get("general_group_id") or "").strip()
+    legacy_group_id = str(
+        meta_doc.get("legacy_group_id") or meta_doc.get("athena_group_id") or ""
+    ).strip()
+    if legacy_group_id and legacy_group_id not in remote_by_id:
+        legacy_group_id = ""
+    if not legacy_group_id and LEGACY_GROUP_TITLE in remote_by_title:
+        legacy_group_id = remote_by_title[LEGACY_GROUP_TITLE]
+
+    groups_created = 0
+    if stored_general and stored_general in remote_by_id:
+        general_group_id = stored_general
+        if (remote_by_id[general_group_id].get("title") or "").strip() != GENERAL_GROUP_TITLE:
+            client.update_group(general_group_id, GENERAL_GROUP_TITLE)
+    elif GENERAL_GROUP_TITLE in remote_by_title:
+        general_group_id = remote_by_title[GENERAL_GROUP_TITLE]
+    else:
+        general_group_id = client.create_group(GENERAL_GROUP_TITLE)
+        groups_created += 1
+
+    raw_stored_dgroups = meta_doc.get("dossier_groups")
+    stored_dossier_groups: dict[str, dict[str, str]] = (
+        dict(raw_stored_dgroups) if isinstance(raw_stored_dgroups, dict) else {}
     )
-    return gid
+    dossier_groups: dict[str, dict[str, str]] = {}
+    claimed_gids: set[str] = {general_group_id}
+
+    # Retain stored mappings for closed dossiers still present on Supernote so
+    # Pass 1 can import any new tasks from them before end-of-pass cleanup.
+    active_ids = {d["id"] for d in active_dossiers if d.get("id")}
+    for did, entry in stored_dossier_groups.items():
+        if did in active_ids or not isinstance(entry, dict):
+            continue
+        gid = str(entry.get("group_id") or "").strip()
+        if gid and gid in remote_by_id:
+            dossier_groups[did] = {
+                "group_id": gid,
+                "title": str(entry.get("title") or ""),
+            }
+            claimed_gids.add(gid)
+
+    for d_doc in sorted(
+        active_dossiers, key=lambda d: str(d.get("file_number") or "")
+    ):
+        did = d_doc.get("id")
+        if not did:
+            continue
+        want_title = _format_dossier_group_title(d_doc)
+        prev_entry = stored_dossier_groups.get(did)
+        prev_gid = (
+            str(prev_entry.get("group_id") or "").strip()
+            if isinstance(prev_entry, dict)
+            else ""
+        )
+        if prev_gid and prev_gid in remote_by_id and prev_gid not in claimed_gids:
+            gid = prev_gid
+            if (remote_by_id[gid].get("title") or "").strip() != want_title:
+                client.update_group(gid, want_title)
+        elif (
+            want_title in remote_by_title
+            and remote_by_title[want_title] not in claimed_gids
+        ):
+            gid = remote_by_title[want_title]
+        else:
+            gid = client.create_group(want_title)
+            groups_created += 1
+        dossier_groups[did] = {"group_id": gid, "title": want_title}
+        claimed_gids.add(gid)
+
+    _save_meta(
+        general_group_id=general_group_id,
+        dossier_groups=dossier_groups,
+        legacy_group_id=legacy_group_id,
+        now=now,
+    )
+    return general_group_id, dossier_groups, legacy_group_id, groups_created
 
 
 def _merge_conflict_detail(existing_desc: str, manta_detail: str) -> Optional[str]:
@@ -294,7 +380,6 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
     """
     sn_client = client or _build_default_client()
     now = datetime.now(timezone.utc)
-    today = deadlines.today_mtl()
 
     # ── Strict fail-closed reads ────────────────────────────────────────
     active_dossiers: list[dict[str, Any]] = []
@@ -307,6 +392,7 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
         if str(d.get("file_number") or "").strip()
     }
     dossier_fn_cache: dict[str, Optional[dict[str, Any]]] = {}
+    dossier_id_cache: dict[str, Optional[dict[str, Any]]] = {}
 
     athena_tasks_by_id: dict[str, dict[str, Any]] = {}
     for t in task_model.list_tasks_without_dossier_strict():
@@ -343,10 +429,33 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
         if norm["task_id"]:
             sn_by_id[norm["task_id"]] = norm
 
-    athena_group_id = _ensure_athena_group(sn_client, groups, meta_doc, now)
+    (
+        general_group_id,
+        dossier_groups,
+        legacy_group_id,
+        groups_created,
+    ) = _ensure_active_groups(sn_client, groups, active_dossiers, meta_doc, now)
+
+    managed_group_to_dossier_id: dict[str, Optional[str]] = {
+        general_group_id: None,
+    }
+    if legacy_group_id and legacy_group_id != general_group_id:
+        managed_group_to_dossier_id[legacy_group_id] = None
+    for did, info in dossier_groups.items():
+        gid = str(info.get("group_id") or "").strip()
+        if gid:
+            managed_group_to_dossier_id[gid] = did
+
+    # Track live Supernote task -> group_id to guarantee delete_group never
+    # runs on a non-empty list (Supernote deletes groups by cascading tasks).
+    live_task_groups: dict[str, str] = {
+        sn_id: sn_task["group_id"] for sn_id, sn_task in sn_by_id.items()
+    }
 
     counters = {
         "active_dossiers": len(active_by_id),
+        "groups_created": groups_created,
+        "groups_deleted": 0,
         "created_remote": 0,
         "updated_remote": 0,
         "drained_remote": 0,
@@ -380,6 +489,7 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
                 mutations += 1
                 try:
                     sn_client.delete_task(sn_id)
+                    live_task_groups.pop(sn_id, None)
                     counters["drained_remote"] += 1
                 except SupernoteApiError as exc:
                     log_supernote_mirror_event(
@@ -421,16 +531,18 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             links_by_athena_id.pop(aid, None)
             continue
 
-        # Cancelled in Athena: let Pass 2 drain it off the Manta.
-        if athena_task.get("status") == "annulée":
+        # Already closed in Athena (annulée or terminée): let Pass 2 drain it.
+        if str(athena_task.get("status") or "") not in _OPEN_STATUSES:
             continue
 
+        old_group_id = str(link.get("sn_group_id") or legacy_group_id or "")
         cur_sig = (
             sn_task["title"],
             sn_task["detail"],
             sn_task["status"],
             sn_task["importance"],
             sn_task["due_iso"],
+            sn_task["group_id"],
         )
         old_sig = (
             str(link.get("sn_title") or ""),
@@ -438,6 +550,7 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             str(link.get("sn_status") or "needsAction"),
             str(link.get("sn_importance") or ""),
             str(link.get("sn_due_iso") or ""),
+            old_group_id,
         )
         manta_changed = cur_sig != old_sig
         athena_changed = str(athena_task.get("etag") or "") != str(
@@ -496,36 +609,71 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
 
         prefix_fn, stripped_title = _parse_title_prefix(sn_task["title"])
         old_did = athena_task.get("dossier_id")
+        old_fn = str(athena_task.get("dossier_number") or "").strip()
+        group_moved = sn_task["group_id"] != old_group_id
+
         patch: dict[str, Any] = {
             "status": target_status,
             "priority": target_priority,
             "due_date": supernote_ms_to_athena_due(sn_task["due_time"]),
             "description": sn_task["detail"][:MAX_DETAIL_LENGTH],
         }
-        if prefix_fn:
-            matched_dossier = _resolve_dossier_by_file_number_strict(
+
+        matched_by_prefix = (
+            _resolve_dossier_by_file_number_strict(
                 prefix_fn, active_by_fn, dossier_fn_cache
             )
-            if matched_dossier is not None:
-                patch["title"] = stripped_title or str(athena_task.get("title") or _DEFAULT_TASK_TITLE)
-                patch["dossier_id"] = matched_dossier["id"]
-                patch["dossier_title"] = str(matched_dossier.get("title") or "")
-                patch["dossier_number"] = str(matched_dossier.get("file_number") or "")
-                patch["client_name"] = _first_client_name(matched_dossier)
-            else:
-                patch["title"] = sn_task["title"] or str(athena_task.get("title") or _DEFAULT_TASK_TITLE)
-                if prefix_fn != str(athena_task.get("dossier_number") or "").strip():
-                    patch["dossier_id"] = None
-                    patch["dossier_title"] = ""
-                    patch["dossier_number"] = ""
-                    patch["client_name"] = ""
-        else:
-            patch["title"] = sn_task["title"] or str(athena_task.get("title") or _DEFAULT_TASK_TITLE)
-            if link.get("had_dossier_prefix"):
+            if prefix_fn
+            else None
+        )
+        if matched_by_prefix is not None:
+            patch["title"] = stripped_title or str(
+                athena_task.get("title") or _DEFAULT_TASK_TITLE
+            )
+            patch["dossier_id"] = matched_by_prefix["id"]
+            patch["dossier_title"] = str(matched_by_prefix.get("title") or "")
+            patch["dossier_number"] = str(matched_by_prefix.get("file_number") or "")
+            patch["client_name"] = _first_client_name(matched_by_prefix)
+            force_push_ids.add(aid)
+        elif group_moved:
+            target_gid = sn_task["group_id"]
+            if target_gid == general_group_id or target_gid == "":
                 patch["dossier_id"] = None
                 patch["dossier_title"] = ""
                 patch["dossier_number"] = ""
                 patch["client_name"] = ""
+            elif target_gid in managed_group_to_dossier_id:
+                target_did = managed_group_to_dossier_id[target_gid]
+                if target_did is None:
+                    patch["dossier_id"] = None
+                    patch["dossier_title"] = ""
+                    patch["dossier_number"] = ""
+                    patch["client_name"] = ""
+                else:
+                    target_d = _get_dossier_by_id_strict(
+                        target_did, active_by_id, dossier_id_cache
+                    )
+                    if target_d is not None:
+                        patch["dossier_id"] = target_d["id"]
+                        patch["dossier_title"] = str(target_d.get("title") or "")
+                        patch["dossier_number"] = str(target_d.get("file_number") or "")
+                        patch["client_name"] = _first_client_name(target_d)
+            else:
+                # Moved to an unmanaged personal list: keep Athena dossier and restore on Pass 2.
+                force_push_ids.add(aid)
+            cleaned_title = (
+                stripped_title if (prefix_fn and prefix_fn == old_fn) else sn_task["title"]
+            )
+            patch["title"] = cleaned_title or str(
+                athena_task.get("title") or _DEFAULT_TASK_TITLE
+            )
+        else:
+            cleaned_title = (
+                stripped_title if (prefix_fn and prefix_fn == old_fn) else sn_task["title"]
+            )
+            patch["title"] = cleaned_title or str(
+                athena_task.get("title") or _DEFAULT_TASK_TITLE
+            )
 
         updated, errs = task_model.update_task(
             aid,
@@ -561,18 +709,17 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             sn_importance=sn_task["importance"],
             sn_due_iso=sn_task["due_iso"],
             sn_group_id=sn_task["group_id"],
-            had_dossier_prefix=bool(updated.get("dossier_id")),
             now=now,
         )
         _save_link(aid, new_link)
         links_by_athena_id[aid] = new_link
         counters["updated_local"] += 1
 
-    # Unmapped Supernote tasks: import from Athéna list or eligible Inbox tasks.
+    # Unmapped Supernote tasks: import from any Athena-managed list or eligible Inbox tasks.
     for sn_id, sn_task in sn_by_id.items():
         if sn_id in mapped_sn_ids:
             continue
-        in_athena_group = sn_task["group_id"] == athena_group_id
+        in_managed_group = sn_task["group_id"] in managed_group_to_dossier_id
         in_inbox = sn_task["group_id"] == ""
         prefix_fn, stripped_title = _parse_title_prefix(sn_task["title"])
         is_athena_lasso, link_fn = _parse_link_info(sn_task["links"])
@@ -585,8 +732,14 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             matched_dossier = _resolve_dossier_by_file_number_strict(
                 link_fn, active_by_fn, dossier_fn_cache
             )
+        if matched_dossier is None and in_managed_group:
+            gid_dossier_id = managed_group_to_dossier_id.get(sn_task["group_id"])
+            if gid_dossier_id:
+                matched_dossier = _get_dossier_by_id_strict(
+                    gid_dossier_id, active_by_id, dossier_id_cache
+                )
 
-        eligible = in_athena_group or (
+        eligible = in_managed_group or (
             in_inbox and (matched_dossier is not None or is_athena_lasso)
         )
         if not eligible:
@@ -644,16 +797,17 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             sn_importance=sn_task["importance"],
             sn_due_iso=sn_task["due_iso"],
             sn_group_id=sn_task["group_id"],
-            had_dossier_prefix=bool(created.get("dossier_id")),
             now=now,
         )
         _save_link(new_id, new_link)
         links_by_athena_id[new_id] = new_link
         counters["created_local"] += 1
 
-    # ── Pass 2: Outbound (Athena -> Manta) ──────────────────────────────
+    # ── Pass 2: Outbound (Athena -> Manta, open tasks only) ─────────────
     desired: dict[str, tuple[dict[str, Any], Optional[dict[str, Any]]]] = {}
     for aid, t in athena_tasks_by_id.items():
+        if str(t.get("status") or "") not in _OPEN_STATUSES:
+            continue
         did = t.get("dossier_id")
         if did:
             d_doc = active_by_id.get(did)
@@ -661,13 +815,9 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
                 continue
         else:
             d_doc = None
-        st = str(t.get("status") or "")
-        if st in _OPEN_STATUSES:
-            desired[aid] = (t, d_doc)
-        elif st == "terminée" and _completed_within_days(t, today, COMPLETED_RETENTION_DAYS):
-            desired[aid] = (t, d_doc)
+        desired[aid] = (t, d_doc)
 
-    # Drain tasks no longer eligible on the tablet (closed dossiers, annulée, old terminée).
+    # Drain tasks no longer eligible on the tablet (completed, cancelled, closed dossiers).
     for aid, link in list(links_by_athena_id.items()):
         if aid in desired:
             continue
@@ -679,6 +829,7 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
         try:
             if sn_id:
                 sn_client.delete_task(sn_id)
+                live_task_groups.pop(sn_id, None)
             _delete_link(aid)
             links_by_athena_id.pop(aid, None)
             counters["drained_remote"] += 1
@@ -693,18 +844,19 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             )
             counters["errors"] += 1
 
-    # Create or update desired tasks on Supernote.
+    # Create or update desired open tasks in their target Supernote list.
     for aid, (t, d_doc) in desired.items():
-        fn = str(d_doc.get("file_number") or "").strip() if d_doc else ""
-        want_title = _format_supernote_title(str(t.get("title") or ""), fn)
+        want_group_id = (
+            dossier_groups[d_doc["id"]]["group_id"]
+            if d_doc is not None
+            else general_group_id
+        )
+        want_title = _format_task_title(str(t.get("title") or ""))
         want_detail = str(t.get("description") or "")[:MAX_DETAIL_LENGTH]
-        want_status = "completed" if t.get("status") == "terminée" else "needsAction"
+        want_status = "needsAction"
         want_imp = "high" if t.get("priority") == "haute" else ""
         want_due_ms = athena_due_to_supernote_ms(t.get("due_date"))
         want_due_iso = _due_iso_from_athena(t.get("due_date"))
-        want_completed_ms = (
-            _completed_ms_from_athena(t) if want_status == "completed" else 0
-        )
 
         link = links_by_athena_id.get(aid)
         if link is None:
@@ -716,12 +868,12 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             try:
                 sn_id = sn_client.create_task(
                     title=want_title,
-                    task_list_id=athena_group_id,
+                    task_list_id=want_group_id,
                     detail=want_detail,
                     status=want_status,
                     importance=want_imp or None,
                     due_time=want_due_ms,
-                    completed_time=want_completed_ms,
+                    completed_time=0,
                     last_modified=now_ms,
                 )
             except SupernoteApiError as exc:
@@ -735,6 +887,7 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
                 )
                 counters["errors"] += 1
                 continue
+            live_task_groups[sn_id] = want_group_id
             new_link = _build_link_doc(
                 athena_task_id=aid,
                 supernote_task_id=sn_id,
@@ -745,8 +898,7 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
                 sn_status=want_status,
                 sn_importance=want_imp,
                 sn_due_iso=want_due_iso,
-                sn_group_id=athena_group_id,
-                had_dossier_prefix=bool(fn),
+                sn_group_id=want_group_id,
                 now=now,
             )
             _save_link(aid, new_link)
@@ -760,7 +912,7 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             want_status,
             want_imp,
             want_due_iso,
-            athena_group_id,
+            want_group_id,
         )
         have_tuple = (
             str(link.get("sn_title") or ""),
@@ -788,12 +940,12 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
                 sn_client.update_task(
                     sn_id,
                     title=want_title,
-                    task_list_id=athena_group_id,
+                    task_list_id=want_group_id,
                     detail=want_detail,
                     status=want_status,
                     importance=want_imp or None,
                     due_time=want_due_ms,
-                    completed_time=want_completed_ms,
+                    completed_time=0,
                     last_modified=new_mod_ms,
                 )
             except SupernoteApiError as exc:
@@ -807,6 +959,7 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
                 )
                 counters["errors"] += 1
                 continue
+            live_task_groups[sn_id] = want_group_id
             counters["updated_remote"] += 1
 
         updated_link = _build_link_doc(
@@ -819,12 +972,69 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
             sn_status=want_status,
             sn_importance=want_imp,
             sn_due_iso=want_due_iso,
-            sn_group_id=athena_group_id,
-            had_dossier_prefix=bool(fn),
+            sn_group_id=want_group_id,
             now=now,
         )
         _save_link(aid, updated_link)
         links_by_athena_id[aid] = updated_link
+
+    # ── Safe cleanup of empty obsolete / legacy groups ──────────────────
+    if counters["errors"] == 0 and counters["remaining"] == 0:
+        occupied_group_ids = {gid for gid in live_task_groups.values() if gid}
+        meta_dirty = False
+        for did in list(dossier_groups):
+            if did in active_by_id:
+                continue
+            gid = str(dossier_groups[did].get("group_id") or "").strip()
+            if gid and gid in occupied_group_ids:
+                continue
+            if gid:
+                try:
+                    sn_client.delete_group(gid)
+                    counters["groups_deleted"] += 1
+                except SupernoteApiError as exc:
+                    log_supernote_mirror_event(
+                        "miroir_supernote_task_error",
+                        outcome="failure",
+                        direction="outbound",
+                        reason=exc.reason,
+                        status_code=exc.status_code,
+                    )
+                    counters["errors"] += 1
+                    continue
+            dossier_groups.pop(did, None)
+            meta_dirty = True
+
+        active_gids = {
+            str(v.get("group_id") or "").strip() for v in dossier_groups.values()
+        } | {general_group_id}
+        if (
+            legacy_group_id
+            and legacy_group_id not in active_gids
+            and legacy_group_id not in occupied_group_ids
+        ):
+            try:
+                sn_client.delete_group(legacy_group_id)
+                legacy_group_id = ""
+                counters["groups_deleted"] += 1
+                meta_dirty = True
+            except SupernoteApiError as exc:
+                log_supernote_mirror_event(
+                    "miroir_supernote_task_error",
+                    outcome="failure",
+                    direction="outbound",
+                    reason=exc.reason,
+                    status_code=exc.status_code,
+                )
+                counters["errors"] += 1
+
+        if meta_dirty:
+            _save_meta(
+                general_group_id=general_group_id,
+                dossier_groups=dossier_groups,
+                legacy_group_id=legacy_group_id,
+                now=now,
+            )
 
     log_supernote_mirror_event("miroir_supernote_sweep", outcome="success", **counters)
     return {"actif": True, **counters}
