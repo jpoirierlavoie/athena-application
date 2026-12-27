@@ -450,6 +450,15 @@ Strict one-way mirror (`Athena → SharePoint Option A` across three dedicated l
 | `miroir_onedrive_dispatch_error` | refused / failure | Best-effort Cloud Tasks enqueue failed without failing user write (`action`, `error_type`) |
 | `miroir_onedrive_excluded_skipped` | refused | Hard-exclusion guard refused an identity proof (`pieces_identite`) or unsupported path (`entity_type`, `reason`) |
 
+### `log_supernote_mirror_event(event, outcome='success', *, reason=None, **counts)` — logger `pallas.supernote`
+
+Two-way Supernote Private Cloud To-Do sync (`services/miroir_supernote.py`, `routes/taches_supernote.py`, gated by `MIROIR_SUPERNOTE_ACTIF` and `miroir_supernote_configured()`). Carries entity IDs, direction/reason codes, HTTP status codes, and integer counts ONLY — never task titles, details, dossier titles, or API keys.
+
+| `event` | Typical outcome | Notes |
+|---|---|---|
+| `miroir_supernote_sweep` | success / refused / failure | Periodic cron sweep (`/taches/supernote/sync`) counters (`active_dossiers`, `created_remote`, `updated_remote`, `drained_remote`, `created_local`, `updated_local`, `cancelled_local`, `conflicts`, `errors`, `remaining`) or refusal/failure `reason` (`not_configured`, `redirect_refused`, `http_*`, `network_error`, `unexpected`) |
+| `miroir_supernote_task_error` | refused / failure | Per-task refusal or API error (`direction` ∈ `inbound`\|`outbound`, `reason`, optional `task_id`, `status_code`) |
+
 
 ## Adding a new event type
 

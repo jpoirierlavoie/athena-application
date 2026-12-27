@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -108,3 +109,54 @@ def test_ms_is_byte_identical_to_the_hand_escaped_version(kwargs):
     out = ms(**kwargs)
     assert isinstance(out, Markup)
     assert str(out) == _old_ms(**kwargs)
+
+
+_SCRIPT_BODY_RE = re.compile(r"(<script\b[^>]*>).*?(</script>)", re.I | re.S)
+_JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.S)
+_UNESCAPED_TOJSON_ATTR_RE = re.compile(
+    r'([a-zA-Z0-9_:@.-]+)\s*=\s*"([^"]*\{\{[^"]*tojson[^"]*)"', re.S
+)
+
+
+def _find_unescaped_tojson_attrs(source: str) -> list[str]:
+    """Return attribute names whose double-quoted Jinja value uses raw ``tojson``."""
+    scrubbed = _SCRIPT_BODY_RE.sub(r"\1\2", source)
+    scrubbed = _JINJA_COMMENT_RE.sub("", scrubbed)
+    return [
+        m.group(1)
+        for m in _UNESCAPED_TOJSON_ATTR_RE.finditer(scrubbed)
+        if "forceescape" not in m.group(2)
+    ]
+
+
+def test_template_guard_catches_raw_tojson_in_double_quoted_attributes():
+    assert _find_unescaped_tojson_attrs(
+        '<div x-data="{ lang: {{ x | tojson }} }"></div>'
+    ) == ["x-data"]
+    assert _find_unescaped_tojson_attrs(
+        '<div x-data="{ lang: {{ x | jsattr }} }"></div>'
+    ) == []
+    assert _find_unescaped_tojson_attrs(
+        '<div x-data="{ lang: {{ x | tojson | forceescape }} }"></div>'
+    ) == []
+    assert _find_unescaped_tojson_attrs(
+        "<div data-x='{{ x | tojson }}'></div>"
+    ) == []
+    assert _find_unescaped_tojson_attrs(
+        '<script type="application/json">{{ x | tojson }}</script>'
+    ) == []
+
+    roots = (
+        Path(ATHENA_DIR, "templates"),
+        Path(ATHENA_DIR, "client", "templates"),
+    )
+    offenders: list[tuple[str, list[str]]] = []
+    for root in roots:
+        for tpl in sorted(root.rglob("*.html")):
+            hits = _find_unescaped_tojson_attrs(tpl.read_text(encoding="utf-8"))
+            if hits:
+                offenders.append((str(tpl.relative_to(ATHENA_DIR)), hits))
+    assert offenders == [], (
+        "Use |jsattr (or |tojson|forceescape) inside double-quoted HTML "
+        f"attributes, never raw |tojson: {offenders}"
+    )

@@ -63,7 +63,7 @@ Browser / DavX5 / Claude                     Invited client (public)
                    │
   ┌────────────────┼──────────────┬──────────────┬────────────────┐
 Firestore     Firestore      Firebase Storage  Firebase Auth  Secret Manager
-(default)     « portail »    (documents/       (+ Phone MFA)  (7 secrets)
+(default)     « portail »    (documents/       (+ Phone MFA)  (9 secrets)
               (named DB)      gabarits)
 ```
 
@@ -222,6 +222,11 @@ design (spec L1 §8.1 — it cannot call Graph at all).
 | `MIROIR_SHAREPOINT_CABINET_DRIVE_ID` | ○ | `""` | Target Microsoft Graph `driveId` (`Sites.Selected`) for the read-only SharePoint `Cabinet` library (`Comptabilité/`) |
 | `MIROIR_ONEDRIVE_ACTIF` | ○ | `false` | Kill switch for the one-way `Athena → SharePoint` mirror (`app.yaml` ships `"true"` alongside the three `MIROIR_SHAREPOINT_*_DRIVE_ID` values; toggle to `"false"` to freeze the mirror in place) |
 | `MIROIR_ONEDRIVE_QUEUE` | ○ | `portail` | Cloud Tasks queue name used for optional on-demand mirror events (`/taches/onedrive/event`) |
+| `MIROIR_SUPERNOTE_ACTIF` | ○ | `false` | Kill switch for the two-way `Athéna <-> Supernote` To-Do sync cron (`/taches/supernote/sync`) |
+| `SUPERNOTE_URL` | ○ | `""` | Base HTTPS URL of the self-hosted Supernote Private Cloud instance |
+| `SUPERNOTE_CF_ACCESS_CLIENT_ID` | ○ | `""` | Cloudflare Access Service Token Client ID protecting the Supernote host |
+| `SUPERNOTE_CF_ACCESS_SECRET` → secret `supernote-cf-access-secret` | ○ | `""` | Cloudflare Access Service Token Client Secret (Secret Manager in prod, `required=False`) |
+| `SUPERNOTE_API_KEY` → secret `supernote-api-key` | ○ | `""` | Static `sn_...` Bearer API key on the self-hosted Supernote server (Secret Manager in prod, `required=False`) |
 | `FEATURE_INTAKE` | ○ | `false` | Offers the portal's intake (dossier-opening) form when confirming a Bookings rendez-vous whose email matches no contact |
 
 ⚠ **Two Bookings settings have no environment variable at all.**
@@ -253,11 +258,12 @@ above and must be set **again** there.
 | `PORTAIL_BUCKET` | ○ | `{FIREBASE_PROJECT_ID}-portail-quarantaine` | Derived, so it follows your project id by itself |
 | `TASKS_LOCATION` | ○ | ⚠ `northamerica-northeast1` (Montréal) | **Must equal your App Engine region** (`gcloud app describe`). It is not derived: deploy elsewhere and leave it, and every `signaler()` raises `NOT_FOUND` at finalization — a failure the portal swallows **by design** (the envelope is the durable truth), so the only symptom is lots arriving in Réception late, at the next run of the reconciliation cron (every 15 minutes during office hours, `cron.yaml`) |
 
-### 4.2 The seven Secret Manager secrets (production)
+### 4.2 The nine Secret Manager secrets (production)
 
-**Seven, not four.** This section said "the four" from the day
+**Nine, not four.** This section said "the four" from the day
 `portail-secret-key` shipped as a fifth, `graph-client-secret` as a sixth,
-and `courrier-graph-client-secret` as a seventh —
+`courrier-graph-client-secret` as a seventh, and `supernote-cf-access-secret` /
+`supernote-api-key` as eighth and ninth —
 which is the predicted behaviour of a hand-kept list, and the reason the table
 below is now GENERATED from
 [`athena/utils/deployment_inventory.py`](athena/utils/deployment_inventory.py)
@@ -272,12 +278,14 @@ and pinned against it by a test.
 | `cf-origin-secret` | optional | you mint it | entre 32 et 128 chars | absent, vide ou illisible, le secret DÉSACTIVE le contrôle d'origine — l'accès direct à App Engine n'est plus bloqué, et origin_secret_disabled le signale par l'alerte « Sécurité — une protection est désactivée » ; présent mais différent de la Transform Rule, il fait refuser toute requête venue de Cloudflare (403) |
 | `graph-client-secret` | optional | a console hands it to you | entre 20 et 256 chars | le courriel sortant est désactivé |
 | `courrier-graph-client-secret` | optional | a console hands it to you | entre 20 et 256 chars | le module Courrier est désactivé |
+| `supernote-cf-access-secret` | optional | a console hands it to you | entre 32 et 128 chars | la synchronisation bidirectionnelle des tâches Supernote est désactivée |
+| `supernote-api-key` | optional | a console hands it to you | entre 20 et 256 chars | la synchronisation bidirectionnelle des tâches Supernote est désactivée |
 
 Created in §6.4. `portail-secret-key` is **required for the `portail` service
-to boot** — it is not optional in the way the other six non-`flask` entries
+to boot** — it is not optional in the way the other eight non-`flask` entries
 are; the portal simply does not start without it.
 
-The live verdict on all seven — does each resolve, is its length right, does it
+The live verdict on all nine — does each resolve, is its length right, does it
 carry stray whitespace or a character that cannot survive an HTTP header — is
 on the **« Paramètres → Configuration »** page, and in
 `python -m scripts.check_config --prod`. Both read the same table and the same
@@ -317,6 +325,8 @@ until 2026-09-12 and the checker already knew of fifteen.
 | SharePoint Dossiers mirror drive id | `athena/app.yaml` |
 | SharePoint Bibliotheque mirror drive id | `athena/app.yaml` |
 | SharePoint Cabinet mirror drive id | `athena/app.yaml` |
+| Supernote host | `athena/app.yaml` |
+| Supernote Cloudflare Access client id | `athena/app.yaml` |
 | App Engine region | `athena/client/config.py` |
 
 **Also carrying the owner's identity, outside the scan.** The checker looks at
@@ -492,7 +502,7 @@ itself here or the suite goes red.
 |---|---|---|
 | `appengine.googleapis.com` | Les deux services App Engine y tournent. | app.yaml, portail.yaml |
 | `firestore.googleapis.com` | La base par défaut ET la base NOMMÉE « portail » — ce sont deux bases du même service. | models/, client/services/invitations.py |
-| `secretmanager.googleapis.com` | Les sept secrets de §4.2. Sans elle, `config.py` lève à l'import et le service ne démarre pas du tout. | config.py, client/config.py |
+| `secretmanager.googleapis.com` | Les neuf secrets de §4.2. Sans elle, `config.py` lève à l'import et le service ne démarre pas du tout. | config.py, client/config.py |
 | `cloudbuild.googleapis.com` | Le déclencheur qui exécute la suite puis déploie. | cloudbuild.yaml |
 | `iam.googleapis.com` | Les liaisons de rôles que §6.4 pose. | les commandes de §6.4 |
 | `iamcredentials.googleapis.com` | L'API `signBlob`. Sans elle l'auto-impersonation échoue et AUCUN URL signé n'est produit — en silence, et en PRODUCTION seulement : en local une clé de compte de service signe sur place, donc ce chemin n'est jamais emprunté avant le déploiement. | models/document.sign_blob_url, models/doc_template |
@@ -645,14 +655,14 @@ than translated. A second, English copy is exactly the thing that would drift.
 > Windows laptop by the local CLI and Cloud Audit attributed it to the
 > practitioner, as it did for 26 of 26 human secret writes over 400 days.
 
-**First, create the seven empty containers.** `gcloud secrets create` without
+**First, create the nine empty containers.** `gcloud secrets create` without
 `--data-file` makes the container and no version; the first version is written
 by the per-secret blocks below.
 
 ```bash
 REGION=northamerica-northeast1   # the SAME region as §6.2
 
-for s in flask-secret-key portail-secret-key firebase-api-key dav-password-hash cf-origin-secret graph-client-secret courrier-graph-client-secret; do
+for s in flask-secret-key portail-secret-key firebase-api-key dav-password-hash cf-origin-secret graph-client-secret courrier-graph-client-secret supernote-cf-access-secret supernote-api-key; do
   gcloud secrets create $s --project=$PROJECT \
     --replication-policy=user-managed --locations=$REGION
 done
@@ -975,6 +985,84 @@ else
 fi
 ```
 
+#### `supernote-cf-access-secret` — Secret de jeton de service Cloudflare Access (Supernote)
+
+If this value is wrong or absent: la synchronisation bidirectionnelle des tâches Supernote est désactivée.
+
+```bash
+# 1. Coller la valeur remise par la console, puis Entrée. Rien ne s'affiche : `-s` la tait, et `IFS=` empêche le shell de manger les blancs — s'il y en a, on veut les VOIR, pas les perdre en silence. ⚠ `read` ne retient que la PREMIÈRE LIGNE : les sept secrets sont d'une seule ligne par construction, donc un collage multiligne signifie qu'on a collé la mauvaise chose — et le collage tronqué a l'air complet à l'écran. C'est la mesure qui l'attrape, pas l'œil.
+IFS= read -rs VALEUR
+
+# 2. Voir ce qui a réellement été saisi. Les crochets rendent visible une espace de tête ou de queue, qu'aucune console ne montre autrement.
+printf '[%s]\n' "$VALEUR"
+
+# 3. Mesurer, puis écrire SEULEMENT si la longueur est entre 32 et 128 octets. La mesure est une GARDE, pas un avis : la commande d'écriture vit DANS le `if`, donc coller le bloc entier ne peut pas écrire une valeur que la mesure vient de refuser. `printf` est une primitive du shell, donc la valeur ne devient l'argument d'aucun processus ; `--data-file=-` plutôt que `--data=`, qui la déposerait dans `ps` ; et `versions add`, jamais `secrets create` — le secret existe déjà.
+N=$(printf '%s' "$VALEUR" | wc -c | tr -d ' ')
+if [ "$N" -ge 32 ] && [ "$N" -le 128 ]; then
+  VERSION=$(printf '%s' "$VALEUR" | gcloud secrets versions add supernote-cf-access-secret \
+    --project=$PROJECT --data-file=- --format='value(name)')
+  printf 'écrit : %s octets, version %s\n' "$N" "${VERSION##*/}"
+else
+  VERSION=""
+  printf "longueur %s octets — ÉCRITURE ANNULÉE, rien n'a été écrit\n" "$N"
+fi
+
+# 4. Effacer la variable de la session.
+unset VALEUR
+
+# 5. Relire LA VERSION QU'ON VIENT D'ÉCRIRE — jamais `latest`. Si l'écriture avait échoué, `latest` désignerait la version précédente, qui a toutes les chances d'être de bonne longueur puisqu'elle fonctionnait : l'après-vol rassurerait alors sur une écriture qui n'a pas eu lieu.
+if [ -z "$VERSION" ]; then
+  printf 'aucune version écrite — rien à relire\n'
+else
+  N=$(gcloud secrets versions access "${VERSION##*/}" --secret=supernote-cf-access-secret \
+    --project=$PROJECT | wc -c | tr -d ' ')
+  if [ "$N" -ge 32 ] && [ "$N" -le 128 ]; then
+    printf 'relu : %s octets — conforme\n' "$N"
+  else
+    printf 'relu : %s octets — NE CORRESPOND PAS\n' "$N"
+  fi
+fi
+```
+
+#### `supernote-api-key` — Clé d'API du serveur privé Supernote
+
+If this value is wrong or absent: la synchronisation bidirectionnelle des tâches Supernote est désactivée.
+
+```bash
+# 1. Coller la valeur remise par la console, puis Entrée. Rien ne s'affiche : `-s` la tait, et `IFS=` empêche le shell de manger les blancs — s'il y en a, on veut les VOIR, pas les perdre en silence. ⚠ `read` ne retient que la PREMIÈRE LIGNE : les sept secrets sont d'une seule ligne par construction, donc un collage multiligne signifie qu'on a collé la mauvaise chose — et le collage tronqué a l'air complet à l'écran. C'est la mesure qui l'attrape, pas l'œil.
+IFS= read -rs VALEUR
+
+# 2. Voir ce qui a réellement été saisi. Les crochets rendent visible une espace de tête ou de queue, qu'aucune console ne montre autrement.
+printf '[%s]\n' "$VALEUR"
+
+# 3. Mesurer, puis écrire SEULEMENT si la longueur est entre 20 et 256 octets. La mesure est une GARDE, pas un avis : la commande d'écriture vit DANS le `if`, donc coller le bloc entier ne peut pas écrire une valeur que la mesure vient de refuser. `printf` est une primitive du shell, donc la valeur ne devient l'argument d'aucun processus ; `--data-file=-` plutôt que `--data=`, qui la déposerait dans `ps` ; et `versions add`, jamais `secrets create` — le secret existe déjà.
+N=$(printf '%s' "$VALEUR" | wc -c | tr -d ' ')
+if [ "$N" -ge 20 ] && [ "$N" -le 256 ]; then
+  VERSION=$(printf '%s' "$VALEUR" | gcloud secrets versions add supernote-api-key \
+    --project=$PROJECT --data-file=- --format='value(name)')
+  printf 'écrit : %s octets, version %s\n' "$N" "${VERSION##*/}"
+else
+  VERSION=""
+  printf "longueur %s octets — ÉCRITURE ANNULÉE, rien n'a été écrit\n" "$N"
+fi
+
+# 4. Effacer la variable de la session.
+unset VALEUR
+
+# 5. Relire LA VERSION QU'ON VIENT D'ÉCRIRE — jamais `latest`. Si l'écriture avait échoué, `latest` désignerait la version précédente, qui a toutes les chances d'être de bonne longueur puisqu'elle fonctionnait : l'après-vol rassurerait alors sur une écriture qui n'a pas eu lieu.
+if [ -z "$VERSION" ]; then
+  printf 'aucune version écrite — rien à relire\n'
+else
+  N=$(gcloud secrets versions access "${VERSION##*/}" --secret=supernote-api-key \
+    --project=$PROJECT | wc -c | tr -d ' ')
+  if [ "$N" -ge 20 ] && [ "$N" -le 256 ]; then
+    printf 'relu : %s octets — conforme\n' "$N"
+  else
+    printf 'relu : %s octets — NE CORRESPOND PAS\n' "$N"
+  fi
+fi
+```
+
 Each block's last command does the verification itself — it reads the stored
 value back and lets the SHELL compare the byte count, rather than printing a
 number for you to check by eye.
@@ -989,7 +1077,7 @@ dump does.
 The count is also the only thing that catches the paste failure an eye cannot:
 `IFS= read -rs` keeps only the **first line** of a multi-line paste, and the
 bracketed echo then displays a truncated value that looks perfectly complete.
-Measured: 63 bytes pasted, 20 stored, brackets clean. All seven secrets here are
+Measured: 63 bytes pasted, 20 stored, brackets clean. All nine secrets here are
 single-line by construction, so a multi-line paste means the wrong thing was
 copied.
 
@@ -1008,7 +1096,7 @@ gcloud projects add-iam-policy-binding $PROJECT --member="serviceAccount:$AE_SA"
 # a missing binding here turns outbound email (invitations, accusés, intake
 # confirmations) off SILENTLY. `portail-secret-key` is deliberately absent: it
 # belongs to the `portail` service account, not to this one.
-for s in flask-secret-key firebase-api-key dav-password-hash cf-origin-secret graph-client-secret courrier-graph-client-secret; do
+for s in flask-secret-key firebase-api-key dav-password-hash cf-origin-secret graph-client-secret courrier-graph-client-secret supernote-cf-access-secret supernote-api-key; do
   gcloud secrets add-iam-policy-binding $s --member="serviceAccount:$AE_SA" \
     --role="roles/secretmanager.secretAccessor" --project=$PROJECT
 done

@@ -17,6 +17,7 @@ os.environ.setdefault("AUTHORIZED_USER_EMAIL", "test@example.com")
 from flask import Flask  # noqa: E402
 
 from tz import to_mtl  # noqa: E402
+from utils.html_attr import jsattr  # noqa: E402
 from utils.icons import ms  # noqa: E402
 
 with mock.patch("google.cloud.firestore.Client"):
@@ -35,7 +36,7 @@ def client():
         csrf_token=lambda: "tok", ms=ms, csp_nonce=lambda: "n"
     )
     app.jinja_env.filters["to_mtl"] = to_mtl
-    app.jinja_env.filters["jsattr"] = lambda v: v
+    app.jinja_env.filters["jsattr"] = jsattr
     app.register_blueprint(rh.hearings_bp)
     c = app.test_client()
     with c.session_transaction() as s:

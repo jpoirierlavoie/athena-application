@@ -829,7 +829,8 @@ def _observability_md() -> str:
      "CourrierEvent",
      "PortailEvent",
      "BookingsEvent",
-     "MiroirOneDriveEvent"],
+     "MiroirOneDriveEvent",
+     "MiroirSupernoteEvent"],
 )
 def test_every_event_name_is_documented(nom_du_type):
     """Ensure every event in Literal enums has an entry in OBSERVABILITY.md."""

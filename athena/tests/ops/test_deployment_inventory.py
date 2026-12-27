@@ -92,7 +92,7 @@ def test_the_inventory_calls_no_builtin_open():
 
 
 def test_there_are_six_secrets_not_four():
-    assert len(SECRETS) == 7
+    assert len(SECRETS) == 9
     assert set(SECRET_IDS) == {
         "flask-secret-key",
         "portail-secret-key",
@@ -101,6 +101,8 @@ def test_there_are_six_secrets_not_four():
         "cf-origin-secret",
         "graph-client-secret",
         "courrier-graph-client-secret",
+        "supernote-cf-access-secret",
+        "supernote-api-key",
     }
 
 
@@ -120,6 +122,8 @@ def test_exactly_four_secrets_are_writable():
         "cf-origin-secret",
         "graph-client-secret",
         "courrier-graph-client-secret",
+        "supernote-cf-access-secret",
+        "supernote-api-key",
     }
 
 
@@ -758,9 +762,11 @@ def test_the_deployment_doc_lists_every_secret_and_says_six():
     doc = _deployment_md()
     for sid in SECRET_IDS:
         assert f"`{sid}`" in doc, sid
-    assert "The seven Secret Manager secrets" in doc
+    assert "The nine Secret Manager secrets" in doc
+    assert "The seven Secret Manager secrets" not in doc
     assert "The six Secret Manager secrets" not in doc
     assert "The four Secret Manager secrets" not in doc
+    assert "(7 secrets)" not in doc, "le schéma de §1 comptait encore sept"
     assert "(6 secrets)" not in doc, "le schéma de §1 comptait encore six"
     assert "(4 secrets)" not in doc, "le schéma de §1 comptait encore quatre"
 

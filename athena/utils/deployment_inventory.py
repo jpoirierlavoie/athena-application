@@ -189,7 +189,7 @@ def stray_whitespace(value: str) -> Optional[str]:
     )
 
 
-# ── Secrets — SEVEN ──────────────────────────────────────────────────────
+# ── Secrets — NINE ───────────────────────────────────────────────────────
 
 # D'OÙ vient la valeur. Ce n'est pas une étiquette : c'est ce qui DÉRIVE la
 # première étape de la recette `gcloud`, et donc ce qui empêche une recette
@@ -319,6 +319,26 @@ SECRETS: tuple[Secret, ...] = (
         label="Secret client Microsoft Graph (Courrier)",
         required_for=frozenset(),
         consequence="le module Courrier est désactivé",
+        writable=True,
+        origin=ORIGIN_EXTERNAL,
+        shape=_shape_ascii_token(20, 256),
+    ),
+    Secret(
+        secret_id="supernote-cf-access-secret",
+        env_var="SUPERNOTE_CF_ACCESS_SECRET",
+        label="Secret de jeton de service Cloudflare Access (Supernote)",
+        required_for=frozenset(),
+        consequence="la synchronisation bidirectionnelle des tâches Supernote est désactivée",
+        writable=True,
+        origin=ORIGIN_EXTERNAL,
+        shape=_shape_ascii_token(32, 128),
+    ),
+    Secret(
+        secret_id="supernote-api-key",
+        env_var="SUPERNOTE_API_KEY",
+        label="Clé d'API du serveur privé Supernote",
+        required_for=frozenset(),
+        consequence="la synchronisation bidirectionnelle des tâches Supernote est désactivée",
         writable=True,
         origin=ORIGIN_EXTERNAL,
         shape=_shape_ascii_token(20, 256),
@@ -607,7 +627,7 @@ REQUIRED_APIS: tuple[Api, ...] = (
     Api(
         service="secretmanager.googleapis.com",
         reason=(
-            "Les sept secrets de §4.2. Sans elle, `config.py` lève à l'import "
+            "Les neuf secrets de §4.2. Sans elle, `config.py` lève à l'import "
             "et le service ne démarre pas du tout."
         ),
         consumer="config.py, client/config.py",
@@ -1477,6 +1497,8 @@ OWNER_LITERALS: dict[str, str] = {
     "SharePoint Dossiers mirror drive id": "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDguo3e8jVwdpQJJ6_cOdczD6",
     "SharePoint Bibliotheque mirror drive id": "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDgvnCCeRcKDNQrJiO5h8Gr2R",
     "SharePoint Cabinet mirror drive id": "b!FwRt6kJKfk--lh1fvjodJcTaoMhIgqdGmTIFJaeJDgtrIRbTfw5HTqT6I8HghHd6",
+    "Supernote host": "supernote.poirierlavoie.ca",
+    "Supernote Cloudflare Access client id": "07a27795a5aeb1fbd03701528782e8ab.access",
     # La RÉGION App Engine. `client/config.py` la code en dur comme défaut de
     # `TASKS_LOCATION`, et ce fichier EST balayé — mais le balayage ne peut
     # signaler que ce qu'on lui donne à chercher. Un adoptant qui déploie
