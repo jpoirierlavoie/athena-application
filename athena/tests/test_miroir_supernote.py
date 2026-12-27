@@ -8,7 +8,7 @@ import json
 import os
 import sys
 import urllib.error
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 from unittest import mock
 
@@ -231,7 +231,6 @@ def test_client_refuses_redirects_and_errors_fail_closed():
         "sn_1234567890abcdef1234567890abcdef",
     )
     # _NoRedirectHandler must raise SupernoteApiError without following 302.
-    handler = client._opener.handlers[-1]
     from utils.supernote_client import _NoRedirectHandler
 
     no_redir = next(h for h in client._opener.handlers if isinstance(h, _NoRedirectHandler))
