@@ -172,6 +172,37 @@ class SupernoteClient:
             raise SupernoteApiError("missing_group_id", status_code=200)
         return group_id
 
+    def update_group(self, task_list_id: str, title: str) -> None:
+        """Rename a Supernote To-Do task list."""
+        cleaned_id = str(task_list_id or "").strip()
+        if not cleaned_id:
+            raise ValueError("task_list_id must be non-empty")
+        cleaned_title = str(title or "").strip()[:MAX_TITLE_LENGTH]
+        if not cleaned_title:
+            raise ValueError("Group title must be non-empty")
+        self._request_json(
+            "PUT",
+            "/api/file/schedule/group",
+            {
+                "taskListId": cleaned_id,
+                "title": cleaned_title,
+                "lastModified": int(time.time() * 1000),
+            },
+        )
+
+    def delete_group(self, task_list_id: str) -> bool:
+        """Delete a Supernote To-Do task list; returns ``False`` if already absent (404)."""
+        cleaned_id = str(task_list_id or "").strip()
+        if not cleaned_id:
+            raise ValueError("task_list_id must be non-empty")
+        quoted = urllib.parse.quote(cleaned_id, safe="")
+        resp = self._request_json(
+            "DELETE",
+            f"/api/file/schedule/group/{quoted}",
+            allow_404=True,
+        )
+        return resp is not None
+
     def list_tasks(self) -> list[dict[str, Any]]:
         """Return every non-deleted Supernote To-Do task across all pages."""
         all_tasks: list[dict[str, Any]] = []
