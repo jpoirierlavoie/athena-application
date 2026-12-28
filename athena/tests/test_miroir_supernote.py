@@ -1548,3 +1548,63 @@ def test_fail_closed_vfs_read_error_protects_briefcase_and_archives(fake_db):
 
     assert sn.delete_items_calls == deletes_before
     assert sn.move_items_calls == moves_before
+
+
+def test_general_notes_pushed_to_document_general_and_ingested_from_note_general(fake_db):
+    sn = FakeSupernoteClient()
+    old_ms = int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1000)
+
+    # 1) Create a General note in Athena (typed on PC)
+    n_pc, errs = note_model.create_note({
+        "title": "Plan hebdomadaire du cabinet",
+        "content": "Priorités de la semaine.",
+        "dossier_id": "",
+    })
+    assert not errs and n_pc is not None
+
+    # 2) Place handwritten notes in /Note/Athéna/Général/ and a worksheet subfolder
+    fid_root = sn.add_vfs_file(
+        ["Note", "Athéna", "Général"],
+        "20261228_080000.note",
+        data=b"daily-strokes",
+        update_time_ms=old_ms,
+    )
+    sn.note_statuses[str(fid_root)] = "COMPLETED"
+    sn.note_transcripts[str(fid_root)] = {
+        "pages": [{"pageIndex": 0, "pageId": "p0", "text": "Feuille quotidienne — lundi"}],
+        "titles": {},
+    }
+    sn.add_vfs_file(
+        ["Note", "Athéna", "Général", "Hebdomadaire"],
+        "Semaine 52.txt",
+        data="Revue des échéances de la semaine 52.".encode("utf-8"),
+        update_time_ms=old_ms,
+    )
+
+    res = miroir_supernote.executer_synchro(client=sn)
+    assert res["errors"] == 0
+    assert res["notes_imported"] == 2
+    # All 3 General notes (1 PC + 2 imported) pushed as PDFs into /Document/Athéna/Général/
+    assert res["briefcase_uploaded"] == 3
+    assert "Général" in sn.list_vfs_names(["Note", "Athéna"])
+    assert "Général" in sn.list_vfs_names(["Document", "Athéna"])
+    gen_pdfs = sn.list_vfs_names(["Document", "Athéna", "Général"])
+    assert len(gen_pdfs) == 3
+    assert any("Plan hebdomadaire du cabinet" in f for f in gen_pdfs)
+    assert any("Feuille quotidienne — lundi" in f for f in gen_pdfs)
+    assert any("Semaine 52" in f for f in gen_pdfs)
+
+    # Idle second pass -> 0 uploads
+    uploads_before = sn.upload_bytes_calls
+    res_idle = miroir_supernote.executer_synchro(client=sn)
+    assert res_idle["briefcase_uploaded"] == 0
+    assert sn.upload_bytes_calls == uploads_before
+
+    # Deleting the PC General note prunes its PDF from /Document/Athéna/Général/
+    ok, del_err = note_model.delete_note(n_pc["id"])
+    assert ok and not del_err
+    res_del = miroir_supernote.executer_synchro(client=sn)
+    assert res_del["briefcase_deleted"] == 1
+    gen_pdfs_after = sn.list_vfs_names(["Document", "Athéna", "Général"])
+    assert len(gen_pdfs_after) == 2
+    assert not any("Plan hebdomadaire du cabinet" in f for f in gen_pdfs_after)

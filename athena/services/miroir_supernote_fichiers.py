@@ -42,8 +42,10 @@ from utils.supernote_client import SupernoteApiError, SupernoteClient
 COLLECTION = "supernote_miroir"
 NOTE_KEY_PREFIX = "note:"
 BRIEF_KEY_PREFIX = "brief:"
+GENERAL_BRIEF_KEY = "_general"
 
 ATHENA_ROOT_FOLDER = "Athéna"
+GENERAL_FOLDER = "Général"
 ARCHIVES_FOLDER = "_Archives"
 BRIEF_NOTES_FOLDER = "Notes"
 BRIEF_COURRIELS_FOLDER = "Courriels"
@@ -570,6 +572,90 @@ def _courriel_target_stem(doc: dict[str, Any]) -> str:
     return name
 
 
+def _reconcile_notes_folder(
+    sn_client: SupernoteClient,
+    *,
+    notes_dir_id: int,
+    notes: list[dict[str, Any]],
+    state_notes: dict[str, dict[str, str]],
+    file_number_label: str,
+    dossier_log_id: str,
+    counters: dict[str, int],
+    has_time,
+) -> bool:
+    """Sync *notes* incrementally as ``Noto Serif`` PDFs inside *notes_dir_id*."""
+    state_dirty = False
+    remote_notes_files = _file_map(sn_client.list_directory(notes_dir_id))
+    note_filenames = _assign_unique_filenames([
+        (str(n["id"]), _note_target_stem(n)) for n in notes if n.get("id")
+    ])
+    live_note_ids = set(note_filenames)
+
+    # Prune deleted or renamed note PDFs
+    for old_nid in list(state_notes):
+        old_info = state_notes.get(old_nid) or {}
+        old_fname = str(old_info.get("file_name") or "")
+        new_fname = note_filenames.get(old_nid, "")
+        if old_nid not in live_note_ids or (old_fname and old_fname != new_fname):
+            if old_fname and old_fname in remote_notes_files:
+                try:
+                    sn_client.delete_items(
+                        [int(remote_notes_files[old_fname]["id"])], notes_dir_id
+                    )
+                    remote_notes_files.pop(old_fname, None)
+                    counters["briefcase_deleted"] += 1
+                except SupernoteApiError as exc:
+                    log_supernote_mirror_event(
+                        "miroir_supernote_briefcase_error",
+                        outcome="failure",
+                        reason=exc.reason,
+                        status_code=exc.status_code,
+                        dossier_id=dossier_log_id,
+                    )
+                    counters["errors"] += 1
+                    continue
+            if old_nid not in live_note_ids:
+                state_notes.pop(old_nid, None)
+                state_dirty = True
+
+    for n in notes:
+        nid = str(n.get("id") or "")
+        if not nid or nid not in note_filenames:
+            continue
+        target_fname = note_filenames[nid]
+        want_hash = _sha256_text(f"{n.get('etag') or ''}|{target_fname}")
+        prev_info = state_notes.get(nid) or {}
+        if (
+            prev_info.get("hash") == want_hash
+            and prev_info.get("file_name") == target_fname
+            and target_fname in remote_notes_files
+        ):
+            continue
+        if not has_time():
+            counters["remaining"] += 1
+            break
+        try:
+            cat_lbl = note_model.CATEGORY_LABELS.get(str(n.get("category") or ""), "")
+            pdf_bytes = supernote_pdf.render_note_pdf(
+                n, file_number=file_number_label, category_label=cat_lbl
+            )
+            sn_client.upload_bytes(notes_dir_id, target_fname, pdf_bytes)
+            state_notes[nid] = {"hash": want_hash, "file_name": target_fname}
+            state_dirty = True
+            counters["briefcase_uploaded"] += 1
+        except SupernoteApiError as exc:
+            log_supernote_mirror_event(
+                "miroir_supernote_briefcase_error",
+                outcome="failure",
+                reason=exc.reason,
+                status_code=exc.status_code,
+                dossier_id=dossier_log_id,
+            )
+            counters["errors"] += 1
+
+    return state_dirty
+
+
 def executer_synchro_fichiers(
     sn_client: SupernoteClient,
     *,
@@ -648,13 +734,16 @@ def executer_synchro_fichiers(
                     "directoryId": str(note_athena_id),
                 }
 
-    # Ensure active dossier note folders exist.
+    # Ensure Général and active dossier note folders exist.
+    general_note_dir_id = _ensure_subfolder(
+        sn_client, note_athena_id, GENERAL_FOLDER, note_athena_folders
+    )
     for fn in sorted(active_by_fn):
         _ensure_subfolder(sn_client, note_athena_id, fn, note_athena_folders)
 
     # Handle closed-dossier folders under /Note/Athéna/ (delete empty; archive non-empty).
     for fname, fitem in list(note_athena_folders.items()):
-        if fname == ARCHIVES_FOLDER or fname in active_by_fn:
+        if fname in (ARCHIVES_FOLDER, GENERAL_FOLDER) or fname in active_by_fn:
             continue
         if not _is_strict_file_number(fname):
             continue
@@ -672,10 +761,24 @@ def executer_synchro_fichiers(
         if archived:
             counters["folders_archived"] += 1
 
-    # ── Pass 3B: Handwritten note ingestion (/Note/Athéna & active folders)
+    # ── Pass 3B: Handwritten note ingestion (/Note/Athéna, Général & active folders)
     candidates: list[tuple[dict[str, Any], str]] = []
     for item in note_athena_items:
         if not _item_is_folder(item):
+            name = str(item.get("fileName") or "").strip()
+            if name.lower().endswith((".note", ".txt")):
+                candidates.append((item, ""))
+    # Scan /Note/Athéna/Général/ plus 1 level of worksheet subfolders inside it.
+    for item in sn_client.list_directory(general_note_dir_id):
+        if _item_is_folder(item):
+            sub_id = item.get("id")
+            if sub_id:
+                for sub_item in sn_client.list_directory(int(sub_id)):
+                    if not _item_is_folder(sub_item):
+                        sname = str(sub_item.get("fileName") or "").strip()
+                        if sname.lower().endswith((".note", ".txt")):
+                            candidates.append((sub_item, ""))
+        else:
             name = str(item.get("fileName") or "").strip()
             if name.lower().endswith((".note", ".txt")):
                 candidates.append((item, ""))
@@ -1078,73 +1181,17 @@ def executer_synchro_fichiers(
                     counters["errors"] += 1
 
         # 2. Notes/*.pdf
-        remote_notes_files = _file_map(sn_client.list_directory(notes_dir_id))
-        note_filenames = _assign_unique_filenames([
-            (str(n["id"]), _note_target_stem(n)) for n in notes if n.get("id")
-        ])
-        live_note_ids = set(note_filenames)
-
-        # Prune deleted or renamed note PDFs
-        for old_nid in list(state_notes):
-            old_info = state_notes.get(old_nid) or {}
-            old_fname = str(old_info.get("file_name") or "")
-            new_fname = note_filenames.get(old_nid, "")
-            if old_nid not in live_note_ids or (old_fname and old_fname != new_fname):
-                if old_fname and old_fname in remote_notes_files:
-                    try:
-                        sn_client.delete_items(
-                            [int(remote_notes_files[old_fname]["id"])], notes_dir_id
-                        )
-                        remote_notes_files.pop(old_fname, None)
-                        counters["briefcase_deleted"] += 1
-                    except SupernoteApiError as exc:
-                        log_supernote_mirror_event(
-                            "miroir_supernote_briefcase_error",
-                            outcome="failure",
-                            reason=exc.reason,
-                            status_code=exc.status_code,
-                            dossier_id=did,
-                        )
-                        counters["errors"] += 1
-                        continue
-                if old_nid not in live_note_ids:
-                    state_notes.pop(old_nid, None)
-                    state_dirty = True
-
-        for n in notes:
-            nid = str(n.get("id") or "")
-            if not nid or nid not in note_filenames:
-                continue
-            target_fname = note_filenames[nid]
-            want_hash = _sha256_text(f"{n.get('etag') or ''}|{target_fname}")
-            prev_info = state_notes.get(nid) or {}
-            if (
-                prev_info.get("hash") == want_hash
-                and prev_info.get("file_name") == target_fname
-                and target_fname in remote_notes_files
-            ):
-                continue
-            if not _has_time():
-                counters["remaining"] += 1
-                break
-            try:
-                cat_lbl = note_model.CATEGORY_LABELS.get(str(n.get("category") or ""), "")
-                pdf_bytes = supernote_pdf.render_note_pdf(
-                    n, file_number=fn, category_label=cat_lbl
-                )
-                sn_client.upload_bytes(notes_dir_id, target_fname, pdf_bytes)
-                state_notes[nid] = {"hash": want_hash, "file_name": target_fname}
-                state_dirty = True
-                counters["briefcase_uploaded"] += 1
-            except SupernoteApiError as exc:
-                log_supernote_mirror_event(
-                    "miroir_supernote_briefcase_error",
-                    outcome="failure",
-                    reason=exc.reason,
-                    status_code=exc.status_code,
-                    dossier_id=did,
-                )
-                counters["errors"] += 1
+        if _reconcile_notes_folder(
+            sn_client,
+            notes_dir_id=notes_dir_id,
+            notes=notes,
+            state_notes=state_notes,
+            file_number_label=fn,
+            dossier_log_id=did,
+            counters=counters,
+            has_time=_has_time,
+        ):
+            state_dirty = True
 
         # 3. Courriels/*.pdf (top 25 most recent .eml documents)
         remote_email_files = _file_map(sn_client.list_directory(courriels_dir_id))
@@ -1233,5 +1280,42 @@ def executer_synchro_fichiers(
             }
             db.collection(COLLECTION).document(f"{BRIEF_KEY_PREFIX}{did}").set(new_brief)
             brief_states[did] = new_brief
+
+    # ── Pass 4C: General notes briefcase (/Document/Athéna/Général/) ────
+    if _has_time():
+        general_notes = note_model.list_notes_without_dossier_strict(
+            include_analyse=False
+        )
+        general_doc_dir_id = _ensure_subfolder(
+            sn_client, doc_athena_id, GENERAL_FOLDER, doc_athena_folders
+        )
+        prev_gen = brief_states.get(GENERAL_BRIEF_KEY) or {}
+        gen_state_notes: dict[str, dict[str, str]] = (
+            dict(prev_gen.get("notes"))
+            if isinstance(prev_gen.get("notes"), dict)
+            else {}
+        )
+        if _reconcile_notes_folder(
+            sn_client,
+            notes_dir_id=general_doc_dir_id,
+            notes=general_notes,
+            state_notes=gen_state_notes,
+            file_number_label=GENERAL_FOLDER,
+            dossier_log_id=GENERAL_BRIEF_KEY,
+            counters=counters,
+            has_time=_has_time,
+        ):
+            new_gen_brief = {
+                "dossier_id": "",
+                "file_number": GENERAL_FOLDER,
+                "notes": gen_state_notes,
+                "updated_at": now,
+            }
+            db.collection(COLLECTION).document(
+                f"{BRIEF_KEY_PREFIX}{GENERAL_BRIEF_KEY}"
+            ).set(new_gen_brief)
+            brief_states[GENERAL_BRIEF_KEY] = new_gen_brief
+    else:
+        counters["remaining"] += 1
 
     return counters
