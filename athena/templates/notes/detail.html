@@ -53,6 +53,11 @@
     <p class="text-sm text-red-700">{{ pin_error }}</p>
   </div>
   {% endif %}
+  {% if manuscrit_error %}
+  <div role="alert" class="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg">
+    <p class="text-sm text-red-700">{{ manuscrit_error }}</p>
+  </div>
+  {% endif %}
 
   {% set cat_colors = {
     'rencontre': 'bg-teal-100 text-teal-700',

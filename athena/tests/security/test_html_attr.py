@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -108,3 +109,104 @@ def test_ms_is_byte_identical_to_the_hand_escaped_version(kwargs):
     out = ms(**kwargs)
     assert isinstance(out, Markup)
     assert str(out) == _old_ms(**kwargs)
+
+
+_JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.S)
+_UNESCAPED_TOJSON_ATTR_RE = re.compile(
+    r'([a-zA-Z0-9_:@.-]+)\s*=\s*"([^"]*\{\{[^"]*tojson[^"]*)"', re.S
+)
+
+
+class _ScriptBodySpanFinder(HTMLParser):
+    """Locate character spans of `<script>` body data using stdlib HTMLParser."""
+
+    def __init__(self, line_starts: list[int]) -> None:
+        super().__init__(convert_charrefs=False)
+        self._line_starts = line_starts
+        self._in_script = False
+        self.spans: list[tuple[int, int]] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag.lower() == "script":
+            self._in_script = True
+
+    def handle_startendtag(self, tag: str, attrs) -> None:
+        if tag.lower() == "script":
+            self._in_script = False
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and data:
+            lineno, col = self.getpos()
+            start = self._line_starts[lineno - 1] + col
+            self.spans.append((start, start + len(data)))
+
+
+def _blank_script_bodies(source: str) -> str:
+    """Remove text inside `<script>...</script>` elements without HTML regexes."""
+    line_starts = [0]
+    for line in source.splitlines(keepends=True):
+        line_starts.append(line_starts[-1] + len(line))
+    finder = _ScriptBodySpanFinder(line_starts)
+    finder.feed(source)
+    finder.close()
+    if not finder.spans:
+        return source
+    out: list[str] = []
+    pos = 0
+    for start, end in finder.spans:
+        if start > pos:
+            out.append(source[pos:start])
+        pos = max(pos, end)
+    out.append(source[pos:])
+    return "".join(out)
+
+
+def _find_unescaped_tojson_attrs(source: str) -> list[str]:
+    """Return attribute names whose double-quoted Jinja value uses raw ``tojson``."""
+    scrubbed = _blank_script_bodies(source)
+    scrubbed = _JINJA_COMMENT_RE.sub("", scrubbed)
+    return [
+        m.group(1)
+        for m in _UNESCAPED_TOJSON_ATTR_RE.finditer(scrubbed)
+        if "forceescape" not in m.group(2)
+    ]
+
+
+def test_template_guard_catches_raw_tojson_in_double_quoted_attributes():
+    assert _find_unescaped_tojson_attrs(
+        '<div x-data="{ lang: {{ x | tojson }} }"></div>'
+    ) == ["x-data"]
+    assert _find_unescaped_tojson_attrs(
+        '<div x-data="{ lang: {{ x | jsattr }} }"></div>'
+    ) == []
+    assert _find_unescaped_tojson_attrs(
+        '<div x-data="{ lang: {{ x | tojson | forceescape }} }"></div>'
+    ) == []
+    assert _find_unescaped_tojson_attrs(
+        "<div data-x='{{ x | tojson }}'></div>"
+    ) == []
+    assert _find_unescaped_tojson_attrs(
+        '<script type="application/json">{{ x | tojson }}</script>'
+    ) == []
+    assert _find_unescaped_tojson_attrs(
+        '<script>var cfg = "{{ x | tojson }}";</script >'
+    ) == []
+
+    roots = (
+        Path(ATHENA_DIR, "templates"),
+        Path(ATHENA_DIR, "client", "templates"),
+    )
+    offenders: list[tuple[str, list[str]]] = []
+    for root in roots:
+        for tpl in sorted(root.rglob("*.html")):
+            hits = _find_unescaped_tojson_attrs(tpl.read_text(encoding="utf-8"))
+            if hits:
+                offenders.append((str(tpl.relative_to(ATHENA_DIR)), hits))
+    assert offenders == [], (
+        "Use |jsattr (or |tojson|forceescape) inside double-quoted HTML "
+        f"attributes, never raw |tojson: {offenders}"
+    )

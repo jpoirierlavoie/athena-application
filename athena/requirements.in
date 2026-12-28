@@ -372,10 +372,10 @@ pyasn1==0.6.5
 # the dominant CPU cost on a crafted file. utils/pdf_text.py drops that one
 # message with a filter on the pypdf._cmap logger itself (one on the parent
 # "pypdf" logger would not apply: logger filters are not inherited). Checked
-# at 7.1.1: same logger, same prefix. Re-check its prefix at every pypdf
+# at 7.2.0: same logger, same prefix. Re-check its prefix at every pypdf
 # bump; tests/test_pdf_text.py fails if pypdf stops logging the notice under
 # that logger and prefix.
-pypdf==7.1.1
+pypdf==7.2.0
 # olefile reads the text of a pièce justificative filed as an Outlook .msg
 # (2026-11-10, the lawyer's decision): pure Python, BSD-2, no dependency of
 # its own — no system library. Its one consumer is utils/msg_text.py,

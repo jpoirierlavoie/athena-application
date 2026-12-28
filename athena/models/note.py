@@ -5,11 +5,13 @@ or ``/dav/general/{noteId}.ics`` when ``dossier_id`` is omitted (callers must
 distinguish omitted vs unresolved dossier IDs before passing to the model).
 """
 
+import io
 import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
+from firebase_admin import storage
 import icalendar
 
 from google.api_core.exceptions import AlreadyExists, NotFound
@@ -19,7 +21,7 @@ from models import concurrency, dav_ids, db, provenance
 from models import revision as revision_model
 from models.record_ids import is_addressable_id
 from security import sanitize
-from utils import dav_classification
+from utils import dav_classification, storage_identity
 from utils.logging_setup import log_unexpected, sanitize_log_value
 
 logger = logging.getLogger(__name__)
@@ -1421,3 +1423,77 @@ def vjournal_to_note(ical_str: str) -> dict:
         break  # Only process first VJOURNAL
 
     return data
+
+
+# ── Général note visual manuscript / annotated PDF attachment ────────────
+
+
+def note_manuscrit_storage_path(note_id: str, user_id: str) -> str:
+    """Deterministic uid-scoped Storage path for a note's attached visual PDF."""
+    if not is_addressable_id(note_id):
+        raise ValueError("Identifiant de note invalide.")
+    uid = storage_identity.require_uid(user_id)
+    return f"users/{uid}/notes_manuscrites/{note_id}.pdf"
+
+
+def upload_note_manuscrit_pdf(
+    note_id: str,
+    pdf_bytes: bytes,
+    *,
+    user_id: str,
+) -> str:
+    """Store a flattened/handwritten PDF attachment for a Général note."""
+    from models.document import DOCUMENT_TEXT_MAX_BYTES
+
+    if (
+        not isinstance(pdf_bytes, (bytes, bytearray))
+        or not pdf_bytes.startswith(b"%PDF")
+        or len(pdf_bytes) > DOCUMENT_TEXT_MAX_BYTES
+    ):
+        raise ValueError("Fichier PDF manuscrit invalide.")
+    path = note_manuscrit_storage_path(note_id, user_id)
+    blob = storage.bucket().blob(path)
+    blob.upload_from_file(io.BytesIO(bytes(pdf_bytes)), content_type="application/pdf")
+    return path
+
+
+def get_note_manuscrit_signed_url(
+    note_id: str,
+    *,
+    user_id: str,
+    title: str = "",
+    expiry_minutes: int = 15,
+) -> Optional[str]:
+    """Return a 15-minute V4 inline signed URL for a note's attached PDF, or ``None``."""
+    from models.document import content_disposition, sign_blob_url
+
+    path = note_manuscrit_storage_path(note_id, user_id)
+    blob = storage.bucket().blob(path)
+    if not blob.exists():
+        return None
+    clean_title = "".join(
+        " " if (ch in '<>:"/\\|?*' or ord(ch) < 32) else ch
+        for ch in str(title or "")
+    )
+    clean_title = " ".join(clean_title.split()).strip(" .")[:100] or "manuscrit"
+    filename = clean_title if clean_title.lower().endswith(".pdf") else f"{clean_title}.pdf"
+    disposition = content_disposition(filename, inline=True)
+    return sign_blob_url(
+        blob,
+        {
+            "response-content-type": "application/pdf",
+            "response-content-disposition": disposition,
+        },
+        expiry_minutes=expiry_minutes,
+    )
+
+
+def delete_note_manuscrit_pdf(note_id: str, *, user_id: str) -> None:
+    """Best-effort delete a note's attached manuscript PDF blob if present."""
+    path = note_manuscrit_storage_path(note_id, user_id)
+    blob = storage.bucket().blob(path)
+    try:
+        if blob.exists():
+            blob.delete()
+    except NotFound:
+        return

@@ -20,6 +20,7 @@ JOBS = {
     "transcriptions": ("/taches/transcriptions/sync", 15, 7),
     "outlook": ("/taches/outlook/sync", 15, 10),
     "onedrive": ("/taches/onedrive/sync", 15, 12),
+    "supernote": ("/taches/supernote/sync", 15, 14),
 }
 
 #: Daily jobs run on the window's first pass so they wake no sleeping instance.

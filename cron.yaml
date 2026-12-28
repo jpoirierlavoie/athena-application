@@ -33,6 +33,11 @@ cron:
   schedule: every 15 minutes from 09:12 to 17:12
   timezone: America/Toronto
   target: default
+- description: supernote — synchronisation bidirectionnelle des tâches (Athéna <-> Supernote)
+  url: /taches/supernote/sync
+  schedule: every 15 minutes from 09:14 to 17:14
+  timezone: America/Toronto
+  target: default
 # Passage quotidien à 9 h (heure de Montréal) ; désactivable via FACTURES_RETARD_ACTIF dans app.yaml.
 - description: factures — balayage des factures échues (« en retard » suit l'échéance)
   url: /taches/factures/retards

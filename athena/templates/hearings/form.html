@@ -14,19 +14,19 @@
 </script>
 <div class="max-w-2xl mx-auto px-4 py-6"
      x-data="{
-       dossierId: '{{ (hearing.dossier_id or '') if hearing else '' }}',
+       dossierId: {{ ((hearing.dossier_id or '') if hearing else '') | jsattr }},
        dossierDisplay: {{ ((hearing.dossier_file_number or '') + (' — ' + hearing.dossier_title if hearing and hearing.dossier_title else '') if hearing else '') | jsattr }},
        searchOpen: false,
-       hearingType: '{{ (hearing.hearing_type or 'audience') if hearing else 'audience' }}',
-       forum: '{{ forum_of(hearing.hearing_type) if hearing and hearing.hearing_type else 'judiciaire' }}',
-       modalite: '{{ (hearing.modalite or 'présentiel') if hearing else 'présentiel' }}',
+       hearingType: {{ ((hearing.hearing_type or 'audience') if hearing else 'audience') | jsattr }},
+       forum: {{ (forum_of(hearing.hearing_type) if hearing and hearing.hearing_type else 'judiciaire') | jsattr }},
+       modalite: {{ ((hearing.modalite or 'présentiel') if hearing else 'présentiel') | jsattr }},
        allDay: {{ 'true' if hearing and hearing.all_day else 'false' }},
        frequence: '',
        finMode: 'count',
        finCount: 12,
        finDate: '',
        genererTeams: {{ 'true' if generer_teams else 'false' }},
-       teamsLang: {{ (teams_lang or '') | tojson }},
+       teamsLang: {{ (teams_lang or '') | jsattr }},
        titleSuggestions: TITLE_SUGGESTIONS,
        teamsAgendas: TEAMS_AGENDAS,
        teamsAgendasEn: TEAMS_AGENDAS_EN,
@@ -63,7 +63,7 @@
          }
          this.oldType = this.hearingType;
        },
-       oldType: '{{ (hearing.hearing_type or 'audience') if hearing else 'audience' }}'
+       oldType: {{ ((hearing.hearing_type or 'audience') if hearing else 'audience') | jsattr }}
      }">
 
   {# ── Back ──────────────────────────────────────────────────── #}
@@ -103,7 +103,7 @@
     {# Dossier selector (optional — standalone agenda events have no dossier) #}
     <div class="relative">
       <label class="block text-sm font-medium text-gray-700 mb-1">Dossier</label>
-      <input type="hidden" name="dossier_id" :value="dossierId">
+      <input type="hidden" name="dossier_id" value="{{ (hearing.dossier_id or '') if hearing else '' }}" :value="dossierId">
       <div class="flex gap-2">
         <input type="text" name="q"
                x-model="dossierDisplay"
@@ -158,16 +158,19 @@
     </div>
 
     {# Two selects (one per forum); only the active one is enabled on submit. #}
+    {% set active_forum = forum_of(hearing.hearing_type) if hearing and hearing.hearing_type else 'judiciaire' %}
+    {% set active_type = (hearing.hearing_type or 'audience') if hearing else 'audience' %}
     <div>
       <label for="hearing_type" class="block text-sm font-medium text-gray-700 mb-1">Type d'événement *</label>
       <select id="hearing_type" name="hearing_type"
               x-show="forum === 'judiciaire'"
               :disabled="forum !== 'judiciaire'"
+              {% if active_forum != 'judiciaire' %}disabled style="display: none"{% endif %}
               x-model="hearingType"
               @change="suggestTitle()"
               class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
         {% for key in valid_hearing_types_judiciaire %}
-        <option value="{{ key }}" {{ 'selected' if hearing and hearing.hearing_type == key }}>
+        <option value="{{ key }}" {{ 'selected' if active_type == key }}>
           {{ hearing_type_labels.get(key, key) }}
         </option>
         {% endfor %}
@@ -175,12 +178,12 @@
       <select name="hearing_type"
               x-show="forum === 'extrajudiciaire'"
               :disabled="forum !== 'extrajudiciaire'"
+              {% if active_forum != 'extrajudiciaire' %}disabled style="display: none"{% endif %}
               x-model="hearingType"
               @change="suggestTitle()"
-              x-cloak
               class="w-full px-4 py-2.5 text-sm border border-gray-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-transparent">
         {% for key in valid_hearing_types_extrajudiciaire %}
-        <option value="{{ key }}" {{ 'selected' if hearing and hearing.hearing_type == key }}>
+        <option value="{{ key }}" {{ 'selected' if active_type == key }}>
           {{ hearing_type_labels.get(key, key) }}
         </option>
         {% endfor %}

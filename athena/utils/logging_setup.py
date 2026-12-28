@@ -84,6 +84,10 @@ SENSITIVE_KEYS: set[str] = {
     "origin_secret",
     "graph_client_secret",
     "courrier_graph_client_secret",
+    "supernote_cf_access_secret",
+    "supernote_api_key",
+    "cf_access_client_secret",
+    "x-access-token",
     "flask_secret_key",
     "portail_secret_key",
     "code_verifier",
@@ -572,6 +576,7 @@ _PALLAS_PROTOCOL = logging.getLogger("pallas.protocol")
 _PALLAS_PARTIE = logging.getLogger("pallas.partie")
 _PALLAS_COURRIER = logging.getLogger("pallas.courrier")
 _PALLAS_ONEDRIVE = logging.getLogger("pallas.onedrive")
+_PALLAS_SUPERNOTE = logging.getLogger("pallas.supernote")
 
 
 AuthEvent = Literal[
@@ -907,6 +912,16 @@ MiroirOneDriveEvent = Literal[
     "miroir_onedrive_excluded_skipped",
 ]
 MiroirOneDriveOutcome = Literal["success", "failure", "refused"]
+# Two-way Supernote Private Cloud mirror (To-Do, handwritten notes, dossier briefcase).
+# Entity IDs, reason codes, HTTP status codes, and counts ONLY — never task/note
+# titles, details, filenames, or dossier/client names.
+MiroirSupernoteEvent = Literal[
+    "miroir_supernote_sweep",
+    "miroir_supernote_task_error",
+    "miroir_supernote_note_error",
+    "miroir_supernote_briefcase_error",
+]
+MiroirSupernoteOutcome = Literal["success", "failure", "refused"]
 
 
 def _emit(
@@ -1460,6 +1475,25 @@ def log_onedrive_mirror_event(
     _emit(_PALLAS_ONEDRIVE, level, event, fields)
 
 
+def log_supernote_mirror_event(
+    event: MiroirSupernoteEvent,
+    outcome: MiroirSupernoteOutcome = "success",
+    *,
+    reason: Optional[str] = None,
+    **counts: Any,
+) -> None:
+    """Emit a Supernote To-Do mirror event — logger ``pallas.supernote`` (zero PII)."""
+    fields: dict[str, Any] = {"event": event, "outcome": outcome, **counts}
+    if reason is not None:
+        fields["reason"] = reason
+    level = {
+        "success": logging.INFO,
+        "refused": logging.WARNING,
+        "failure": logging.ERROR,
+    }[outcome]
+    _emit(_PALLAS_SUPERNOTE, level, event, fields)
+
+
 def log_unexpected(
     message: str,
     *,
@@ -1508,6 +1542,7 @@ __all__: Iterable[str] = (
     "log_protocol_event",
     "log_security_event",
     "log_settings_event",
+    "log_supernote_mirror_event",
     "log_template_event",
     "log_trust_event",
     "log_unexpected",
