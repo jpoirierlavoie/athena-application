@@ -1740,7 +1740,7 @@ def test_firm_reports_mark_ingestion_incremental_reocr_and_24h_hold(fake_db, fak
     )
     # 2) Annotate 03 - Travaux en cours et comptes à recevoir.pdf (Général/Rapports) — quiet (30 min ago)
     mark_report_v1 = build_synthetic_mark({1: p1_ink})
-    rep_mark_fid = sn.add_vfs_file(
+    sn.add_vfs_file(
         ["Document", "Athéna", "Général", "Rapports"],
         f"{miroir_supernote_fichiers.RAPPORT_WIP_AR_FILENAME}.mark",
         data=mark_report_v1,

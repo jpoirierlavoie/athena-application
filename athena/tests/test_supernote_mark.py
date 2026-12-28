@@ -204,8 +204,11 @@ def test_transcribe_annotated_pdf_page_success_and_error_isolation():
     assert "Facturer aujourd'hui" in text
     assert not text.startswith("```")
     called_url = post_mock.call_args[0][0]
-    assert "northamerica-northeast1-aiplatform.googleapis.com" in called_url
-    assert "/models/gemini-2.5-flash:generateContent" in called_url
+    assert called_url == (
+        "https://northamerica-northeast1-aiplatform.googleapis.com/v1/"
+        "projects/athena-pallas/locations/northamerica-northeast1/"
+        "publishers/google/models/gemini-2.5-flash:generateContent"
+    )
 
     # HTTP 500 fails closed with machine code only (never echoing response body)
     err_resp = mock.Mock(status_code=500, text="sensitive-internal-detail")
