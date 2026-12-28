@@ -351,8 +351,15 @@ def _upload_handwritten_pdf(
     if prev_pdf_doc_id and prev_pdf_doc_id != doc["id"]:
         try:
             document_model.delete_document(prev_pdf_doc_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Post-commit cleanup never raises; log IDs and error class only.
+            log_supernote_mirror_event(
+                "miroir_supernote_note_error",
+                outcome="failure",
+                reason="pdf_cleanup_failed",
+                dossier_id=dossier_doc["id"],
+                error_type=type(exc).__name__,
+            )
     return doc["id"]
 
 
