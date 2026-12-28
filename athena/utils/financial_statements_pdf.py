@@ -376,20 +376,12 @@ def _footer(canvas, doc, generated: str) -> None:
     canvas.restoreState()
 
 
-def build_financial_statements_pdf(
+def render_financial_statements_pdf_bytes(
     *, sections: list[dict], period_label: str, span: str, as_of_line: str,
-    firm_name: str, generated_at: datetime, filename: str,
+    firm_name: str, generated_at: datetime,
     notices: Optional[list[str]] = None,
-) -> Response:
-    """Render the statements of one period.
-
-    *sections* follow the module docstring's contract, in print order.
-    *period_label* and *span* print as « Période : {period_label}, {span} »,
-    *as_of_line* under them, *firm_name* under the title when non-empty.
-    *generated_at* is the tz-aware UTC instant of the export, printed in
-    Montréal time in every page's footer. *notices* print after the
-    sections, small and muted.
-    """
+) -> bytes:
+    """Render the financial statements PDF and return raw ``NotoSerif`` PDF bytes."""
     buffer = io.BytesIO()
     try:
         story = _build_story(
@@ -410,20 +402,42 @@ def build_financial_statements_pdf(
         )
         footer = partial(_footer, generated=generated)
         doc.build(story, onFirstPage=footer, onLaterPages=footer)
+        return buffer.getvalue()
+    finally:
+        buffer.close()
+
+
+def build_financial_statements_pdf(
+    *, sections: list[dict], period_label: str, span: str, as_of_line: str,
+    firm_name: str, generated_at: datetime, filename: str,
+    notices: Optional[list[str]] = None,
+) -> Response:
+    """Render the statements of one period.
+
+    *sections* follow the module docstring's contract, in print order.
+    *period_label* and *span* print as « Période : {period_label}, {span} »,
+    *as_of_line* under them, *firm_name* under the title when non-empty.
+    *generated_at* is the tz-aware UTC instant of the export, printed in
+    Montréal time in every page's footer. *notices* print after the
+    sections, small and muted.
+    """
+    try:
+        pdf_bytes = render_financial_statements_pdf_bytes(
+            sections=sections, period_label=period_label, span=span,
+            as_of_line=as_of_line, firm_name=firm_name,
+            generated_at=generated_at, notices=notices,
+        )
     except Exception as exc:
         # Never log the message — it can embed labels or amounts.
         logger.warning(
             "financial statements PDF generation failed: %s",
             type(exc).__name__,
         )
-        buffer.close()
         return Response(
             "Erreur lors de la génération du PDF.",
             status=500,
             mimetype="text/plain; charset=utf-8",
         )
-    pdf_bytes = buffer.getvalue()
-    buffer.close()
     return Response(
         pdf_bytes,
         mimetype="application/pdf",

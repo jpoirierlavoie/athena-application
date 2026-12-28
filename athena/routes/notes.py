@@ -22,7 +22,8 @@ from models import concurrency
 from models import revision as revision_model
 from models.audit_event import record_deletion
 from security import safe_internal_redirect
-from utils import dav_classification
+from utils import dav_classification, storage_identity
+from utils.logging_setup import log_unexpected, sanitize_log_value
 from models.note import (
     ANALYSE_DOSSIER_LOCKED_ERROR,
     CATEGORY_LABELS,
@@ -30,7 +31,9 @@ from models.note import (
     VALID_CATEGORIES,
     create_note,
     delete_note,
+    delete_note_manuscrit_pdf,
     get_note,
+    get_note_manuscrit_signed_url,
     get_note_strict,
     list_notes,
     list_notes_recent,
@@ -281,6 +284,9 @@ def note_detail(note_id: str) -> str:
     ctx["pin_error"] = _PIN_ERRORS.get(
         request.args.get("epinglage_erreur", "")
     )
+    ctx["manuscrit_error"] = _MANUSCRIT_ERRORS.get(
+        request.args.get("manuscrit_erreur", "")
+    )
     # Display-only revision count aggregation (None omits count rather than showing "0").
     ctx["revision_count"] = revision_model.count_revisions("notes", note_id)
     return render_template("notes/detail.html", **ctx)
@@ -302,6 +308,56 @@ _PIN_ERRORS = {
         "l'état ci-dessus, puis réessayez au besoin."
     ),
 }
+
+_MANUSCRIT_ERRORS = {
+    "introuvable": "Aucun PDF manuscrit ou annoté n'est rattaché à cette note.",
+    "indisponible": (
+        "Le PDF rattaché est temporairement indisponible. Réessayez dans un instant."
+    ),
+}
+
+
+@notes_bp.route("/<note_id>/manuscrit")
+@login_required
+def note_manuscrit(note_id: str) -> Response:
+    """Redirect 302 to a 15-minute signed inline URL for a note's visual PDF."""
+    if not is_addressable_id(note_id):
+        return redirect(url_for("notes.note_list"))
+    try:
+        note = get_note_strict(note_id)
+    except Exception as exc:
+        log_unexpected(
+            "note manuscrit: read failed",
+            exc_info=False,
+            note_id=sanitize_log_value(note_id),
+            error_type=type(exc).__name__,
+        )
+        return redirect(url_for(
+            "notes.note_detail", note_id=note_id, manuscrit_erreur="indisponible"
+        ))
+    if note is None:
+        return redirect(url_for("notes.note_list"))
+    try:
+        url = get_note_manuscrit_signed_url(
+            note_id,
+            user_id=storage_identity.request_uid(),
+            title=str(note.get("title") or ""),
+        )
+    except Exception as exc:
+        log_unexpected(
+            "note manuscrit: signing failed",
+            exc_info=False,
+            note_id=sanitize_log_value(note_id),
+            error_type=type(exc).__name__,
+        )
+        return redirect(url_for(
+            "notes.note_detail", note_id=note_id, manuscrit_erreur="indisponible"
+        ))
+    if not url:
+        return redirect(url_for(
+            "notes.note_detail", note_id=note_id, manuscrit_erreur="introuvable"
+        ))
+    return redirect(url)
 
 
 _GABARIT_ERRORS = {
@@ -576,6 +632,18 @@ def note_delete(note_id: str) -> str:
             title=(existing_note or {}).get("title", ""),
             status=(existing_note or {}).get("category", ""),
         )
+        # Best-effort post-commit cleanup of any attached Général manuscript PDF.
+        try:
+            delete_note_manuscrit_pdf(
+                note_id, user_id=storage_identity.request_uid()
+            )
+        except Exception as exc:
+            log_unexpected(
+                "note manuscrit: post-delete cleanup failed",
+                exc_info=False,
+                note_id=sanitize_log_value(note_id),
+                error_type=type(exc).__name__,
+            )
 
     target = return_to or url_for("notes.note_list")
     if not success and error != "Note introuvable.":

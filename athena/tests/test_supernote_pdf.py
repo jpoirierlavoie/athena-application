@@ -12,6 +12,9 @@ from pypdf import PdfReader
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils.supernote_pdf import (  # noqa: E402
+    render_cabinet_repertoire_dossiers_pdf,
+    render_cabinet_tableau_bord_pdf,
+    render_cabinet_wip_ar_pdf,
     render_courriel_pdf,
     render_dossier_apercu_pdf,
     render_note_pdf,
@@ -277,3 +280,99 @@ def test_render_dossier_apercu_pdf_renders_markdown_in_sommaire_and_task_descrip
     assert "**Pièce P-4**" not in text
     assert "☐" not in text
     assert "☑" not in text
+
+
+def test_render_cabinet_firm_reports_pdf_noto_serif_and_formatting():
+    now = datetime(2026, 12, 28, 18, 0, tzinfo=timezone.utc)
+
+    # 1. Tableau de bord et échéances
+    tb_pdf = render_cabinet_tableau_bord_pdf(
+        upcoming_hearings=[{
+            "start_datetime": datetime(2027, 1, 15, 14, 30, tzinfo=timezone.utc),
+            "dossier_file_number": "2026-014",
+            "title": "Conférence de gestion <CS>",
+            "modalite": "visioconférence",
+            "location": "Teams",
+        }],
+        urgent_tasks=[{
+            "due_date": datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc),
+            "dossier_number": "2026-014",
+            "title": "Signifier mise en demeure",
+            "priority": "haute",
+            "overdue": False,
+        }],
+        urgent_steps=[{
+            "deadline_date": datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc),
+            "dossier_file_number": "2026-014",
+            "title": "Défense écrite",
+            "cpc_reference": "art. 170 C.p.c.",
+            "status": "en_retard",
+            "overdue": True,
+        }],
+        prescription_alerts=[{
+            "file_number": "2026-014",
+            "title": "Tremblay <A&B>",
+            "status": "courante",
+            "date_effective": datetime(2027, 2, 1, 0, 0, tzinfo=timezone.utc),
+            "days_remaining": 35,
+        }],
+        generated_at=now,
+    )
+    tb_text = _extract_pdf_text(tb_pdf)
+    assert "Tableau de bord et échéances du cabinet" in tb_text
+    assert "Conférence de gestion <CS>" in tb_text
+    assert "Signifier mise en demeure" in tb_text
+    assert "Défense écrite (art. 170 C.p.c.)" in tb_text
+    assert "Tremblay <A&B>" in tb_text
+
+    # 2. Répertoire des dossiers actifs
+    rep_pdf = render_cabinet_repertoire_dossiers_pdf(
+        dossier_rows=[{
+            "file_number": "2026-014",
+            "client": "Tremblay Inc.",
+            "title": "Vice caché fondation",
+            "opposing": "Nord Ltée / Proc. : Me Gagnon",
+            "status": "actif",
+            "stage": "Interrogatoires",
+            "next_deadline": "2027-01-15 — Conférence",
+            "prescription_status": "interrompue",
+            "prescription_date": datetime(2027, 5, 1, 0, 0, tzinfo=timezone.utc),
+        }],
+        generated_at=now,
+    )
+    rep_text = _extract_pdf_text(rep_pdf)
+    assert "Répertoire des dossiers actifs" in rep_text
+    assert "Tremblay Inc." in rep_text
+    assert "Me Gagnon" in rep_text
+    assert "Interrogatoires" in rep_text
+
+    # 3. Travaux en cours et comptes à recevoir
+    wip_pdf = render_cabinet_wip_ar_pdf(
+        wip_rows=[{
+            "file_number": "2026-014",
+            "label": "Tremblay Inc. — Vice caché",
+            "hours": 12.5,
+            "time_cents": 437500,
+            "expense_cents": 18550,
+            "total_cents": 456050,
+        }],
+        invoice_rows=[{
+            "invoice_number": "2026-019",
+            "dossier_file_number": "2026-014",
+            "client_name": "Tremblay Inc.",
+            "date": datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+            "due_date": datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+            "overdue": True,
+            "days_overdue": 27,
+            "balance_cents": 325000,
+        }],
+        total_wip_cents=456050,
+        total_ar_cents=325000,
+        generated_at=now,
+    )
+    wip_text = _extract_pdf_text(wip_pdf)
+    assert "Travaux en cours et comptes à recevoir" in wip_text
+    assert "12,5 h" in wip_text
+    assert "2026-019" in wip_text
+    assert "En retard (27 j)" in wip_text
+    assert "3 250,00 $" in wip_text or "3\xa0250,00 $" in wip_text

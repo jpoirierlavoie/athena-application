@@ -1,13 +1,15 @@
-"""Supernote VFS sync: handwritten notes (``Manta -> Athena``) and dossier briefcase (``Athena -> Manta``).
+"""Supernote VFS sync: handwritten notes & ``.pdf.mark`` annotations (``Manta -> Athena``) and dossier briefcase / firm reports (``Athena -> Manta``).
 
 Maintains bare ``file_number`` folders under ``/Note/Athéna/`` and
-``/Document/Athéna/`` for active dossiers, ingests quiet & OCR-completed
-handwritten ``.note`` / ``.txt`` files into Athena Notes (with linked rendered
-PDFs under ``Travaux / Notes manuscrites`` and PC-edit preservation), and
-mirrors ``00 - Aperçu.pdf``, ``Notes/``, and the 25 most recent filed ``.eml``
-``Courriels/`` incrementally within App Engine's request time budget.
-Bookkeeping rows live in ``supernote_miroir`` under keyed IDs
-(``note:{sn_file_id}``, ``brief:{dossier_id}``; Rules 6 & 7 exception).
+``/Document/Athéna/`` for active dossiers plus ``Général`` (and
+``/Document/Athéna/Général/Rapports/``), ingests quiet & OCR-completed
+handwritten ``.note`` / ``.txt`` files and ``.pdf.mark`` annotations into
+Athena Notes (with visual PDFs in ``Travaux / Notes manuscrites`` or
+``/notes/{id}/manuscrit``), and mirrors ``00 - Aperçu.pdf``, ``Notes/``, the 25
+most recent filed ``.eml`` ``Courriels/``, and firm reports incrementally
+within App Engine's request time budget. Bookkeeping rows live in
+``supernote_miroir`` under keyed IDs (``note:{sn_file_id}``,
+``mark:{sn_mark_file_id}``, ``brief:{dossier_id}``; Rules 6 & 7 exception).
 """
 
 from __future__ import annotations
@@ -17,35 +19,54 @@ import io
 import json
 import re
 import time
-from datetime import datetime, timezone
-from typing import Any, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Optional
 
 from firebase_admin import storage
 from google.cloud.firestore_v1.base_query import FieldFilter
 
+from config import Config
 from dav import sync as dav_sync
 from models import (
     db,
     document as document_model,
     dossier as dossier_model,
+    expense as expense_model,
+    financial_statements as fs_model,
     folder as folder_model,
     hearing as hearing_model,
+    invoice as invoice_model,
     note as note_model,
     protocol as protocol_model,
+    time_entry as time_entry_model,
 )
+from services import financial_statements as statements_service
 from tz import MTL, to_mtl
-from utils import deadlines, storage_identity, supernote_pdf
+from utils import (
+    cabinet as cabinet_util,
+    deadlines,
+    financial_statements_pdf,
+    periods,
+    storage_identity,
+    supernote_mark,
+    supernote_pdf,
+    vertex_annotations,
+)
 from utils.logging_setup import log_supernote_mirror_event
 from utils.noms_fichiers import extraire_prefixe_dossier
 from utils.supernote_client import SupernoteApiError, SupernoteClient
+from utils.supernote_mark import SupernoteMarkError
+from utils.vertex_annotations import VertexAnnotationError
 
 COLLECTION = "supernote_miroir"
 NOTE_KEY_PREFIX = "note:"
+MARK_KEY_PREFIX = "mark:"
 BRIEF_KEY_PREFIX = "brief:"
 GENERAL_BRIEF_KEY = "_general"
 
 ATHENA_ROOT_FOLDER = "Athéna"
 GENERAL_FOLDER = "Général"
+RAPPORTS_FOLDER = "Rapports"
 ARCHIVES_FOLDER = "_Archives"
 BRIEF_NOTES_FOLDER = "Notes"
 BRIEF_COURRIELS_FOLDER = "Courriels"
@@ -53,15 +74,23 @@ MANUSCRITS_SUBFOLDER = "Notes manuscrites"
 APERCU_FILENAME = "00 - Aperçu.pdf"
 ANALYSE_FILENAME = "00 - Théorie de la cause.pdf"
 NOTE_PDF_RENDER_VERSION = "v2"
+ANNOTATION_TITLE_PREFIX = "Annotations — "
+
+RAPPORT_TABLEAU_BORD_FILENAME = "01 - Tableau de bord et échéances.pdf"
+RAPPORT_REPERTOIRE_FILENAME = "02 - Répertoire des dossiers actifs.pdf"
+RAPPORT_WIP_AR_FILENAME = "03 - Travaux en cours et comptes à recevoir.pdf"
+RAPPORT_ETATS_FINANCIERS_FILENAME = "04 - États financiers.pdf"
 
 DEFAULT_QUIET_WINDOW_MS = 10 * 60 * 1000
+DEFAULT_MARK_HOLD_MS = 24 * 60 * 60 * 1000
 MAX_BRIEFCASE_COURRIELS = 25
 MAX_TXT_BYTES = 2 * 1024 * 1024
 _CLOSED_DOSSIER_STATUSES = frozenset({"fermé", "archivé"})
 
 # Linear regexes (CWE-1333): fixed character classes, zero nested quantifiers.
 _DEFAULT_STEM_RE = re.compile(r"\A(?:Note[_-])?([0-9]{4})([0-9]{2})([0-9]{2})[_-]([0-9]{2})([0-9]{2})([0-9]{2})\Z")
-_PDF_LINK_RE = re.compile(r"/documents/[A-Za-z0-9_-]{8,64}")
+_PDF_LINK_RE = re.compile(r"/(?:documents|notes)/[A-Za-z0-9_-]{8,64}(?:/manuscrit)?")
+_REPORT_PREFIX_RE = re.compile(r"\A[0-9]{2}\s*-\s*")
 _ILLEGAL_VFS_CHARS = frozenset('<>:"/\\|?*')
 
 
@@ -310,24 +339,22 @@ def _ensure_manuscrits_folder_id(dossier_id: str) -> Optional[str]:
     return None
 
 
-def _upload_handwritten_pdf(
-    sn_client: SupernoteClient,
+def _upload_dossier_pdf_attachment(
+    pdf_bytes: bytes,
     *,
-    sn_file_id: str,
     dossier_doc: dict[str, Any],
-    note_title: str,
+    display_name: str,
     file_name: str,
+    genere_depuis: str,
     prev_pdf_doc_id: str,
 ) -> Optional[str]:
-    """Export rendered ``.note`` PDF and file it into ``Travaux / Notes manuscrites``."""
-    pdf_bytes = sn_client.export_note_pdf(sn_file_id)
+    """File a handwritten or annotated PDF under ``Travaux / Notes manuscrites``."""
     if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
         return None
     uid = storage_identity.owner_uid()
     folder_id = _ensure_manuscrits_folder_id(dossier_doc["id"])
     stem = file_name.rsplit(".", 1)[0] if "." in file_name else file_name
     safe_pdf_name = _safe_pdf_filename(stem)
-    display_name = _clean_for_model_text(f"Manuscrit — {note_title}", max_length=280)
     doc, errs = document_model.upload_document(
         dossier_id=dossier_doc["id"],
         dossier_file_number=str(dossier_doc.get("file_number") or ""),
@@ -335,10 +362,10 @@ def _upload_handwritten_pdf(
         filename=safe_pdf_name,
         file_size=len(pdf_bytes),
         metadata={
-            "display_name": display_name,
+            "display_name": _clean_for_model_text(display_name, max_length=280),
             "category": "autre",
             "folder_id": folder_id,
-            "genere_depuis": "Note manuscrite Supernote",
+            "genere_depuis": genere_depuis,
         },
         user_id=uid,
         category_source="mcp",
@@ -364,6 +391,96 @@ def _upload_handwritten_pdf(
                 error_type=type(exc).__name__,
             )
     return doc["id"]
+
+
+def _upload_handwritten_pdf(
+    sn_client: SupernoteClient,
+    *,
+    sn_file_id: str,
+    dossier_doc: dict[str, Any],
+    note_title: str,
+    file_name: str,
+    prev_pdf_doc_id: str,
+) -> Optional[str]:
+    """Export rendered ``.note`` PDF and file it into ``Travaux / Notes manuscrites``."""
+    pdf_bytes = sn_client.export_note_pdf(sn_file_id)
+    return _upload_dossier_pdf_attachment(
+        pdf_bytes,
+        dossier_doc=dossier_doc,
+        display_name=f"Manuscrit — {note_title}",
+        file_name=file_name,
+        genere_depuis="Note manuscrite Supernote",
+        prev_pdf_doc_id=prev_pdf_doc_id,
+    )
+
+
+def _refresh_target_link_in_content(
+    content: str,
+    target_url: str,
+    *,
+    label: str,
+) -> str:
+    if not target_url:
+        return content
+    if _PDF_LINK_RE.search(content):
+        return _PDF_LINK_RE.sub(target_url, content, count=1)
+    return f"*[{label}]({target_url})*\n\n{content}".strip()
+
+
+def _is_annotation_note(note: dict[str, Any], annotation_note_ids: set[str]) -> bool:
+    nid = str(note.get("id") or "")
+    title = str(note.get("title") or "")
+    return (nid in annotation_note_ids) or title.startswith(ANNOTATION_TITLE_PREFIX)
+
+
+def _default_transcribe_page(
+    page_pdf_bytes: bytes,
+    *,
+    page_number: int,
+    document_label: str = "",
+) -> str:
+    return vertex_annotations.transcribe_annotated_pdf_page(
+        page_pdf_bytes,
+        project_id=str(getattr(Config, "FIREBASE_PROJECT_ID", "") or ""),
+        page_number=page_number,
+        document_label=document_label,
+    )
+
+
+def _can_replace_managed_pdf(
+    sn_client: SupernoteClient,
+    *,
+    dir_id: int,
+    file_name: str,
+    protected_pdf_keys: set[tuple[int, str]],
+    removable_mark_ids: dict[tuple[int, str], tuple[int, str]],
+    mark_links: dict[str, dict[str, Any]],
+    dossier_log_id: str,
+    counters: dict[str, int],
+) -> bool:
+    """Return True if *file_name* can be overwritten/pruned; clears expired ``.mark`` first."""
+    key = (dir_id, file_name)
+    if key in protected_pdf_keys:
+        return False
+    expired = removable_mark_ids.get(key)
+    if expired is not None:
+        mark_int_id, mark_str_id = expired
+        try:
+            sn_client.delete_items([mark_int_id], dir_id)
+        except SupernoteApiError as exc:
+            log_supernote_mirror_event(
+                "miroir_supernote_briefcase_error",
+                outcome="failure",
+                reason=exc.reason,
+                status_code=exc.status_code,
+                dossier_id=dossier_log_id,
+            )
+            counters["errors"] += 1
+            return False
+        db.collection(COLLECTION).document(f"{MARK_KEY_PREFIX}{mark_str_id}").delete()
+        mark_links.pop(mark_str_id, None)
+        removable_mark_ids.pop(key, None)
+    return True
 
 
 def _archive_or_delete_closed_note_folder(
@@ -583,8 +700,15 @@ def _reconcile_notes_folder(
     dossier_log_id: str,
     counters: dict[str, int],
     has_time,
+    protected_pdf_keys: Optional[set[tuple[int, str]]] = None,
+    removable_mark_ids: Optional[dict[tuple[int, str], tuple[int, str]]] = None,
+    mark_links: Optional[dict[str, dict[str, Any]]] = None,
 ) -> bool:
     """Sync *notes* incrementally as ``Noto Serif`` PDFs inside *notes_dir_id*."""
+    prot = protected_pdf_keys if protected_pdf_keys is not None else set()
+    rem = removable_mark_ids if removable_mark_ids is not None else {}
+    mlinks = mark_links if mark_links is not None else {}
+
     state_dirty = False
     remote_notes_files = _file_map(sn_client.list_directory(notes_dir_id))
     note_filenames = _assign_unique_filenames([
@@ -592,13 +716,24 @@ def _reconcile_notes_folder(
     ])
     live_note_ids = set(note_filenames)
 
-    # Prune deleted or renamed note PDFs
+    # Prune deleted or renamed note PDFs (deferring if protected by active .mark)
     for old_nid in list(state_notes):
         old_info = state_notes.get(old_nid) or {}
         old_fname = str(old_info.get("file_name") or "")
         new_fname = note_filenames.get(old_nid, "")
         if old_nid not in live_note_ids or (old_fname and old_fname != new_fname):
             if old_fname and old_fname in remote_notes_files:
+                if not _can_replace_managed_pdf(
+                    sn_client,
+                    dir_id=notes_dir_id,
+                    file_name=old_fname,
+                    protected_pdf_keys=prot,
+                    removable_mark_ids=rem,
+                    mark_links=mlinks,
+                    dossier_log_id=dossier_log_id,
+                    counters=counters,
+                ):
+                    continue
                 try:
                     sn_client.delete_items(
                         [int(remote_notes_files[old_fname]["id"])], notes_dir_id
@@ -634,6 +769,17 @@ def _reconcile_notes_folder(
             and target_fname in remote_notes_files
         ):
             continue
+        if not _can_replace_managed_pdf(
+            sn_client,
+            dir_id=notes_dir_id,
+            file_name=target_fname,
+            protected_pdf_keys=prot,
+            removable_mark_ids=rem,
+            mark_links=mlinks,
+            dossier_log_id=dossier_log_id,
+            counters=counters,
+        ):
+            continue
         if not has_time():
             counters["remaining"] += 1
             break
@@ -659,6 +805,790 @@ def _reconcile_notes_folder(
     return state_dirty
 
 
+def _list_firm_upcoming_hearings_strict(
+    *, today_mtl_date, days: int = 60
+) -> list[dict[str, Any]]:
+    """Return upcoming non-cancelled hearings across all dossiers over *days* strictly."""
+    floor_utc = datetime(
+        today_mtl_date.year, today_mtl_date.month, today_mtl_date.day,
+        0, 0, tzinfo=MTL,
+    ).astimezone(timezone.utc)
+    horizon_utc = floor_utc + timedelta(days=days + 1)
+    query = (
+        db.collection(hearing_model.COLLECTION)
+        .where(filter=FieldFilter("start_datetime", ">=", floor_utc))
+        .where(filter=FieldFilter("start_datetime", "<=", horizon_utc))
+    )
+    out: list[tuple[datetime, dict[str, Any]]] = []
+    for snap in query.stream():
+        doc = hearing_model._migrate_hearing(snap.to_dict() or {})
+        if not doc.get("id"):
+            doc["id"] = snap.id
+        if doc.get("status") in ("annulée", "terminée"):
+            continue
+        if doc.get("confirmation") in ("refusée", "annulée_client"):
+            continue
+        start = doc.get("start_datetime")
+        if not isinstance(start, datetime):
+            continue
+        start_utc = (
+            start.replace(tzinfo=timezone.utc)
+            if start.tzinfo is None
+            else start.astimezone(timezone.utc)
+        )
+        if floor_utc <= start_utc <= horizon_utc:
+            out.append((start_utc, doc))
+    out.sort(key=lambda pair: (pair[0], str(pair[1].get("id") or "")))
+    return [doc for _, doc in out]
+
+
+def _collect_firm_wip_and_ar_strict(
+    *,
+    today_mtl_date,
+    active_by_id: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, int, str]:
+    """Read unbilled WIP and sent/overdue invoices strictly (single-field indexes)."""
+    wip_by_dossier: dict[str, dict[str, Any]] = {}
+    wip_sig: list[tuple[str, str, int]] = []
+
+    for snap in db.collection(time_entry_model.COLLECTION).where(
+        filter=FieldFilter("invoiced", "==", False)
+    ).stream():
+        row = snap.to_dict() or {}
+        if not row.get("billable"):
+            continue
+        did = str(row.get("dossier_id") or "")
+        amt = int(row.get("amount") or 0)
+        hrs = float(row.get("hours") or 0.0)
+        entry = wip_by_dossier.setdefault(
+            did,
+            {
+                "dossier_id": did,
+                "file_number": str(row.get("dossier_file_number") or "").strip(),
+                "label": str(row.get("dossier_title") or "").strip(),
+                "hours": 0.0,
+                "time_cents": 0,
+                "expense_cents": 0,
+                "total_cents": 0,
+            },
+        )
+        entry["hours"] += hrs
+        entry["time_cents"] += amt
+        entry["total_cents"] += amt
+        wip_sig.append(("t", str(row.get("id") or snap.id), amt))
+
+    for snap in db.collection(expense_model.COLLECTION).where(
+        filter=FieldFilter("invoiced", "==", False)
+    ).stream():
+        row = snap.to_dict() or {}
+        did = str(row.get("dossier_id") or "")
+        amt = int(row.get("amount") or 0)
+        entry = wip_by_dossier.setdefault(
+            did,
+            {
+                "dossier_id": did,
+                "file_number": str(row.get("dossier_file_number") or "").strip(),
+                "label": str(row.get("dossier_title") or "").strip(),
+                "hours": 0.0,
+                "time_cents": 0,
+                "expense_cents": 0,
+                "total_cents": 0,
+            },
+        )
+        entry["expense_cents"] += amt
+        entry["total_cents"] += amt
+        wip_sig.append(("e", str(row.get("id") or snap.id), amt))
+
+    wip_rows: list[dict[str, Any]] = []
+    for did, entry in wip_by_dossier.items():
+        if entry["total_cents"] <= 0 and entry["hours"] <= 0:
+            continue
+        d_doc = active_by_id.get(did)
+        if d_doc is not None:
+            entry["file_number"] = str(d_doc.get("file_number") or entry["file_number"])
+            clients = d_doc.get("clients") or []
+            cname = str(clients[0].get("name") or "") if clients and isinstance(clients[0], dict) else ""
+            dtitle = str(d_doc.get("title") or "")
+            entry["label"] = f"{cname} — {dtitle}" if (cname and dtitle) else (cname or dtitle or entry["label"])
+        entry["hours"] = round(entry["hours"], 1)
+        wip_rows.append(entry)
+    wip_rows.sort(key=lambda r: (-int(r["total_cents"]), str(r["file_number"])))
+    total_wip_cents = sum(int(r["total_cents"]) for r in wip_rows)
+
+    invoice_rows: list[dict[str, Any]] = []
+    inv_sig: list[tuple[str, str, int, str]] = []
+    seen_inv: set[str] = set()
+    for status_val in ("en_retard", "envoyée"):
+        for snap in db.collection(invoice_model.COLLECTION).where(
+            filter=FieldFilter("status", "==", status_val)
+        ).stream():
+            inv = snap.to_dict() or {}
+            iid = str(inv.get("id") or snap.id)
+            if iid in seen_inv:
+                continue
+            seen_inv.add(iid)
+            bal = int(invoice_model.balance_of(inv))
+            if bal <= 0:
+                continue
+            overdue = invoice_model.is_overdue(inv, today=today_mtl_date)
+            days_late = invoice_model.days_overdue(inv, today=today_mtl_date) if overdue else 0
+            invoice_rows.append({
+                "id": iid,
+                "invoice_number": str(inv.get("invoice_number") or ""),
+                "dossier_file_number": str(inv.get("dossier_file_number") or ""),
+                "client_name": str(inv.get("client_name") or ""),
+                "date": inv.get("date"),
+                "due_date": inv.get("due_date"),
+                "overdue": overdue or status_val == "en_retard",
+                "days_overdue": days_late,
+                "balance_cents": bal,
+            })
+            inv_sig.append((iid, str(inv.get("etag") or ""), bal, str(days_late)))
+
+    invoice_rows.sort(
+        key=lambda r: (
+            not r["overdue"],
+            -int(r["days_overdue"]),
+            str(r["invoice_number"]),
+        )
+    )
+    total_ar_cents = sum(int(r["balance_cents"]) for r in invoice_rows)
+    fingerprint = _sha256_text(json.dumps(
+        {
+            "v": 1,
+            "day": today_mtl_date.isoformat(),
+            "wip": sorted(wip_sig),
+            "inv": sorted(inv_sig),
+        },
+        sort_keys=True,
+    ))
+    return wip_rows, invoice_rows, total_wip_cents, total_ar_cents, fingerprint
+
+
+def _ingest_pdf_marks(
+    sn_client: SupernoteClient,
+    *,
+    doc_athena_id: int,
+    doc_athena_folders: dict[str, dict[str, Any]],
+    active_by_fn: dict[str, dict[str, Any]],
+    mark_links: dict[str, dict[str, Any]],
+    now: datetime,
+    now_ms: int,
+    quiet_window_ms: int,
+    mark_hold_ms: int,
+    has_time,
+    transcribe_page_fn: Callable[..., str],
+    counters: dict[str, int],
+) -> tuple[set[tuple[int, str]], dict[tuple[int, str], tuple[int, str]]]:
+    """Scan ``/Document/Athéna/`` for ``.pdf.mark`` sidecars, flatten & OCR contextually."""
+    protected_pdf_keys: set[tuple[int, str]] = set()
+    removable_mark_ids: dict[tuple[int, str], tuple[int, str]] = {}
+    today_iso = deadlines.today_mtl().isoformat()
+
+    # Collect (dir_id, base_pdf_item, mark_item, dossier_doc, is_periodic_report)
+    mark_pairs: list[tuple[int, dict[str, Any], dict[str, Any], Optional[dict[str, Any]], bool]] = []
+
+    def _scan_dir(
+        dir_id: int,
+        dossier_doc: Optional[dict[str, Any]],
+        *,
+        is_periodic_dir: bool,
+        recurse_once: bool,
+    ) -> None:
+        items = sn_client.list_directory(dir_id)
+        files_by_name = _file_map(items)
+        for fname, mitem in files_by_name.items():
+            if not fname.lower().endswith(".pdf.mark"):
+                continue
+            base_name = fname[:-5]
+            base_item = files_by_name.get(base_name)
+            if base_item is None:
+                continue
+            is_periodic = is_periodic_dir or (base_name == APERCU_FILENAME)
+            mark_pairs.append((dir_id, base_item, mitem, dossier_doc, is_periodic))
+        if recurse_once:
+            for sub_name, sub_item in _folder_map(items).items():
+                if sub_name == ARCHIVES_FOLDER:
+                    continue
+                _scan_dir(
+                    int(sub_item["id"]),
+                    dossier_doc,
+                    is_periodic_dir=(dossier_doc is None and sub_name == RAPPORTS_FOLDER),
+                    recurse_once=False,
+                )
+
+    for folder_name, fitem in sorted(doc_athena_folders.items()):
+        if folder_name == GENERAL_FOLDER:
+            _scan_dir(int(fitem["id"]), None, is_periodic_dir=False, recurse_once=True)
+        elif folder_name in active_by_fn:
+            _scan_dir(
+                int(fitem["id"]),
+                active_by_fn[folder_name],
+                is_periodic_dir=False,
+                recurse_once=True,
+            )
+
+    for dir_id, base_item, mark_item, dossier_doc, is_periodic in mark_pairs:
+        mark_fid = str(mark_item.get("id") or "").strip()
+        base_fid = str(base_item.get("id") or "").strip()
+        base_fname = str(base_item.get("fileName") or "").strip()
+        if not mark_fid or not base_fid or not base_fname:
+            continue
+        mark_md5 = str(mark_item.get("md5") or "").strip()
+        base_md5 = str(base_item.get("md5") or "").strip()
+        update_ms = int(mark_item.get("updateTime") or 0)
+        pdf_key = (dir_id, base_fname)
+
+        if update_ms > 0 and (now_ms - update_ms) < quiet_window_ms:
+            counters["notes_deferred"] += 1
+            protected_pdf_keys.add(pdf_key)
+            continue
+
+        link = mark_links.get(mark_fid)
+        if link is not None and str(link.get("last_md5") or "") == mark_md5:
+            if bool(link.get("has_ink")) and update_ms > 0 and (now_ms - update_ms) < mark_hold_ms:
+                protected_pdf_keys.add(pdf_key)
+            else:
+                removable_mark_ids[pdf_key] = (int(mark_fid), mark_fid)
+            continue
+
+        if not has_time():
+            counters["remaining"] += 1
+            protected_pdf_keys.add(pdf_key)
+            continue
+
+        base_stem = base_fname[:-4] if base_fname.lower().endswith(".pdf") else base_fname
+        log_did = dossier_doc["id"] if dossier_doc is not None else GENERAL_BRIEF_KEY
+        try:
+            mark_bytes = sn_client.download_file_bytes(mark_fid)
+            base_pdf_bytes = sn_client.download_file_bytes(base_fid)
+            flat = supernote_mark.flatten_pdf_with_mark(base_pdf_bytes, mark_bytes)
+        except (SupernoteApiError, SupernoteMarkError) as exc:
+            log_supernote_mirror_event(
+                "miroir_supernote_note_error",
+                outcome="failure",
+                reason=getattr(exc, "reason", "mark_flatten_failed"),
+                status_code=getattr(exc, "status_code", None),
+                supernote_file_id=mark_fid,
+                dossier_id=log_did,
+            )
+            counters["errors"] += 1
+            protected_pdf_keys.add(pdf_key)
+            continue
+
+        if flat is None:
+            empty_link = {
+                "sn_mark_file_id": mark_fid,
+                "sn_pdf_file_id": base_fid,
+                "last_md5": mark_md5,
+                "last_pdf_md5": base_md5,
+                "last_update_ms": update_ms,
+                "has_ink": False,
+                "athena_note_id": str((link or {}).get("athena_note_id") or ""),
+                "athena_pdf_doc_id": str((link or {}).get("athena_pdf_doc_id") or ""),
+                "dossier_id": dossier_doc["id"] if dossier_doc is not None else "",
+                "page_hashes": {},
+                "page_ocr": {},
+                "updated_at": now,
+            }
+            db.collection(COLLECTION).document(f"{MARK_KEY_PREFIX}{mark_fid}").set(empty_link)
+            mark_links[mark_fid] = empty_link
+            removable_mark_ids[pdf_key] = (int(mark_fid), mark_fid)
+            continue
+
+        # Incremental per-page contextual OCR (reuse unchanged pages)
+        prev_hashes = dict((link or {}).get("page_hashes") or {})
+        prev_ocr = dict((link or {}).get("page_ocr") or {})
+        new_hashes: dict[str, str] = {}
+        new_ocr: dict[str, str] = {}
+        ocr_failed = False
+        for ap in flat.annotated_pages:
+            p_key = str(ap.page_number)
+            new_hashes[p_key] = ap.page_hash
+            if prev_hashes.get(p_key) == ap.page_hash and prev_ocr.get(p_key):
+                new_ocr[p_key] = str(prev_ocr[p_key])
+                continue
+            try:
+                transcript = transcribe_page_fn(
+                    ap.single_page_pdf,
+                    page_number=ap.page_number,
+                    document_label=base_stem,
+                )
+            except VertexAnnotationError as exc:
+                log_supernote_mirror_event(
+                    "miroir_supernote_note_error",
+                    outcome="failure",
+                    reason=exc.reason,
+                    status_code=exc.status_code,
+                    supernote_file_id=mark_fid,
+                    dossier_id=log_did,
+                )
+                counters["errors"] += 1
+                protected_pdf_keys.add(pdf_key)
+                ocr_failed = True
+                break
+            new_ocr[p_key] = str(transcript or "").strip()
+
+        if ocr_failed:
+            continue
+
+        sections = [
+            f"### Page {ap.page_number}\n\n{new_ocr[str(ap.page_number)]}"
+            for ap in flat.annotated_pages
+            if new_ocr.get(str(ap.page_number))
+        ]
+        body_core = "\n\n---\n\n".join(sections)
+
+        existing_note: Optional[dict[str, Any]] = None
+        if link and link.get("athena_note_id"):
+            existing_note = note_model.get_note_strict(str(link["athena_note_id"]))
+
+        clean_stem = _REPORT_PREFIX_RE.sub("", base_stem).strip() or base_stem
+        if existing_note is not None:
+            note_title = str(existing_note.get("title") or "").strip() or f"{ANNOTATION_TITLE_PREFIX}{clean_stem}"
+        elif is_periodic:
+            note_title = _clean_for_model_text(
+                f"{ANNOTATION_TITLE_PREFIX}{clean_stem} ({today_iso})",
+                max_length=180,
+            )
+        else:
+            note_title = _clean_for_model_text(
+                f"{ANNOTATION_TITLE_PREFIX}{base_stem}",
+                max_length=180,
+            )
+
+        category = (
+            "analyse"
+            if (is_periodic or base_fname == ANALYSE_FILENAME)
+            else "autre"
+        )
+        prev_pdf_doc_id = str((link or {}).get("athena_pdf_doc_id") or "")
+        pdf_doc_id = prev_pdf_doc_id
+        saved_note: Optional[dict[str, Any]] = None
+
+        try:
+            if dossier_doc is not None:
+                uploaded_id = _upload_dossier_pdf_attachment(
+                    flat.flattened_pdf,
+                    dossier_doc=dossier_doc,
+                    display_name=f"Annoté — {base_stem}",
+                    file_name=f"{base_stem} (annoté).pdf",
+                    genere_depuis="PDF annoté Supernote",
+                    prev_pdf_doc_id=prev_pdf_doc_id,
+                )
+                if uploaded_id:
+                    pdf_doc_id = uploaded_id
+                content = (
+                    f"*[Voir le PDF annoté](/documents/{pdf_doc_id})*\n\n{body_core}"
+                    if pdf_doc_id
+                    else body_core
+                )
+                if existing_note is None:
+                    created_note, errs = note_model.create_note({
+                        "title": note_title,
+                        "content": content,
+                        "category": category,
+                        "dossier_id": dossier_doc["id"],
+                        "dossier_file_number": str(dossier_doc.get("file_number") or ""),
+                        "dossier_title": str(dossier_doc.get("title") or ""),
+                    })
+                    if errs or created_note is None:
+                        raise SupernoteMarkError("note_create_refused")
+                    dav_sync.relocate_resource(
+                        created_note["id"],
+                        old_dossier_id=None,
+                        new_dossier_id=dossier_doc["id"],
+                        created=True,
+                    )
+                    saved_note = created_note
+                    counters["marks_imported"] += 1
+                else:
+                    updated_note, errs = note_model.update_note(
+                        existing_note["id"],
+                        {"content": content},
+                        expected_etag=existing_note.get("etag"),
+                    )
+                    if errs or updated_note is None:
+                        raise SupernoteMarkError("note_update_refused")
+                    dav_sync.bump_ctag(dav_sync.collection_for(dossier_doc["id"]))
+                    saved_note = updated_note
+                    counters["marks_updated"] += 1
+            else:
+                uid = storage_identity.owner_uid()
+                if existing_note is None:
+                    created_note, errs = note_model.create_note({
+                        "title": note_title,
+                        "content": body_core,
+                        "category": category,
+                        "dossier_id": "",
+                    })
+                    if errs or created_note is None:
+                        raise SupernoteMarkError("note_create_refused")
+                    note_model.upload_note_manuscrit_pdf(
+                        created_note["id"], flat.flattened_pdf, user_id=uid
+                    )
+                    linked_content = (
+                        f"*[Voir le PDF annoté](/notes/{created_note['id']}/manuscrit)*\n\n{body_core}"
+                    )
+                    updated_note, u_errs = note_model.update_note(
+                        created_note["id"],
+                        {"content": linked_content},
+                        expected_etag=created_note.get("etag"),
+                    )
+                    saved_note = updated_note if (not u_errs and updated_note is not None) else created_note
+                    dav_sync.relocate_resource(
+                        saved_note["id"],
+                        old_dossier_id=None,
+                        new_dossier_id=None,
+                        created=True,
+                    )
+                    counters["marks_imported"] += 1
+                else:
+                    note_model.upload_note_manuscrit_pdf(
+                        existing_note["id"], flat.flattened_pdf, user_id=uid
+                    )
+                    linked_content = (
+                        f"*[Voir le PDF annoté](/notes/{existing_note['id']}/manuscrit)*\n\n{body_core}"
+                    )
+                    updated_note, errs = note_model.update_note(
+                        existing_note["id"],
+                        {"content": linked_content},
+                        expected_etag=existing_note.get("etag"),
+                    )
+                    if errs or updated_note is None:
+                        raise SupernoteMarkError("note_update_refused")
+                    dav_sync.bump_ctag(dav_sync.collection_for(None))
+                    saved_note = updated_note
+                    counters["marks_updated"] += 1
+        except (SupernoteMarkError, storage_identity.StorageIdentityUnavailable, ValueError) as exc:
+            log_supernote_mirror_event(
+                "miroir_supernote_note_error",
+                outcome="failure",
+                reason=getattr(exc, "reason", type(exc).__name__),
+                supernote_file_id=mark_fid,
+                dossier_id=log_did,
+            )
+            counters["errors"] += 1
+            protected_pdf_keys.add(pdf_key)
+            continue
+
+        new_mark_doc = {
+            "sn_mark_file_id": mark_fid,
+            "sn_pdf_file_id": base_fid,
+            "last_md5": mark_md5,
+            "last_pdf_md5": base_md5,
+            "last_update_ms": update_ms,
+            "has_ink": True,
+            "athena_note_id": saved_note["id"] if saved_note is not None else "",
+            "athena_pdf_doc_id": pdf_doc_id,
+            "dossier_id": dossier_doc["id"] if dossier_doc is not None else "",
+            "page_hashes": new_hashes,
+            "page_ocr": new_ocr,
+            "updated_at": now,
+        }
+        db.collection(COLLECTION).document(f"{MARK_KEY_PREFIX}{mark_fid}").set(new_mark_doc)
+        mark_links[mark_fid] = new_mark_doc
+
+        if update_ms <= 0 or (now_ms - update_ms) < mark_hold_ms:
+            protected_pdf_keys.add(pdf_key)
+        else:
+            removable_mark_ids[pdf_key] = (int(mark_fid), mark_fid)
+
+    return protected_pdf_keys, removable_mark_ids
+
+
+def _reconcile_firm_reports(
+    sn_client: SupernoteClient,
+    *,
+    rapports_dir_id: int,
+    state_rapports: dict[str, dict[str, str]],
+    active_dossiers: list[dict[str, Any]],
+    active_by_id: dict[str, dict[str, Any]],
+    athena_tasks_by_id: dict[str, dict[str, Any]],
+    prescriptions_by_dossier: dict[str, dict[str, Any]],
+    protocols_by_dossier: dict[str, tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]],
+    hearings_by_dossier: dict[str, list[dict[str, Any]]],
+    now: datetime,
+    has_time,
+    protected_pdf_keys: set[tuple[int, str]],
+    removable_mark_ids: dict[tuple[int, str], tuple[int, str]],
+    mark_links: dict[str, dict[str, Any]],
+    counters: dict[str, int],
+) -> bool:
+    """Incrementally sync the 4 Firm Reports under ``/Document/Athéna/Général/Rapports/``."""
+    state_dirty = False
+    today = deadlines.today_mtl()
+    remote_files = _file_map(sn_client.list_directory(rapports_dir_id))
+
+    def _maybe_upload(report_key: str, file_name: str, want_hash: str, render_fn) -> None:
+        nonlocal state_dirty
+        prev = state_rapports.get(report_key) or {}
+        if (
+            prev.get("hash") == want_hash
+            and prev.get("file_name") == file_name
+            and file_name in remote_files
+        ):
+            return
+        if not _can_replace_managed_pdf(
+            sn_client,
+            dir_id=rapports_dir_id,
+            file_name=file_name,
+            protected_pdf_keys=protected_pdf_keys,
+            removable_mark_ids=removable_mark_ids,
+            mark_links=mark_links,
+            dossier_log_id=GENERAL_BRIEF_KEY,
+            counters=counters,
+        ):
+            return
+        if not has_time():
+            counters["remaining"] += 1
+            return
+        try:
+            pdf_bytes = render_fn()
+            sn_client.upload_bytes(rapports_dir_id, file_name, pdf_bytes)
+            state_rapports[report_key] = {"hash": want_hash, "file_name": file_name}
+            state_dirty = True
+            counters["rapports_uploaded"] += 1
+        except Exception as exc:
+            log_supernote_mirror_event(
+                "miroir_supernote_briefcase_error",
+                outcome="failure",
+                reason=getattr(exc, "reason", type(exc).__name__),
+                status_code=getattr(exc, "status_code", None),
+                dossier_id=GENERAL_BRIEF_KEY,
+            )
+            counters["errors"] += 1
+
+    # 1. 01 - Tableau de bord et échéances.pdf
+    firm_hearings = _list_firm_upcoming_hearings_strict(today_mtl_date=today, days=60)
+    urgent_tasks: list[dict[str, Any]] = []
+    for t in athena_tasks_by_id.values():
+        if str(t.get("status") or "") not in ("à_faire", "en_cours"):
+            continue
+        due = t.get("due_date")
+        if not due:
+            continue
+        days_left = deadlines.days_until(due, today=today)
+        if days_left is not None and days_left <= 14:
+            urgent_tasks.append({
+                "id": str(t.get("id") or ""),
+                "etag": str(t.get("etag") or ""),
+                "title": str(t.get("title") or ""),
+                "dossier_number": str(t.get("dossier_number") or ""),
+                "priority": str(t.get("priority") or "normale"),
+                "due_date": due,
+                "overdue": deadlines.is_past_due(due, today=today),
+                "days_left": days_left,
+            })
+    urgent_tasks.sort(key=lambda x: (not x["overdue"], x["days_left"], x["title"].lower()))
+
+    urgent_steps: list[dict[str, Any]] = []
+    for d_doc in active_dossiers:
+        did = str(d_doc.get("id") or "")
+        fn = str(d_doc.get("file_number") or "")
+        inst_p, ouv_p = protocols_by_dossier.get(did, (None, None))
+        for proto in (inst_p, ouv_p):
+            if not proto:
+                continue
+            for step in proto.get("steps") or []:
+                if step.get("status") == "complété":
+                    continue
+                due = step.get("deadline_date")
+                if not due:
+                    continue
+                days_left = deadlines.days_until(due, today=today)
+                if days_left is not None and days_left <= 21:
+                    urgent_steps.append({
+                        "id": str(step.get("id") or ""),
+                        "etag": str(step.get("etag") or ""),
+                        "dossier_file_number": fn,
+                        "title": str(step.get("title") or ""),
+                        "cpc_reference": str(step.get("cpc_reference") or ""),
+                        "status": str(step.get("status") or ""),
+                        "deadline_date": due,
+                        "overdue": deadlines.is_past_due(due, today=today),
+                        "days_left": days_left,
+                    })
+    urgent_steps.sort(key=lambda x: (not x["overdue"], x["days_left"], x["dossier_file_number"]))
+
+    prescription_alerts: list[dict[str, Any]] = []
+    for d_doc in active_dossiers:
+        did = str(d_doc.get("id") or "")
+        presc = prescriptions_by_dossier.get(did) or {}
+        p_stat = str(presc.get("status") or "")
+        p_eff = presc.get("date_effective")
+        days_rem = (
+            deadlines.days_until(p_eff, today=today, regime=deadlines.CIVIL)
+            if p_eff is not None
+            else None
+        )
+        if p_stat in ("echue", "a_verifier") or (days_rem is not None and days_rem <= 90):
+            prescription_alerts.append({
+                "id": did,
+                "file_number": str(d_doc.get("file_number") or ""),
+                "title": str(d_doc.get("title") or ""),
+                "status": p_stat,
+                "date_effective": p_eff,
+                "days_remaining": days_rem,
+            })
+    prescription_alerts.sort(
+        key=lambda x: (
+            x["days_remaining"] if x["days_remaining"] is not None else 99999,
+            x["file_number"],
+        )
+    )
+
+    tb_hash = _sha256_text(json.dumps(
+        {
+            "v": 1,
+            "day": today.isoformat(),
+            "hearings": [(str(h.get("id") or ""), str(h.get("etag") or "")) for h in firm_hearings],
+            "tasks": [(t["id"], t["etag"]) for t in urgent_tasks],
+            "steps": [(s["id"], s["etag"], s["status"]) for s in urgent_steps],
+            "presc": [
+                (p["id"], p["status"], str(p["days_remaining"]))
+                for p in prescription_alerts
+            ],
+        },
+        sort_keys=True,
+    ))
+    _maybe_upload(
+        "tableau_bord",
+        RAPPORT_TABLEAU_BORD_FILENAME,
+        tb_hash,
+        lambda: supernote_pdf.render_cabinet_tableau_bord_pdf(
+            upcoming_hearings=firm_hearings,
+            urgent_tasks=urgent_tasks,
+            urgent_steps=urgent_steps,
+            prescription_alerts=prescription_alerts,
+            generated_at=now,
+        ),
+    )
+
+    # 2. 02 - Répertoire des dossiers actifs.pdf
+    dossier_rows: list[dict[str, Any]] = []
+    rep_sig: list[Any] = []
+    for d_doc in sorted(active_dossiers, key=lambda d: str(d.get("file_number") or "")):
+        did = str(d_doc.get("id") or "")
+        clients = [c for c in (d_doc.get("clients") or []) if isinstance(c, dict)]
+        opposing = [o for o in (d_doc.get("opposing_parties") or []) if isinstance(o, dict)]
+        client_name = str(clients[0].get("name") or "") if clients else ""
+        opp_bits: list[str] = []
+        if opposing:
+            opp_name = str(opposing[0].get("name") or "").strip()
+            opp_av = str(opposing[0].get("avocat_name") or "").strip()
+            if opp_name:
+                opp_bits.append(opp_name)
+            if opp_av:
+                opp_bits.append(f"Proc. : {opp_av}")
+        inst_p, ouv_p = protocols_by_dossier.get(did, (None, None))
+        active_p = inst_p or ouv_p
+        stage = ""
+        next_due = ""
+        if active_p:
+            open_steps = [s for s in (active_p.get("steps") or []) if s.get("status") != "complété"]
+            if open_steps:
+                stage = str(open_steps[0].get("title") or "")
+                if open_steps[0].get("deadline_date"):
+                    d_iso = supernote_pdf._fmt_date(open_steps[0]["deadline_date"])
+                    next_due = f"{d_iso} — {stage}"
+        d_hearings = hearings_by_dossier.get(did) or []
+        if d_hearings and not next_due:
+            h0 = d_hearings[0]
+            next_due = f"{supernote_pdf._fmt_instant_mtl(h0.get('start_datetime'))} — {h0.get('title') or 'Audience'}"
+        presc = prescriptions_by_dossier.get(did) or {}
+        dossier_rows.append({
+            "file_number": str(d_doc.get("file_number") or ""),
+            "client": client_name,
+            "title": str(d_doc.get("title") or ""),
+            "opposing": " / ".join(opp_bits),
+            "status": str(d_doc.get("status") or ""),
+            "stage": stage,
+            "next_deadline": next_due,
+            "prescription_status": str(presc.get("status") or ""),
+            "prescription_date": presc.get("date_effective"),
+        })
+        rep_sig.append((did, str(d_doc.get("etag") or ""), stage, next_due, str(presc.get("status") or "")))
+
+    rep_hash = _sha256_text(json.dumps({"v": 1, "rows": rep_sig}, sort_keys=True))
+    _maybe_upload(
+        "repertoire",
+        RAPPORT_REPERTOIRE_FILENAME,
+        rep_hash,
+        lambda: supernote_pdf.render_cabinet_repertoire_dossiers_pdf(
+            dossier_rows=dossier_rows,
+            generated_at=now,
+        ),
+    )
+
+    # 3. 03 - Travaux en cours et comptes à recevoir.pdf
+    wip_rows, invoice_rows, total_wip_cents, total_ar_cents, wip_hash = (
+        _collect_firm_wip_and_ar_strict(
+            today_mtl_date=today,
+            active_by_id=active_by_id,
+        )
+    )
+    _maybe_upload(
+        "wip_ar",
+        RAPPORT_WIP_AR_FILENAME,
+        wip_hash,
+        lambda: supernote_pdf.render_cabinet_wip_ar_pdf(
+            wip_rows=wip_rows,
+            invoice_rows=invoice_rows,
+            total_wip_cents=total_wip_cents,
+            total_ar_cents=total_ar_cents,
+            generated_at=now,
+        ),
+    )
+
+    # 4. 04 - États financiers.pdf (current running month via single authority)
+    period = (
+        periods.month_of(today)
+        if today >= fs_model.BOOKS_START
+        else periods.default_period(today, fs_model.BOOKS_START)
+    )
+    statements, view, _counts = statements_service.build(period, today=today, now=now)
+    if fs_model.pdf_refusal(statements):
+        log_supernote_mirror_event(
+            "miroir_supernote_briefcase_error",
+            outcome="failure",
+            reason="etats_financiers_unavailable",
+            dossier_id=GENERAL_BRIEF_KEY,
+        )
+    else:
+        fin_hash = _sha256_text(json.dumps(
+            {
+                "v": 1,
+                "period": period.slug,
+                "sections": view["sections"],
+                "points": view["points"],
+            },
+            sort_keys=True,
+            default=str,
+        ))
+        def _render_fin() -> bytes:
+            cab = cabinet_util.cabinet_dict()
+            firm = cab.get("organisation") or cab.get("nom") or ""
+            return financial_statements_pdf.render_financial_statements_pdf_bytes(
+                sections=view["sections"] + [view["points"]],
+                period_label=periods.label_fr(period),
+                span=periods.span_fr(period),
+                as_of_line=view["as_of_line"],
+                firm_name=firm,
+                generated_at=statements.now,
+                notices=[view["computed_line"], view["floors_heading"], *view["floors"]],
+            )
+
+        _maybe_upload(
+            "etats_financiers",
+            RAPPORT_ETATS_FINANCIERS_FILENAME,
+            fin_hash,
+            _render_fin,
+        )
+
+    return state_dirty
+
+
 def executer_synchro_fichiers(
     sn_client: SupernoteClient,
     *,
@@ -669,18 +1599,24 @@ def executer_synchro_fichiers(
     now: datetime,
     deadline_mono: float,
     quiet_window_ms: int = DEFAULT_QUIET_WINDOW_MS,
+    mark_hold_ms: int = DEFAULT_MARK_HOLD_MS,
+    transcribe_page_fn: Optional[Callable[..., str]] = None,
 ) -> dict[str, int]:
-    """Run Pass 3 (handwritten notes ``Manta -> Athena``) and Pass 4 (briefcase ``Athena -> Manta``)."""
+    """Run Pass 3 (notes & ``.pdf.mark`` ``Manta -> Athena``) and Pass 4 (briefcase & reports)."""
     counters = {
         "notes_imported": 0,
         "notes_updated": 0,
         "notes_deferred": 0,
+        "marks_imported": 0,
+        "marks_updated": 0,
         "briefcase_uploaded": 0,
         "briefcase_deleted": 0,
+        "rapports_uploaded": 0,
         "folders_archived": 0,
         "errors": 0,
         "remaining": 0,
     }
+    transcribe_fn = transcribe_page_fn or _default_transcribe_page
 
     def _has_time() -> bool:
         return time.monotonic() < deadline_mono
@@ -696,6 +1632,7 @@ def executer_synchro_fichiers(
     doc_root_id = int(doc_root["id"])
 
     note_links: dict[str, dict[str, Any]] = {}
+    mark_links: dict[str, dict[str, Any]] = {}
     brief_states: dict[str, dict[str, Any]] = {}
     for snap in db.collection(COLLECTION).stream():
         data = snap.to_dict() or {}
@@ -703,6 +1640,10 @@ def executer_synchro_fichiers(
             sn_fid = snap.id[len(NOTE_KEY_PREFIX):]
             if sn_fid:
                 note_links[sn_fid] = data
+        elif snap.id.startswith(MARK_KEY_PREFIX):
+            sn_mfid = snap.id[len(MARK_KEY_PREFIX):]
+            if sn_mfid:
+                mark_links[sn_mfid] = data
         elif snap.id.startswith(BRIEF_KEY_PREFIX):
             did = snap.id[len(BRIEF_KEY_PREFIX):]
             if did:
@@ -1064,12 +2005,51 @@ def executer_synchro_fichiers(
             saved_note = updated_note
             counters["notes_updated"] += 1
 
+        # Attach rendered handwritten PDF for Général .note notebooks via /notes/{id}/manuscrit.
+        if is_note and pdf_dossier is None and saved_note is not None:
+            should_upload_gen_pdf = (
+                str((link or {}).get("sn_md5") or "") != md5
+                or not str((link or {}).get("general_pdf_attached") or "")
+            )
+            if should_upload_gen_pdf:
+                try:
+                    gen_pdf_bytes = sn_client.export_note_pdf(sn_fid)
+                    if gen_pdf_bytes and gen_pdf_bytes.startswith(b"%PDF"):
+                        uid = storage_identity.owner_uid()
+                        note_model.upload_note_manuscrit_pdf(
+                            saved_note["id"], gen_pdf_bytes, user_id=uid
+                        )
+                        target_url = f"/notes/{saved_note['id']}/manuscrit"
+                        refreshed_content = _refresh_target_link_in_content(
+                            str(saved_note.get("content") or ""),
+                            target_url,
+                            label="Voir l'original manuscrit (PDF)",
+                        )
+                        if refreshed_content != str(saved_note.get("content") or ""):
+                            upd_n, u_errs = note_model.update_note(
+                                saved_note["id"],
+                                {"content": refreshed_content},
+                                expected_etag=saved_note.get("etag"),
+                            )
+                            if not u_errs and upd_n is not None:
+                                saved_note = upd_n
+                                dav_sync.bump_ctag(dav_sync.collection_for(None))
+                except (SupernoteApiError, storage_identity.StorageIdentityUnavailable, ValueError) as exc:
+                    log_supernote_mirror_event(
+                        "miroir_supernote_note_error",
+                        outcome="failure",
+                        reason=getattr(exc, "reason", "pdf_export_failed"),
+                        supernote_file_id=sn_fid,
+                    )
+                    counters["errors"] += 1
+
         new_link_doc = {
             "supernote_file_id": sn_fid,
             "athena_note_id": saved_note["id"],
             "athena_etag": str(saved_note.get("etag") or ""),
             "athena_pdf_doc_id": pdf_doc_id,
             "pdf_dossier_id": (pdf_dossier["id"] if pdf_dossier is not None and pdf_doc_id else ""),
+            "general_pdf_attached": bool(is_note and pdf_dossier is None),
             "sn_md5": md5,
             "sn_file_name": fname,
             "folder_fn": folder_fn,
@@ -1079,8 +2059,29 @@ def executer_synchro_fichiers(
         db.collection(COLLECTION).document(f"{NOTE_KEY_PREFIX}{sn_fid}").set(new_link_doc)
         note_links[sn_fid] = new_link_doc
 
-    # ── Pass 4A: Delete closed-dossier folders under /Document/Athéna/ ──
+    # ── Pass 3M: Ingest .pdf.mark annotations BEFORE Pass 4 mutates PDFs ──
     doc_athena_folders = _folder_map(sn_client.list_directory(doc_athena_id))
+    protected_pdf_keys, removable_mark_ids = _ingest_pdf_marks(
+        sn_client,
+        doc_athena_id=doc_athena_id,
+        doc_athena_folders=doc_athena_folders,
+        active_by_fn=active_by_fn,
+        mark_links=mark_links,
+        now=now,
+        now_ms=now_ms,
+        quiet_window_ms=quiet_window_ms,
+        mark_hold_ms=mark_hold_ms,
+        has_time=_has_time,
+        transcribe_page_fn=transcribe_fn,
+        counters=counters,
+    )
+    annotation_note_ids = {
+        str(m.get("athena_note_id") or "")
+        for m in mark_links.values()
+        if m.get("athena_note_id")
+    }
+
+    # ── Pass 4A: Delete closed-dossier folders under /Document/Athéna/ ──
     for fname, fitem in list(doc_athena_folders.items()):
         if fname in active_by_fn or not _is_strict_file_number(fname):
             continue
@@ -1104,6 +2105,10 @@ def executer_synchro_fichiers(
         if did:
             open_tasks_by_dossier.setdefault(did, []).append(t)
 
+    prescriptions_by_dossier: dict[str, dict[str, Any]] = {}
+    protocols_by_dossier: dict[str, tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]] = {}
+    hearings_by_dossier: dict[str, list[dict[str, Any]]] = {}
+
     for d_doc in sorted(active_dossiers, key=lambda d: str(d.get("file_number") or "")):
         did = str(d_doc.get("id") or "")
         fn = str(d_doc.get("file_number") or "").strip()
@@ -1114,7 +2119,8 @@ def executer_synchro_fichiers(
             continue
 
         # Strict reads for this dossier before any mutations
-        notes = note_model.list_notes_strict(did, include_analyse=True)
+        all_dossier_notes = note_model.list_notes_strict(did, include_analyse=True)
+        notes = [n for n in all_dossier_notes if not _is_annotation_note(n, annotation_note_ids)]
         instance_proto, ouverture_proto = _list_active_protocols_strict(did)
         upcoming_hearings = _list_upcoming_hearings_strict(did, now=now)
         recent_emails = _list_recent_eml_documents_strict(
@@ -1122,6 +2128,9 @@ def executer_synchro_fichiers(
         )
         open_tasks = open_tasks_by_dossier.get(did, [])
         prescription = dossier_model.derive_prescription(d_doc)
+        prescriptions_by_dossier[did] = prescription
+        protocols_by_dossier[did] = (instance_proto, ouverture_proto)
+        hearings_by_dossier[did] = upcoming_hearings
 
         dossier_dir_id = _ensure_subfolder(
             sn_client, doc_athena_id, fn, doc_athena_folders
@@ -1156,7 +2165,18 @@ def executer_synchro_fichiers(
             d_doc, prescription, instance_proto, ouverture_proto, open_tasks, upcoming_hearings
         )
         if want_apercu_hash != state_apercu_hash or APERCU_FILENAME not in dossier_files:
-            if not _has_time():
+            if not _can_replace_managed_pdf(
+                sn_client,
+                dir_id=dossier_dir_id,
+                file_name=APERCU_FILENAME,
+                protected_pdf_keys=protected_pdf_keys,
+                removable_mark_ids=removable_mark_ids,
+                mark_links=mark_links,
+                dossier_log_id=did,
+                counters=counters,
+            ):
+                pass
+            elif not _has_time():
                 counters["remaining"] += 1
             else:
                 try:
@@ -1193,6 +2213,9 @@ def executer_synchro_fichiers(
             dossier_log_id=did,
             counters=counters,
             has_time=_has_time,
+            protected_pdf_keys=protected_pdf_keys,
+            removable_mark_ids=removable_mark_ids,
+            mark_links=mark_links,
         ):
             state_dirty = True
 
@@ -1209,6 +2232,17 @@ def executer_synchro_fichiers(
             new_fname = email_filenames.get(old_eid, "")
             if old_eid not in live_email_ids or (old_fname and old_fname != new_fname):
                 if old_fname and old_fname in remote_email_files:
+                    if not _can_replace_managed_pdf(
+                        sn_client,
+                        dir_id=courriels_dir_id,
+                        file_name=old_fname,
+                        protected_pdf_keys=protected_pdf_keys,
+                        removable_mark_ids=removable_mark_ids,
+                        mark_links=mark_links,
+                        dossier_log_id=did,
+                        counters=counters,
+                    ):
+                        continue
                     try:
                         sn_client.delete_items(
                             [int(remote_email_files[old_fname]["id"])], courriels_dir_id
@@ -1245,6 +2279,17 @@ def executer_synchro_fichiers(
                 prev_info.get("hash") == want_hash
                 and prev_info.get("file_name") == target_fname
                 and target_fname in remote_email_files
+            ):
+                continue
+            if not _can_replace_managed_pdf(
+                sn_client,
+                dir_id=courriels_dir_id,
+                file_name=target_fname,
+                protected_pdf_keys=protected_pdf_keys,
+                removable_mark_ids=removable_mark_ids,
+                mark_links=mark_links,
+                dossier_log_id=did,
+                counters=counters,
             ):
                 continue
             if not _has_time():
@@ -1284,13 +2329,20 @@ def executer_synchro_fichiers(
             db.collection(COLLECTION).document(f"{BRIEF_KEY_PREFIX}{did}").set(new_brief)
             brief_states[did] = new_brief
 
-    # ── Pass 4C: General notes briefcase (/Document/Athéna/Général/) ────
+    # ── Pass 4C & 4D: General notes & Firm Reports (/Document/Athéna/Général/)
     if _has_time():
-        general_notes = note_model.list_notes_without_dossier_strict(
+        all_general_notes = note_model.list_notes_without_dossier_strict(
             include_analyse=False
         )
+        general_notes = [
+            n for n in all_general_notes if not _is_annotation_note(n, annotation_note_ids)
+        ]
         general_doc_dir_id = _ensure_subfolder(
             sn_client, doc_athena_id, GENERAL_FOLDER, doc_athena_folders
+        )
+        general_subfolders = _folder_map(sn_client.list_directory(general_doc_dir_id))
+        rapports_dir_id = _ensure_subfolder(
+            sn_client, general_doc_dir_id, RAPPORTS_FOLDER, general_subfolders
         )
         prev_gen = brief_states.get(GENERAL_BRIEF_KEY) or {}
         gen_state_notes: dict[str, dict[str, str]] = (
@@ -1298,7 +2350,12 @@ def executer_synchro_fichiers(
             if isinstance(prev_gen.get("notes"), dict)
             else {}
         )
-        if _reconcile_notes_folder(
+        gen_state_rapports: dict[str, dict[str, str]] = (
+            dict(prev_gen.get("rapports"))
+            if isinstance(prev_gen.get("rapports"), dict)
+            else {}
+        )
+        notes_dirty = _reconcile_notes_folder(
             sn_client,
             notes_dir_id=general_doc_dir_id,
             notes=general_notes,
@@ -1307,11 +2364,38 @@ def executer_synchro_fichiers(
             dossier_log_id=GENERAL_BRIEF_KEY,
             counters=counters,
             has_time=_has_time,
-        ):
+            protected_pdf_keys=protected_pdf_keys,
+            removable_mark_ids=removable_mark_ids,
+            mark_links=mark_links,
+        )
+        rapports_dirty = False
+        if _has_time():
+            rapports_dirty = _reconcile_firm_reports(
+                sn_client,
+                rapports_dir_id=rapports_dir_id,
+                state_rapports=gen_state_rapports,
+                active_dossiers=active_dossiers,
+                active_by_id=active_by_id,
+                athena_tasks_by_id=athena_tasks_by_id,
+                prescriptions_by_dossier=prescriptions_by_dossier,
+                protocols_by_dossier=protocols_by_dossier,
+                hearings_by_dossier=hearings_by_dossier,
+                now=now,
+                has_time=_has_time,
+                protected_pdf_keys=protected_pdf_keys,
+                removable_mark_ids=removable_mark_ids,
+                mark_links=mark_links,
+                counters=counters,
+            )
+        else:
+            counters["remaining"] += 1
+
+        if notes_dirty or rapports_dirty:
             new_gen_brief = {
                 "dossier_id": "",
                 "file_number": GENERAL_FOLDER,
                 "notes": gen_state_notes,
+                "rapports": gen_state_rapports,
                 "updated_at": now,
             }
             db.collection(COLLECTION).document(
