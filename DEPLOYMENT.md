@@ -1921,8 +1921,10 @@ while leaving `portail.yourdomain.example` public for clients:
      Turnstile on `portail.yourdomain.example`) so international travel on the
      VPN never triggers Turnstile on HTMX or a `403` DAV wipe, and include
      `/mcp` and `/mcp/server-card` in the `120 req/min` Cloudflare edge
-     rate-limiting rule alongside `portail` and `/dav/*` so unauthenticated
-     floods cannot saturate App Engine workers.
+     rate-limiting rule alongside `portail` (excluding VPN-gated `/dav/*` and
+     `/.well-known/{carddav,caldav}`, where multi-dossier DAVx⁵ syncs
+     legitimately burst above 120 requests/min) so unauthenticated floods
+     cannot saturate App Engine workers.
 6. **Break-glass recovery:** `dash.cloudflare.com` is outside the Access
    application; if all enrolled devices are ever lost simultaneously, sign in to
    the Cloudflare dashboard (password + 2FA) and disable the root Access app.
