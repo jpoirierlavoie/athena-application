@@ -5,5 +5,5 @@
 # --require-hashes --no-deps. Re-lock from athena/ with:
 #   uv pip compile requirements-dev.in -c requirements.txt --python-version 3.13 --universal --generate-hashes -o requirements-dev.txt
 pytest==9.2.0
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 execnet==2.1.2
