@@ -912,11 +912,14 @@ MiroirOneDriveEvent = Literal[
     "miroir_onedrive_excluded_skipped",
 ]
 MiroirOneDriveOutcome = Literal["success", "failure", "refused"]
-# Two-way Supernote Private Cloud To-Do mirror. Entity IDs, reason codes,
-# HTTP status codes, and counts ONLY — never task titles, details, or dossier names.
+# Two-way Supernote Private Cloud mirror (To-Do, handwritten notes, dossier briefcase).
+# Entity IDs, reason codes, HTTP status codes, and counts ONLY — never task/note
+# titles, details, filenames, or dossier/client names.
 MiroirSupernoteEvent = Literal[
     "miroir_supernote_sweep",
     "miroir_supernote_task_error",
+    "miroir_supernote_note_error",
+    "miroir_supernote_briefcase_error",
 ]
 MiroirSupernoteOutcome = Literal["success", "failure", "refused"]
 

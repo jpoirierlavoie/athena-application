@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Optional
 
 __all__ = [
+    "MAX_BLOB_BYTES",
     "MAX_TITLE_LENGTH",
     "SupernoteApiError",
     "SupernoteClient",
@@ -24,6 +27,8 @@ __all__ = [
 ]
 
 MAX_TITLE_LENGTH = 255
+MAX_BLOB_BYTES = 40 * 1024 * 1024
+_DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _MAX_TASK_PAGES = 50
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
@@ -323,3 +328,312 @@ class SupernoteClient:
             allow_404=True,
         )
         return resp is not None
+
+    # ── Signed OSS binary transfers (rebases onto self._base_url) ───────
+
+    def _rebase_oss_url(
+        self, signed_url: str, *, required_path: Optional[str] = None
+    ) -> str:
+        """Rebase a server-signed ``/api/oss/*`` URL onto ``self._base_url``.
+
+        Behind a reverse proxy, the server may emit an internal ``http://``
+        origin; rebasing keeps requests pinned to the configured HTTPS host
+        and prevents SSRF or redirect rejections.
+        """
+        raw = str(signed_url or "").strip()
+        if not raw:
+            raise SupernoteApiError("missing_oss_url", status_code=200)
+        parsed = urllib.parse.urlsplit(raw)
+        path = parsed.path or ""
+        if not path.startswith("/api/oss/") or ".." in path.split("/"):
+            raise SupernoteApiError("invalid_oss_url", status_code=200)
+        if required_path is not None and path != required_path:
+            raise SupernoteApiError("invalid_oss_url", status_code=200)
+        rebased = f"{self._base_url}{path}"
+        if parsed.query:
+            rebased = f"{rebased}?{parsed.query}"
+        return rebased
+
+    def _request_signed_bytes(
+        self,
+        signed_url: str,
+        *,
+        max_bytes: int = MAX_BLOB_BYTES,
+    ) -> bytes:
+        url = self._rebase_oss_url(signed_url)
+        headers = self._headers(has_body=False)
+        headers["Accept"] = "*/*"
+        req = urllib.request.Request(url, method="GET", headers=headers)
+        buf = bytearray()
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                while True:
+                    chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise SupernoteApiError("blob_too_large", status_code=200)
+                    buf.extend(chunk)
+        except SupernoteApiError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise SupernoteApiError(
+                f"http_{exc.code}", status_code=int(exc.code)
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise SupernoteApiError("network_error", status_code=None) from None
+        return bytes(buf)
+
+    def _upload_oss_multipart(
+        self,
+        signed_url: str,
+        file_name: str,
+        data: bytes,
+    ) -> dict[str, Any]:
+        url = self._rebase_oss_url(signed_url, required_path="/api/oss/upload")
+        safe_name = (
+            str(file_name or "file")
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace('"', "_")
+            .replace("\\", "_")
+        )
+        boundary = f"athena-{uuid.uuid4().hex}"
+        head = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        body = head + data + tail
+
+        headers = self._headers(has_body=False)
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except SupernoteApiError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise SupernoteApiError(
+                f"http_{exc.code}", status_code=int(exc.code)
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError):
+            raise SupernoteApiError("network_error", status_code=None) from None
+
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            raise SupernoteApiError("invalid_json", status_code=None) from None
+        if not isinstance(parsed, dict) or parsed.get("success") is not True:
+            code = (
+                str(parsed.get("errorCode") or "upload_refused").strip()
+                if isinstance(parsed, dict)
+                else "invalid_json"
+            )
+            raise SupernoteApiError(code[:64] or "upload_refused", status_code=200)
+        return parsed
+
+    # ── VFS directory & file operations ─────────────────────────────────
+
+    def list_directory(
+        self, directory_id: int | str = 0, *, page_size: int = 200
+    ) -> list[dict[str, Any]]:
+        """List every file and folder inside *directory_id* across all pages."""
+        dir_int = int(directory_id)
+        size_int = max(1, min(int(page_size), 500))
+        all_items: list[dict[str, Any]] = []
+        for page_no in range(1, _MAX_TASK_PAGES + 1):
+            resp = self._request_json(
+                "POST",
+                "/api/file/list/query",
+                {
+                    "directoryId": dir_int,
+                    "pageNo": page_no,
+                    "pageSize": size_int,
+                },
+            )
+            items = (resp or {}).get("userFileVOList")
+            if items is not None:
+                if not isinstance(items, list):
+                    raise SupernoteApiError("invalid_file_list", status_code=200)
+                for item in items:
+                    if isinstance(item, dict):
+                        all_items.append(item)
+            pages = int((resp or {}).get("pages") or 1)
+            if page_no >= pages or not items:
+                return all_items
+        raise SupernoteApiError("pagination_cap_exceeded", status_code=200)
+
+    def create_folder(self, parent_id: int | str, name: str) -> dict[str, Any]:
+        """Create a folder inside *parent_id* and return its ``FolderVO`` dict."""
+        cleaned = str(name or "").strip()[:MAX_TITLE_LENGTH]
+        if not cleaned or "/" in cleaned or "\\" in cleaned:
+            raise ValueError("Folder name must be a non-empty single segment")
+        resp = self._request_json(
+            "POST",
+            "/api/file/folder/add",
+            {"directoryId": int(parent_id), "fileName": cleaned},
+        )
+        folder_id = str((resp or {}).get("id") or "").strip()
+        if not folder_id:
+            raise SupernoteApiError("missing_folder_id", status_code=200)
+        return {
+            "id": folder_id,
+            "directoryId": str((resp or {}).get("directoryId") or parent_id),
+            "fileName": str((resp or {}).get("fileName") or cleaned),
+        }
+
+    def move_items(
+        self,
+        id_list: list[int | str],
+        directory_id: int | str,
+        go_directory_id: int | str,
+    ) -> None:
+        """Move VFS items from *directory_id* to *go_directory_id*."""
+        ids = [int(i) for i in id_list]
+        if not ids:
+            return
+        self._request_json(
+            "POST",
+            "/api/file/move",
+            {
+                "idList": ids,
+                "directoryId": int(directory_id),
+                "goDirectoryId": int(go_directory_id),
+            },
+        )
+
+    def delete_items(
+        self, id_list: list[int | str], directory_id: int | str
+    ) -> None:
+        """Delete VFS files or folders inside *directory_id*."""
+        ids = [int(i) for i in id_list]
+        if not ids:
+            return
+        self._request_json(
+            "POST",
+            "/api/file/delete",
+            {"idList": ids, "directoryId": int(directory_id)},
+        )
+
+    def upload_bytes(
+        self, directory_id: int | str, file_name: str, data: bytes
+    ) -> str:
+        """Upload or overwrite *file_name* in *directory_id* and return its MD5 hex."""
+        cleaned = str(file_name or "").strip()[:MAX_TITLE_LENGTH]
+        if not cleaned or "/" in cleaned or "\\" in cleaned:
+            raise ValueError("file_name must be a non-empty single segment")
+        if len(data) > MAX_BLOB_BYTES:
+            raise ValueError("Upload exceeds MAX_BLOB_BYTES")
+        md5_hex = hashlib.md5(data, usedforsecurity=False).hexdigest()
+        size = len(data)
+        dir_int = int(directory_id)
+
+        apply_resp = self._request_json(
+            "POST",
+            "/api/file/upload/apply",
+            {
+                "directoryId": dir_int,
+                "fileName": cleaned,
+                "size": size,
+                "md5": md5_hex,
+            },
+        )
+        upload_url = str((apply_resp or {}).get("fullUploadUrl") or "").strip()
+        inner_name = str((apply_resp or {}).get("innerName") or "").strip()
+        if not upload_url or not inner_name:
+            raise SupernoteApiError("missing_upload_ticket", status_code=200)
+
+        self._upload_oss_multipart(upload_url, cleaned, data)
+
+        self._request_json(
+            "POST",
+            "/api/file/upload/finish",
+            {
+                "directoryId": dir_int,
+                "fileName": cleaned,
+                "fileSize": size,
+                "md5": md5_hex,
+                "innerName": inner_name,
+            },
+        )
+        return md5_hex
+
+    def download_file_bytes(
+        self, file_id: int | str, *, max_bytes: int = MAX_BLOB_BYTES
+    ) -> bytes:
+        """Download raw file bytes for *file_id* via a signed ``/api/oss/download`` URL."""
+        resp = self._request_json(
+            "POST",
+            "/api/file/download/url",
+            {"id": int(file_id)},
+        )
+        url = str((resp or {}).get("url") or "").strip()
+        if not url:
+            raise SupernoteApiError("missing_download_url", status_code=200)
+        return self._request_signed_bytes(url, max_bytes=max_bytes)
+
+    # ── Notebook OCR, metadata & PDF export ─────────────────────────────
+
+    def get_processing_statuses(
+        self, file_ids: list[int | str]
+    ) -> dict[str, str]:
+        """Return ``{file_id_str: status}`` (``PENDING``, ``PROCESSING``, ``COMPLETED``, ``FAILED``)."""
+        ids = [str(int(fid)) for fid in file_ids if str(fid).strip()]
+        if not ids:
+            return {}
+        resp = self._request_json(
+            "POST",
+            "/api/extended/file/processing/status",
+            {"fileIds": ids},
+        )
+        raw_map = (resp or {}).get("statusMap")
+        if not isinstance(raw_map, dict):
+            return {}
+        return {str(k): str(v) for k, v in raw_map.items()}
+
+    def get_note_transcript(
+        self, file_id: int | str
+    ) -> Optional[dict[str, Any]]:
+        """Fetch per-page OCR transcripts and title transcripts, or ``None`` if 404."""
+        resp = self._request_json(
+            "POST",
+            "/api/extended/transcript",
+            {"fileId": str(int(file_id))},
+            allow_404=True,
+        )
+        if resp is None:
+            return None
+        pages = resp.get("pages")
+        titles = resp.get("titles")
+        return {
+            "pages": pages if isinstance(pages, list) else [],
+            "titles": titles if isinstance(titles, dict) else {},
+        }
+
+    def get_note_metadata(
+        self, file_id: int | str
+    ) -> Optional[dict[str, Any]]:
+        """Fetch notebook heading/page metadata, or ``None`` if 404."""
+        return self._request_json(
+            "POST",
+            "/api/extended/file/note/metadata",
+            {"fileId": str(int(file_id))},
+            allow_404=True,
+        )
+
+    def export_note_pdf(
+        self, file_id: int | str, *, max_bytes: int = MAX_BLOB_BYTES
+    ) -> bytes:
+        """Render a ``.note`` file to PDF on the server and return the PDF bytes."""
+        resp = self._request_json(
+            "POST",
+            "/api/file/note/to/pdf",
+            {"id": int(file_id)},
+        )
+        url = str((resp or {}).get("url") or "").strip()
+        if not url:
+            raise SupernoteApiError("missing_pdf_url", status_code=200)
+        return self._request_signed_bytes(url, max_bytes=max_bytes)

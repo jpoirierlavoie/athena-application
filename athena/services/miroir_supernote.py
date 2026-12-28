@@ -20,6 +20,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from config import Config
 from dav import sync as dav_sync
 from models import db, dossier as dossier_model, task as task_model
+from services import miroir_supernote_fichiers
 from tz import MTL
 from utils.logging_setup import log_supernote_mirror_event
 from utils.noms_fichiers import extraire_prefixe_dossier
@@ -37,6 +38,7 @@ GENERAL_GROUP_TITLE = "Athéna — Général"
 LEGACY_GROUP_TITLE = "Athéna"
 MAX_DETAIL_LENGTH = 2000
 _PLAFOND_MUTATIONS = 150
+SYNC_TIME_BUDGET_SECONDS = 40.0
 _DEFAULT_TASK_TITLE = "Tâche Supernote"
 _OPEN_STATUSES = frozenset({"à_faire", "en_cours"})
 _ATHENA_NOTE_PREFIXES = ("/note/athéna/", "/note/athena/", "note/athéna/", "note/athena/")
@@ -373,13 +375,19 @@ def _merge_conflict_detail(existing_desc: str, manta_detail: str) -> Optional[st
     return f"{clean_existing}\n\n--- Supernote ---\n{clean_manta}"[:MAX_DETAIL_LENGTH]
 
 
-def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]:
-    """Run one full two-way To-Do sync pass (``Manta -> Athena``, then ``Athena -> Manta``).
+def executer_synchro(
+    client: Optional[SupernoteClient] = None,
+    *,
+    quiet_window_ms: int = miroir_supernote_fichiers.DEFAULT_QUIET_WINDOW_MS,
+    budget_seconds: float = SYNC_TIME_BUDGET_SECONDS,
+) -> dict[str, Any]:
+    """Run one full Athena <-> Supernote sync pass (To-Do, handwritten notes, briefcase).
 
     Any Firestore or Supernote read error raises before any mutation occurs.
     """
     sn_client = client or _build_default_client()
     now = datetime.now(timezone.utc)
+    deadline_mono = time.monotonic() + float(budget_seconds)
 
     # ── Strict fail-closed reads ────────────────────────────────────────
     active_dossiers: list[dict[str, Any]] = []
@@ -463,6 +471,12 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
         "updated_local": 0,
         "cancelled_local": 0,
         "conflicts": 0,
+        "notes_imported": 0,
+        "notes_updated": 0,
+        "notes_deferred": 0,
+        "briefcase_uploaded": 0,
+        "briefcase_deleted": 0,
+        "folders_archived": 0,
         "errors": 0,
         "remaining": 0,
     }
@@ -1035,6 +1049,30 @@ def executer_synchro(client: Optional[SupernoteClient] = None) -> dict[str, Any]
                 legacy_group_id=legacy_group_id,
                 now=now,
             )
+
+    # ── Passes 3 & 4: Handwritten notes & read-only dossier briefcase ───
+    if hasattr(sn_client, "list_directory"):
+        file_counts = miroir_supernote_fichiers.executer_synchro_fichiers(
+            sn_client,
+            active_dossiers=active_dossiers,
+            active_by_id=active_by_id,
+            active_by_fn=active_by_fn,
+            athena_tasks_by_id=athena_tasks_by_id,
+            now=now,
+            deadline_mono=deadline_mono,
+            quiet_window_ms=quiet_window_ms,
+        )
+        for key in (
+            "notes_imported",
+            "notes_updated",
+            "notes_deferred",
+            "briefcase_uploaded",
+            "briefcase_deleted",
+            "folders_archived",
+            "errors",
+            "remaining",
+        ):
+            counters[key] += int(file_counts.get(key) or 0)
 
     log_supernote_mirror_event("miroir_supernote_sweep", outcome="success", **counters)
     return {"actif": True, **counters}
