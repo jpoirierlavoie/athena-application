@@ -452,12 +452,14 @@ Strict one-way mirror (`Athena → SharePoint Option A` across three dedicated l
 
 ### `log_supernote_mirror_event(event, outcome='success', *, reason=None, **counts)` — logger `pallas.supernote`
 
-Two-way Supernote Private Cloud To-Do sync (`services/miroir_supernote.py`, `routes/taches_supernote.py`, gated by `MIROIR_SUPERNOTE_ACTIF` and `miroir_supernote_configured()`). Carries entity IDs, direction/reason codes, HTTP status codes, and integer counts ONLY — never task titles, details, dossier titles, or API keys.
+Two-way Supernote Private Cloud sync (`services/miroir_supernote.py`, `services/miroir_supernote_fichiers.py`, `routes/taches_supernote.py`, gated by `MIROIR_SUPERNOTE_ACTIF` and `miroir_supernote_configured()`). Carries entity IDs, direction/reason codes, HTTP status codes, and integer counts ONLY — never task/note titles, details, filenames, dossier/client names, or API keys.
 
 | `event` | Typical outcome | Notes |
 |---|---|---|
-| `miroir_supernote_sweep` | success / refused / failure | Periodic cron sweep (`/taches/supernote/sync`) counters (`active_dossiers`, `groups_created`, `groups_deleted`, `created_remote`, `updated_remote`, `drained_remote`, `created_local`, `updated_local`, `cancelled_local`, `conflicts`, `errors`, `remaining`) or refusal/failure `reason` (`not_configured`, `redirect_refused`, `http_*`, `network_error`, `unexpected`) |
+| `miroir_supernote_sweep` | success / refused / failure | Periodic cron sweep (`/taches/supernote/sync`) counters (`active_dossiers`, `groups_created`, `groups_deleted`, `created_remote`, `updated_remote`, `drained_remote`, `created_local`, `updated_local`, `cancelled_local`, `conflicts`, `notes_imported`, `notes_updated`, `notes_deferred`, `briefcase_uploaded`, `briefcase_deleted`, `folders_archived`, `errors`, `remaining`) or refusal/failure `reason` (`not_configured`, `redirect_refused`, `http_*`, `network_error`, `unexpected`) |
 | `miroir_supernote_task_error` | refused / failure | Per-task refusal or API error (`direction` ∈ `inbound`\|`outbound`, `reason`, optional `task_id`, `status_code`) |
+| `miroir_supernote_note_error` | refused / failure | Per-notebook OCR/PDF/note ingestion error (`reason`, optional `supernote_file_id`, `note_id`, `dossier_id`, `status_code`) |
+| `miroir_supernote_briefcase_error` | failure | Per-dossier briefcase PDF upload/delete/email error (`reason`, `dossier_id`, optional `status_code`) |
 
 
 ## Adding a new event type

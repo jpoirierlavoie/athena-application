@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
 import sys
 import urllib.error
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 from unittest import mock
 
 import pytest
+from firebase_admin import storage as fb_storage
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("SECRET_KEY", "test-secret")
@@ -24,14 +26,20 @@ from flask import Flask  # noqa: E402
 
 with mock.patch("google.cloud.firestore.Client"):
     import models as models_pkg
+    import models.document as document_model
     import models.dossier as dossier_model
+    import models.folder as folder_model
+    import models.hearing as hearing_model
+    import models.note as note_model
     import models.protocol as protocol_model
+    import models.revision as revision_model
     import models.task as task_model
     from config import Config
     from dav import sync as dav_sync
     from routes.taches_supernote import taches_supernote_bp
-    from services import miroir_supernote
+    from services import miroir_supernote, miroir_supernote_fichiers
     from tz import MTL
+    from utils import storage_identity
     from utils.supernote_client import (
         SupernoteApiError,
         SupernoteClient,
@@ -41,13 +49,47 @@ with mock.patch("google.cloud.firestore.Client"):
 from tests._fake_firestore import install as install_fake_firestore  # noqa: E402
 
 
+class _FakeBlob:
+    def __init__(self, store: dict[str, bytes], name: str) -> None:
+        self._store = store
+        self.name = name
+        self.content_type = ""
+        self.content_disposition = ""
+        self.generation = 1
+
+    def upload_from_file(self, stream, content_type: str = "") -> None:
+        stream.seek(0)
+        self._store[self.name] = stream.read()
+        self.content_type = content_type
+
+    def download_as_bytes(self) -> bytes:
+        if self.name not in self._store:
+            raise FileNotFoundError(self.name)
+        return self._store[self.name]
+
+    def delete(self) -> None:
+        self._store.pop(self.name, None)
+
+
+class _FakeBucket:
+    def __init__(self) -> None:
+        self.blobs: dict[str, bytes] = {}
+
+    def blob(self, name: str) -> _FakeBlob:
+        return _FakeBlob(self.blobs, name)
+
+
+_MINIMAL_PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+
+
 class FakeSupernoteClient:
-    """In-memory Supernote Schedule API implementing v0.30.1 wire semantics."""
+    """In-memory Supernote Schedule + VFS + OCR API implementing v0.30.1 semantics."""
 
     def __init__(self) -> None:
         self.groups: dict[str, dict[str, Any]] = {}
         self.tasks: dict[str, dict[str, Any]] = {}
         self._seq = 0
+        self._vfs_seq = 1000
         self.create_group_calls = 0
         self.update_group_calls = 0
         self.delete_group_calls = 0
@@ -55,6 +97,20 @@ class FakeSupernoteClient:
         self.update_task_calls = 0
         self.delete_task_calls = 0
         self.update_payloads: list[dict[str, Any]] = []
+        # VFS state seeded with Supernote's root Note & Document system dirs.
+        self.vfs: dict[int, dict[str, Any]] = {
+            100: {"id": "100", "directoryId": "0", "fileName": "Note", "isFolder": "Y"},
+            200: {"id": "200", "directoryId": "0", "fileName": "Document", "isFolder": "Y"},
+        }
+        self.vfs_bytes: dict[int, bytes] = {}
+        self.note_statuses: dict[str, str] = {}
+        self.note_transcripts: dict[str, dict[str, Any]] = {}
+        self.note_metadata: dict[str, dict[str, Any]] = {}
+        self.note_pdfs: dict[str, bytes] = {}
+        self.upload_bytes_calls = 0
+        self.delete_items_calls = 0
+        self.move_items_calls = 0
+        self.export_note_pdf_calls = 0
 
     def _next_id(self, prefix: str) -> str:
         self._seq += 1
@@ -157,6 +213,176 @@ class FakeSupernoteClient:
         self.delete_task_calls += 1
         return self.tasks.pop(task_id, None) is not None
 
+    # ── VFS & OCR simulation helpers ────────────────────────────────────
+
+    def _next_vfs_id(self) -> int:
+        self._vfs_seq += 1
+        return self._vfs_seq
+
+    def list_directory(
+        self, directory_id: int | str = 0, *, page_size: int = 200
+    ) -> list[dict[str, Any]]:
+        target = str(int(directory_id))
+        return [
+            dict(item)
+            for item in self.vfs.values()
+            if str(item.get("directoryId")) == target
+        ]
+
+    def create_folder(self, parent_id: int | str, name: str) -> dict[str, Any]:
+        pid = str(int(parent_id))
+        for item in self.vfs.values():
+            if item["directoryId"] == pid and item["fileName"] == name and item["isFolder"] == "Y":
+                return dict(item)
+        fid = self._next_vfs_id()
+        entry = {"id": str(fid), "directoryId": pid, "fileName": name, "isFolder": "Y"}
+        self.vfs[fid] = entry
+        return dict(entry)
+
+    def move_items(
+        self,
+        id_list: list[int | str],
+        directory_id: int | str,
+        go_directory_id: int | str,
+    ) -> None:
+        self.move_items_calls += 1
+        dest = str(int(go_directory_id))
+        for raw_id in id_list:
+            iid = int(raw_id)
+            if iid in self.vfs:
+                self.vfs[iid]["directoryId"] = dest
+
+    def _delete_subtree(self, item_id: int) -> None:
+        children = [
+            int(it["id"])
+            for it in list(self.vfs.values())
+            if int(it["directoryId"]) == item_id
+        ]
+        for cid in children:
+            self._delete_subtree(cid)
+        self.vfs.pop(item_id, None)
+        self.vfs_bytes.pop(item_id, None)
+
+    def delete_items(
+        self, id_list: list[int | str], directory_id: int | str
+    ) -> None:
+        self.delete_items_calls += 1
+        for raw_id in id_list:
+            self._delete_subtree(int(raw_id))
+
+    def upload_bytes(
+        self, directory_id: int | str, file_name: str, data: bytes
+    ) -> str:
+        self.upload_bytes_calls += 1
+        pid = str(int(directory_id))
+        md5_hex = hashlib.md5(data, usedforsecurity=False).hexdigest()
+        for existing_id, item in self.vfs.items():
+            if item["directoryId"] == pid and item["fileName"] == file_name and item["isFolder"] == "N":
+                item["size"] = len(data)
+                item["md5"] = md5_hex
+                self.vfs_bytes[existing_id] = data
+                return md5_hex
+        fid = self._next_vfs_id()
+        self.vfs[fid] = {
+            "id": str(fid),
+            "directoryId": pid,
+            "fileName": file_name,
+            "isFolder": "N",
+            "size": len(data),
+            "md5": md5_hex,
+            "createTime": 1_000_000,
+            "updateTime": 1_000_000,
+        }
+        self.vfs_bytes[fid] = data
+        return md5_hex
+
+    def download_file_bytes(
+        self, file_id: int | str, *, max_bytes: int = 40 * 1024 * 1024
+    ) -> bytes:
+        return self.vfs_bytes[int(file_id)]
+
+    def get_processing_statuses(self, file_ids: list[int | str]) -> dict[str, str]:
+        return {
+            str(int(fid)): self.note_statuses.get(str(int(fid)), "COMPLETED")
+            for fid in file_ids
+        }
+
+    def get_note_transcript(self, file_id: int | str) -> Optional[dict[str, Any]]:
+        return self.note_transcripts.get(str(int(file_id)))
+
+    def get_note_metadata(self, file_id: int | str) -> Optional[dict[str, Any]]:
+        return self.note_metadata.get(str(int(file_id)))
+
+    def export_note_pdf(
+        self, file_id: int | str, *, max_bytes: int = 40 * 1024 * 1024
+    ) -> bytes:
+        self.export_note_pdf_calls += 1
+        return self.note_pdfs.get(str(int(file_id)), _MINIMAL_PDF)
+
+    def ensure_vfs_path(self, parts: list[str]) -> int:
+        cur = 0
+        for part in parts:
+            found = next(
+                (
+                    int(it["id"])
+                    for it in self.vfs.values()
+                    if int(it["directoryId"]) == cur and it["fileName"] == part and it["isFolder"] == "Y"
+                ),
+                None,
+            )
+            if found is None:
+                found = int(self.create_folder(cur, part)["id"])
+            cur = found
+        return cur
+
+    def add_vfs_file(
+        self,
+        folder_parts: list[str],
+        file_name: str,
+        *,
+        data: bytes = b"raw",
+        md5: Optional[str] = None,
+        update_time_ms: int = 1_000_000,
+        create_time_ms: int = 1_000_000,
+    ) -> int:
+        parent_id = self.ensure_vfs_path(folder_parts)
+        fid = self._next_vfs_id()
+        digest = md5 or hashlib.md5(data, usedforsecurity=False).hexdigest()
+        self.vfs[fid] = {
+            "id": str(fid),
+            "directoryId": str(parent_id),
+            "fileName": file_name,
+            "isFolder": "N",
+            "size": len(data),
+            "md5": digest,
+            "createTime": create_time_ms,
+            "updateTime": update_time_ms,
+        }
+        self.vfs_bytes[fid] = data
+        return fid
+
+    def find_vfs_dir(self, parts: list[str]) -> Optional[int]:
+        cur = 0
+        for part in parts:
+            found = next(
+                (
+                    int(it["id"])
+                    for it in self.vfs.values()
+                    if int(it["directoryId"]) == cur and it["fileName"] == part and it["isFolder"] == "Y"
+                ),
+                None,
+            )
+            if found is None:
+                return None
+            cur = found
+        return cur
+
+    def list_vfs_names(self, parts: list[str]) -> list[str]:
+        did = self.find_vfs_dir(parts)
+        if did is None:
+            return []
+        return sorted(it["fileName"] for it in self.list_directory(did))
+
 
 def _encode_link(file_path: str, *, page: int = 1) -> str:
     raw = json.dumps({
@@ -170,15 +396,29 @@ def _encode_link(file_path: str, *, page: int = 1) -> str:
 
 
 @pytest.fixture
-def fake_db(monkeypatch):
+def fake_bucket(monkeypatch):
+    bucket = _FakeBucket()
+    monkeypatch.setattr(fb_storage, "bucket", lambda *args, **kwargs: bucket)
+    monkeypatch.setattr(storage_identity, "owner_uid", lambda: "test-owner-uid")
+    return bucket
+
+
+@pytest.fixture
+def fake_db(monkeypatch, fake_bucket):
     return install_fake_firestore(
         monkeypatch,
         models_pkg,
+        document_model,
         dossier_model,
-        task_model,
+        folder_model,
+        hearing_model,
+        note_model,
         protocol_model,
+        revision_model,
+        task_model,
         dav_sync,
         miroir_supernote,
+        miroir_supernote_fichiers,
     )
 
 
@@ -885,3 +1125,426 @@ def test_fail_closed_on_supernote_or_firestore_read_error(fake_db, monkeypatch):
     assert sn.delete_task_calls == 0
     assert sn.delete_group_calls == 0
     assert len(sn.tasks) == 1
+
+
+# ── 7. SupernoteClient VFS & OSS rebasing wire tests ────────────────────
+
+
+def test_client_vfs_oss_rebasing_rejects_external_urls_and_enforces_size_cap():
+    client = SupernoteClient(
+        "https://supernote.poirierlavoie.ca",
+        "sn_1234567890abcdef1234567890abcdef",
+        cf_client_id="cid.access",
+        cf_client_secret="cfast_" + "x" * 40,
+    )
+    # Rebase internal http:// reverse-proxy URL onto https:// base URL.
+    rebased = client._rebase_oss_url(
+        "http://127.0.0.1:8080/api/oss/pdf/79246?signature=tok123"
+    )
+    assert rebased == "https://supernote.poirierlavoie.ca/api/oss/pdf/79246?signature=tok123"
+
+    # Reject non-/api/oss/ paths and path traversal fail-closed.
+    for bad in (
+        "https://evil.example/steal?x=1",
+        "https://supernote.poirierlavoie.ca/api/oss/../admin/users",
+        "",
+    ):
+        with pytest.raises(SupernoteApiError):
+            client._rebase_oss_url(bad)
+
+    # Full 3-step upload_bytes wire flow (apply -> multipart /api/oss/upload -> finish)
+    seen: list[tuple[str, str]] = []
+
+    def fake_open(req, timeout=15.0):
+        seen.append((req.get_method(), req.full_url))
+        if req.full_url.endswith("/api/file/upload/apply"):
+            return _FakeHttpResponse({
+                "success": True,
+                "fullUploadUrl": "http://127.0.0.1:8080/api/oss/upload?path=u1.pdf&signature=s1",
+                "innerName": "u1.pdf",
+            })
+        if "/api/oss/upload?" in req.full_url:
+            assert req.full_url.startswith("https://supernote.poirierlavoie.ca/api/oss/upload?")
+            assert b'name="file"' in req.data
+            assert _MINIMAL_PDF in req.data
+            return _FakeHttpResponse({"success": True, "innerName": "u1.pdf", "md5": "abc"})
+        if req.full_url.endswith("/api/file/upload/finish"):
+            body = json.loads(req.data.decode("utf-8"))
+            assert body["innerName"] == "u1.pdf"
+            assert body["fileSize"] == len(_MINIMAL_PDF)
+            return _FakeHttpResponse({"success": True})
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    with mock.patch.object(client._opener, "open", side_effect=fake_open):
+        md5_hex = client.upload_bytes(200, "00 - Aperçu.pdf", _MINIMAL_PDF)
+
+    assert md5_hex == hashlib.md5(_MINIMAL_PDF, usedforsecurity=False).hexdigest()
+    assert len(seen) == 3
+
+    # Oversized OSS download fails closed with blob_too_large.
+    class _BigStream:
+        def __init__(self) -> None:
+            self._left = 3
+
+        def read(self, _n: int = 65536) -> bytes:
+            if self._left <= 0:
+                return b""
+            self._left -= 1
+            return b"x" * 1024
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    with mock.patch.object(client._opener, "open", return_value=_BigStream()):
+        with pytest.raises(SupernoteApiError) as exc_big:
+            client._request_signed_bytes(
+                "http://127.0.0.1:8080/api/oss/pdf/1?signature=s",
+                max_bytes=1500,
+            )
+    assert exc_big.value.reason == "blob_too_large"
+
+
+# ── 8. Handwritten notes ingestion (debounce, OCR, auto-title, PDF, PC edits)
+
+
+def test_handwritten_note_debounce_ocr_status_auto_title_and_linked_pdf(fake_db, fake_bucket):
+    sn = FakeSupernoteClient()
+    d = _create_dossier("2026-014", client_name="Tremblay Inc.", status="actif")
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    # 1) Notebook edited 2 minutes ago -> deferred by 10-minute quiet window!
+    fid = sn.add_vfs_file(
+        ["Note", "Athéna", "2026-014"],
+        "20261227_140500.note",
+        data=b"strokes-v1",
+        update_time_ms=now_ms - 2 * 60 * 1000,
+        create_time_ms=now_ms - 2 * 60 * 1000,
+    )
+    sn.note_statuses[str(fid)] = "PROCESSING"
+    sn.note_transcripts[str(fid)] = {
+        "pages": [{"pageIndex": 0, "pageId": "pg-1", "text": "Appel client sur offre de règlement."}],
+        "titles": {"bm1": "Appel client — Offre de règlement"},
+    }
+    sn.note_metadata[str(fid)] = {
+        "titles": [{"pageIndex": 0, "level": 1, "rect": [0, 10, 100, 30], "bitmapMd5": "bm1"}],
+    }
+
+    res1 = miroir_supernote.executer_synchro(client=sn)
+    assert res1["notes_deferred"] == 1
+    assert res1["notes_imported"] == 0
+    assert note_model.list_notes_strict(d["id"], include_analyse=False) == []
+
+    # 2) Notebook is now quiet (15 min old), but OCR is still PROCESSING -> still deferred!
+    sn.vfs[fid]["updateTime"] = now_ms - 15 * 60 * 1000
+    res2 = miroir_supernote.executer_synchro(client=sn)
+    assert res2["notes_deferred"] == 1
+    assert res2["notes_imported"] == 0
+
+    # 3) OCR COMPLETED -> ingested with Lasso Heading auto-title + linked handwritten PDF!
+    sn.note_statuses[str(fid)] = "COMPLETED"
+    ctag_before = dav_sync.get_ctag(dav_sync.collection_for(d["id"]))
+    res3 = miroir_supernote.executer_synchro(client=sn)
+    assert res3["notes_imported"] == 1
+    assert res3["errors"] == 0
+    assert dav_sync.get_ctag(dav_sync.collection_for(d["id"])) != ctag_before
+
+    notes = note_model.list_notes_strict(d["id"], include_analyse=False)
+    assert len(notes) == 1
+    imported = notes[0]
+    assert imported["title"] == "Appel client — Offre de règlement"
+    assert "Appel client sur offre de règlement." in imported["content"]
+    assert "/documents/" in imported["content"]
+
+    # Linked handwritten PDF stored under Travaux / Notes manuscrites with category_source == "mcp"
+    docs = document_model.list_documents(dossier_id=d["id"])
+    assert len(docs) == 1
+    pdf_doc = docs[0]
+    assert pdf_doc["category_source"] == "mcp"
+    assert pdf_doc["storage_path"] in fake_bucket.blobs
+    assert f"/documents/{pdf_doc['id']}" in imported["content"]
+    folders = folder_model._all_folders(d["id"])
+    manuscrits_folder = next(f for f in folders if f["name"] == "Notes manuscrites")
+    assert pdf_doc["folder_id"] == manuscrits_folder["id"]
+
+    # Second idle run -> zero re-imports, zero PDF re-exports.
+    exports_before = sn.export_note_pdf_calls
+    res4 = miroir_supernote.executer_synchro(client=sn)
+    assert res4["notes_imported"] == 0
+    assert res4["notes_updated"] == 0
+    assert sn.export_note_pdf_calls == exports_before
+
+
+def test_handwritten_note_pc_edit_protection_appends_only_new_pages_and_replaces_pdf(fake_db, fake_bucket):
+    sn = FakeSupernoteClient()
+    d = _create_dossier("2026-014", client_name="Tremblay Inc.", status="actif")
+    old_ms = int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1000)
+
+    fid = sn.add_vfs_file(
+        ["Note", "Athéna", "2026-014"],
+        "20261227_090000.note",
+        data=b"strokes-p1",
+        update_time_ms=old_ms,
+        create_time_ms=old_ms,
+    )
+    sn.note_statuses[str(fid)] = "COMPLETED"
+    sn.note_transcripts[str(fid)] = {
+        "pages": [{"pageIndex": 0, "pageId": "pg-1", "text": "Audience matinale — témoin 1."}],
+        "titles": {},
+    }
+
+    miroir_supernote.executer_synchro(client=sn)
+    note = note_model.list_notes_strict(d["id"], include_analyse=False)[0]
+    old_pdf = document_model.list_documents(dossier_id=d["id"])[0]
+    old_pdf_id = old_pdf["id"]
+
+    # Lawyer polishes title & body on PC web UI.
+    polished, errs = note_model.update_note(
+        note["id"],
+        {
+            "title": "Audience — Témoignage du président (révisé)",
+            "content": f"*[Voir l'original manuscrit (PDF)](/documents/{old_pdf_id})*\n\nVersion polie sur PC.",
+        },
+        expected_etag=note["etag"],
+    )
+    assert not errs and polished is not None
+
+    # Later on Manta, lawyer reopens same .note and adds Page 2!
+    sn.vfs[fid]["md5"] = hashlib.md5(b"strokes-p1-p2", usedforsecurity=False).hexdigest()
+    sn.note_transcripts[str(fid)] = {
+        "pages": [
+            {"pageIndex": 0, "pageId": "pg-1", "text": "Audience matinale — témoin 1."},
+            {"pageIndex": 1, "pageId": "pg-2", "text": "Contre-interrogatoire — aveu sur le délai."},
+        ],
+        "titles": {},
+    }
+
+    res = miroir_supernote.executer_synchro(client=sn)
+    assert res["notes_updated"] == 1
+    assert res["errors"] == 0
+
+    reloaded = note_model.get_note_strict(note["id"])
+    # PC title and PC text are preserved; only Page 2 appended under divider!
+    assert reloaded["title"] == "Audience — Témoignage du président (révisé)"
+    assert "Version polie sur PC." in reloaded["content"]
+    assert "Contre-interrogatoire — aveu sur le délai." in reloaded["content"]
+    assert "Audience matinale — témoin 1." not in reloaded["content"]
+
+    # Superseded handwritten PDF replaced cleanly and link refreshed!
+    docs_after = document_model.list_documents(dossier_id=d["id"])
+    assert len(docs_after) == 1
+    new_pdf_id = docs_after[0]["id"]
+    assert new_pdf_id != old_pdf_id
+    assert f"/documents/{new_pdf_id}" in reloaded["content"]
+    assert old_pdf_id not in reloaded["content"]
+
+    # Revision snapshot archived atomically in notes/{id}/revisions/
+    revs = list(
+        fake_db.collection("notes").document(note["id"]).collection("revisions").stream()
+    )
+    assert len(revs) >= 2
+
+
+def test_handwritten_note_zero_keyboard_dossier_matching_and_txt_ingestion(fake_db):
+    sn = FakeSupernoteClient()
+    d = _create_dossier("2026-018", client_name="Bélanger Inc.", status="actif")
+    old_ms = int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1000)
+
+    # 1) Quick note dropped at /Note/Athéna/ root with handwritten "2026-018" on first line
+    f1 = sn.add_vfs_file(
+        ["Note", "Athéna"],
+        "20261227_100000.note",
+        data=b"quick-note",
+        update_time_ms=old_ms,
+    )
+    sn.note_statuses[str(f1)] = "COMPLETED"
+    sn.note_transcripts[str(f1)] = {
+        "pages": [{"pageIndex": 0, "pageId": "p0", "text": "2026-018 Appel rapide avec le client\nDétails..."}],
+        "titles": {},
+    }
+
+    # 2) Unmatched .txt export at /Note/Athéna/ root -> lands in Général with custom filename
+    sn.add_vfs_file(
+        ["Note", "Athéna"],
+        "Idées gestion cabinet.txt",
+        data="Revoir gabarits de mise en demeure.".encode("utf-8"),
+        update_time_ms=old_ms,
+    )
+
+    res = miroir_supernote.executer_synchro(client=sn)
+    assert res["notes_imported"] == 2
+    assert res["errors"] == 0
+
+    dos_notes = note_model.list_notes_strict(d["id"], include_analyse=False)
+    assert len(dos_notes) == 1
+    assert dos_notes[0]["title"] == "Appel rapide avec le client"
+
+    gen_notes = note_model.list_notes_without_dossier_strict(include_analyse=False)
+    assert len(gen_notes) == 1
+    assert gen_notes[0]["title"] == "Idées gestion cabinet"
+    assert "gabarits de mise en demeure" in gen_notes[0]["content"]
+
+
+# ── 9. Read-only dossier briefcase & closed-dossier archive/restore ─────
+
+
+def test_dossier_briefcase_apercu_notes_25_email_cap_and_idle_zero_uploads(fake_db, fake_bucket):
+    sn = FakeSupernoteClient()
+    d = _create_dossier("2026-040", client_name="Pelletier Ltée", status="actif")
+    task_model.create_task({
+        "title": "Préparer plan d'argumentation complet sur l'injonction",
+        "description": "Inclure arrêts récents de la Cour d'appel.",
+        "dossier_id": d["id"],
+        "dossier_number": "2026-040",
+    })
+    note_model.ensure_analyse_note(d["id"])
+    note_model.create_note({
+        "dossier_id": d["id"],
+        "dossier_file_number": "2026-040",
+        "title": "Rencontre préparatoire",
+        "content": "Points discutés avec le client.",
+    })
+    # Seed 27 filed .eml emails -> only top 25 most recent must land in Courriels/
+    base_dt = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    for i in range(27):
+        day = base_dt + timedelta(days=i)
+        eml_bytes = (
+            f"From: client@example.ca\r\n"
+            f"To: jason@poirierlavoie.ca\r\n"
+            f"Subject: Courriel {i + 1:02d}\r\n\r\n"
+            f"Message numero {i + 1:02d}.\r\n"
+        ).encode("utf-8")
+        doc, errs = document_model.upload_document(
+            dossier_id=d["id"],
+            dossier_file_number="2026-040",
+            file_stream=io.BytesIO(eml_bytes),
+            filename=f"courriel_{i + 1:02d}.eml",
+            file_size=len(eml_bytes),
+            metadata={
+                "display_name": f"Courriel {i + 1:02d}",
+                "category": "correspondance",
+                "document_date": day.date().isoformat(),
+            },
+            user_id="test-owner-uid",
+        )
+        assert not errs and doc is not None
+
+    res = miroir_supernote.executer_synchro(client=sn)
+    assert res["errors"] == 0
+    # 1 Aperçu + 2 Notes (Théorie + Rencontre) + 25 Courriels = 28 uploads
+    assert res["briefcase_uploaded"] == 28
+
+    assert "00 - Aperçu.pdf" in sn.list_vfs_names(["Document", "Athéna", "2026-040"])
+    note_files = sn.list_vfs_names(["Document", "Athéna", "2026-040", "Notes"])
+    assert "00 - Théorie de la cause.pdf" in note_files
+    assert any("Rencontre préparatoire" in f for f in note_files)
+
+    email_files = sn.list_vfs_names(["Document", "Athéna", "2026-040", "Courriels"])
+    assert len(email_files) == 25
+    # Oldest 2 (Courriel 01, Courriel 02) were excluded; newest (Courriel 27) included!
+    assert not any("Courriel 01" in f for f in email_files)
+    assert not any("Courriel 02" in f for f in email_files)
+    assert any("Courriel 27" in f for f in email_files)
+
+    # Idle second sync pass -> ZERO uploads!
+    uploads_before = sn.upload_bytes_calls
+    res2 = miroir_supernote.executer_synchro(client=sn)
+    assert res2["briefcase_uploaded"] == 0
+    assert sn.upload_bytes_calls == uploads_before
+
+    # Adding a 28th newer email uploads it AND prunes the 25th oldest (Courriel 03)!
+    newest_eml = b"From: a@b.ca\r\nSubject: Courriel 28\r\n\r\nNouveau message.\r\n"
+    doc28, errs28 = document_model.upload_document(
+        dossier_id=d["id"],
+        dossier_file_number="2026-040",
+        file_stream=io.BytesIO(newest_eml),
+        filename="courriel_28.eml",
+        file_size=len(newest_eml),
+        metadata={
+            "display_name": "Courriel 28",
+            "category": "correspondance",
+            "document_date": "2026-12-20",
+        },
+        user_id="test-owner-uid",
+    )
+    assert not errs28 and doc28 is not None
+    res3 = miroir_supernote.executer_synchro(client=sn)
+    assert res3["briefcase_uploaded"] == 1
+    assert res3["briefcase_deleted"] == 1
+    email_files_after = sn.list_vfs_names(["Document", "Athéna", "2026-040", "Courriels"])
+    assert len(email_files_after) == 25
+    assert any("Courriel 28" in f for f in email_files_after)
+    assert not any("Courriel 03" in f for f in email_files_after)
+
+
+def test_closed_dossier_deletes_briefcase_and_archives_non_empty_note_folder_and_reopen_restores(fake_db):
+    sn = FakeSupernoteClient()
+    d_with_note = _create_dossier("2026-050", client_name="Simard Inc.", status="actif")
+    d_empty = _create_dossier("2026-051", client_name="Fortin Inc.", status="actif")
+    old_ms = int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1000)
+
+    # First pass creates bare file_number folders under /Note/Athéna/ and /Document/Athéna/
+    miroir_supernote.executer_synchro(client=sn)
+    assert "2026-050" in sn.list_vfs_names(["Note", "Athéna"])
+    assert "2026-051" in sn.list_vfs_names(["Note", "Athéna"])
+    assert "2026-050" in sn.list_vfs_names(["Document", "Athéna"])
+    assert "2026-051" in sn.list_vfs_names(["Document", "Athéna"])
+
+    # Add a handwritten .note inside /Note/Athéna/2026-050/
+    fid = sn.add_vfs_file(
+        ["Note", "Athéna", "2026-050"],
+        "Notes_audience.note",
+        data=b"important-handwriting",
+        update_time_ms=old_ms,
+    )
+    sn.note_statuses[str(fid)] = "COMPLETED"
+    sn.note_transcripts[str(fid)] = {
+        "pages": [{"pageIndex": 0, "pageId": "p0", "text": "Notes importantes."}],
+        "titles": {},
+    }
+    miroir_supernote.executer_synchro(client=sn)
+
+    # Close BOTH dossiers
+    dossier_model.update_dossier(d_with_note["id"], {"status": "fermé"})
+    dossier_model.update_dossier(d_empty["id"], {"status": "archivé"})
+
+    res = miroir_supernote.executer_synchro(client=sn)
+    assert res["errors"] == 0
+    assert res["folders_archived"] == 1
+    assert res["briefcase_deleted"] == 2
+
+    # Both briefcases deleted from /Document/Athéna/
+    assert sn.find_vfs_dir(["Document", "Athéna", "2026-050"]) is None
+    assert sn.find_vfs_dir(["Document", "Athéna", "2026-051"]) is None
+    # Empty /Note/Athéna/2026-051 deleted
+    assert sn.find_vfs_dir(["Note", "Athéna", "2026-051"]) is None
+    # Non-empty /Note/Athéna/2026-050 moved intact to /Note/Athéna/_Archives/2026-050/
+    assert sn.find_vfs_dir(["Note", "Athéna", "2026-050"]) is None
+    assert "Notes_audience.note" in sn.list_vfs_names(["Note", "Athéna", "_Archives", "2026-050"])
+
+    # Reopen 2026-050 -> archived folder moves back to /Note/Athéna/2026-050/ and briefcase restores!
+    dossier_model.update_dossier(d_with_note["id"], {"status": "actif"})
+    res_reopen = miroir_supernote.executer_synchro(client=sn)
+    assert res_reopen["errors"] == 0
+    assert "Notes_audience.note" in sn.list_vfs_names(["Note", "Athéna", "2026-050"])
+    assert sn.find_vfs_dir(["Note", "Athéna", "_Archives", "2026-050"]) is None
+    assert "00 - Aperçu.pdf" in sn.list_vfs_names(["Document", "Athéna", "2026-050"])
+
+
+def test_fail_closed_vfs_read_error_protects_briefcase_and_archives(fake_db):
+    sn = FakeSupernoteClient()
+    _create_dossier("2026-060", client_name="Côté Inc.", status="actif")
+    miroir_supernote.executer_synchro(client=sn)
+    deletes_before = sn.delete_items_calls
+    moves_before = sn.move_items_calls
+
+    with mock.patch.object(
+        sn, "list_directory", side_effect=SupernoteApiError("http_503", status_code=503)
+    ):
+        with pytest.raises(SupernoteApiError):
+            miroir_supernote.executer_synchro(client=sn)
+
+    assert sn.delete_items_calls == deletes_before
+    assert sn.move_items_calls == moves_before
