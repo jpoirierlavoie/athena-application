@@ -1275,3 +1275,87 @@ def test_e2e_classes_save_and_move_in_place_then_skipped_by_nouveaux(monkeypatch
     })
     assert listed_after["messages"] == []
     assert listed_after["filtre_total"] == 0
+
+
+def test_deplacer_courriels_retries_outlook_map_after_transient_error_and_excludes_dossiers_root(
+    monkeypatch,
+):
+    install(monkeypatch, courrier_model)
+    monkeypatch.setattr(Config, "COURRIER_ACTIF", True)
+    monkeypatch.setattr(Config, "COURRIER_UPN", "juriste@cabinet.example")
+    monkeypatch.setattr(Config, "courrier_configured", classmethod(lambda cls: True))
+
+    cle_a = courrier_model.compute_cle("<retry-a@cabinet.example>")
+    cle_b = courrier_model.compute_cle("<retry-b@cabinet.example>")
+    cle_root = courrier_model.compute_cle("<root-doss@cabinet.example>")
+
+    msgs = {
+        "m-a": {
+            "id": "m-a",
+            "internetMessageId": "<retry-a@cabinet.example>",
+            "parentFolderId": "fold-2026-001",
+            "categories": [],
+        },
+        "m-b": {
+            "id": "m-b",
+            "internetMessageId": "<retry-b@cabinet.example>",
+            "parentFolderId": "fold-2026-001",
+            "categories": [],
+        },
+        "m-root": {
+            "id": "m-root",
+            "internetMessageId": "<root-doss@cabinet.example>",
+            "parentFolderId": "doss-id",
+            "categories": [],
+        },
+    }
+    map_attempts = {"n": 0}
+
+    def fake_get(path, *, params=None, immutable_id=True, prefer=(), follow_next=True):
+        del params, immutable_id, prefer, follow_next
+        if path.endswith("/mailFolders/Inbox"):
+            return {"id": "inbox-id"}
+        if path.endswith("/mailFolders/SentItems"):
+            return {"id": "sent-id"}
+        if "/messages/" in path:
+            mid = path.split("/messages/", 1)[1].split("/", 1)[0]
+            return dict(msgs[mid])
+        if path.endswith("/mailFolders"):
+            map_attempts["n"] += 1
+            if map_attempts["n"] == 1:
+                raise graph_courrier.CourrierGraphError("Erreur Graph transitoire", status_code=503)
+            return {"value": [{"id": "arch-id", "displayName": "Archive"}]}
+        if "/mailFolders/arch-id/childFolders" in path:
+            return {"value": [{"id": "doss-id", "displayName": "Dossiers"}]}
+        if "/mailFolders/doss-id/childFolders" in path:
+            return {"value": [{"id": "st-actifs", "displayName": "Actifs"}]}
+        if "/mailFolders/st-actifs/childFolders" in path:
+            return {"value": [{"id": "fold-2026-001", "displayName": "2026-001", "childFolderCount": 0}]}
+        if "/childFolders" in path:
+            return {"value": []}
+        raise AssertionError(f"unexpected {path}")
+
+    monkeypatch.setattr(graph_courrier, "courrier_get", fake_get)
+    monkeypatch.setattr(
+        graph_courrier,
+        "courrier_lire_courriel",
+        lambda mid, **_kw: dict(msgs[mid]),
+    )
+    monkeypatch.setattr(graph_courrier, "courrier_assurer_categories_maitres", lambda **_kw: True)
+    monkeypatch.setattr(
+        graph_courrier,
+        "courrier_modifier_categories_courriel",
+        lambda mid, cats, **_kw: msgs[mid].__setitem__("categories", list(cats)),
+    )
+
+    res = courrier_service.deplacer_courriels([
+        {"cle": cle_a, "id": "m-a", "action": "laisser"},
+        {"cle": cle_b, "id": "m-b", "action": "laisser"},
+        {"cle": cle_root, "id": "m-root", "action": "laisser"},
+    ])
+    # First message fails transiently; outlook_loaded stayed False so second retries and succeeds;
+    # third sits directly in Archive > Dossiers root (outside allowlist) and is introuvable.
+    assert map_attempts["n"] == 2
+    assert res["messages"][0]["statut"] == "echec"
+    assert res["messages"][1]["statut"] == "ok"
+    assert res["messages"][2]["statut"] == "introuvable"

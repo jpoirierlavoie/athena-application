@@ -2165,3 +2165,76 @@ def test_miroir_review_hardening_collisions_tombstones_resume_and_path_budget(on
     done_416 = fake_db.collection("onedrive_miroir").document(f"doc:{d_416['id']}").get().to_dict()
     assert done_416["has_pending_upload"] is False
     assert od.blobs[done_416["onedrive_item_id"]] == stale_416
+
+
+def test_miroir_legacy_drive_migration_delete_and_versioned_cursor_reset(onedrive_env):
+    fake_db, bucket, od = onedrive_env
+
+    # 1) Legacy pre-split template record without drive_id lives in Dossiers.
+    tpl_bytes = _minimal_docx_bytes("Ancien gabarit")
+    tpl_path = f"users/{UID}/templates/tpl-legacy/fr.docx"
+    bucket.blob(tpl_path).upload_from_string(tpl_bytes)
+    fake_db.collection("doc_templates").document("tpl-legacy").set({
+        "id": "tpl-legacy",
+        "name": "Mise en demeure",
+        "kind": "gabarit",
+        "category": "correspondance",
+        "storage_path": tpl_path,
+        "sha256": hashlib.sha256(tpl_bytes).hexdigest(),
+        "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    })
+    legacy_item = od.put_file_direct(
+        "Gabarits/FR/Correspondance/Mise en demeure.docx",
+        tpl_bytes,
+        drive_id="sp-dossiers-1",
+    )
+    legacy_id = legacy_item["id"]
+    fake_db.collection("onedrive_miroir").document("template:tpl-legacy:fr").set({
+        "key": "template:tpl-legacy:fr",
+        "entity_type": "template",
+        "entity_id": "tpl-legacy",
+        "lang": "fr",
+        "onedrive_item_id": legacy_id,
+        "sha256": hashlib.sha256(tpl_bytes).hexdigest(),
+    })
+
+    # Seed a v1 cursor (missing topology_version) with a future watermark so an unversioned
+    # sweep would skip the unchanged legacy template.
+    fake_db.collection("onedrive_miroir").document("_curseur_sync").set({
+        "key": "_curseur_sync",
+        "watermarks": {"doc_templates": datetime(2030, 1, 1, tzinfo=timezone.utc)},
+        "orphan_cursor": "",
+    })
+
+    sw = miroir_onedrive.executer_rattrapage_cron()
+    assert sw["errors"] == 0
+    # Versioned cursor reset bootstrapped doc_templates -> uploaded to Bibliothèque AND deleted
+    # the legacy copy from Dossiers.
+    assert legacy_id not in od.items
+    migrated = fake_db.collection("onedrive_miroir").document("template:tpl-legacy:fr").get().to_dict()
+    assert migrated["drive_id"] == "sp-biblio-1"
+    assert migrated["onedrive_item_id"] in od.items
+    assert od.drive_of(migrated["onedrive_item_id"]) == "sp-biblio-1"
+    cur_after = fake_db.collection("onedrive_miroir").document("_curseur_sync").get().to_dict()
+    assert cur_after["topology_version"] == miroir_onedrive.CURSOR_TOPOLOGY_VERSION
+
+    # 2) Deleting a legacy drive_id-less receipt mapping targets Dossiers (not Cabinet).
+    legacy_rcpt = od.put_file_direct(
+        "Comptabilité/Administration/0001_recu.pdf",
+        b"%PDF-1.4\n",
+        drive_id="sp-dossiers-1",
+    )
+    fake_db.collection("onedrive_miroir").document("receipt:admin:tx-old").set({
+        "key": "receipt:admin:tx-old",
+        "entity_type": "receipt",
+        "entity_id": "tx-old",
+        "register": "admin",
+        "onedrive_item_id": legacy_rcpt["id"],
+    })
+    res_del = miroir_onedrive.handle_event({
+        "action": "delete_receipt",
+        "register": "admin",
+        "tx_id": "tx-old",
+    })
+    assert res_del["outcome"] == "deleted"
+    assert legacy_rcpt["id"] not in od.items
