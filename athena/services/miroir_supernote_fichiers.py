@@ -52,6 +52,7 @@ BRIEF_COURRIELS_FOLDER = "Courriels"
 MANUSCRITS_SUBFOLDER = "Notes manuscrites"
 APERCU_FILENAME = "00 - Aperçu.pdf"
 ANALYSE_FILENAME = "00 - Théorie de la cause.pdf"
+NOTE_PDF_RENDER_VERSION = "v2"
 
 DEFAULT_QUIET_WINDOW_MS = 10 * 60 * 1000
 MAX_BRIEFCASE_COURRIELS = 25
@@ -503,7 +504,7 @@ def _apercu_fingerprint(
 
     eff = prescription.get("date_effective")
     payload = {
-        "v": 1,
+        "v": 2,
         "dossier_etag": dossier.get("etag"),
         "prescription": [
             prescription.get("status"),
@@ -623,7 +624,9 @@ def _reconcile_notes_folder(
         if not nid or nid not in note_filenames:
             continue
         target_fname = note_filenames[nid]
-        want_hash = _sha256_text(f"{n.get('etag') or ''}|{target_fname}")
+        want_hash = _sha256_text(
+            f"{NOTE_PDF_RENDER_VERSION}|{n.get('etag') or ''}|{target_fname}"
+        )
         prev_info = state_notes.get(nid) or {}
         if (
             prev_info.get("hash") == want_hash
