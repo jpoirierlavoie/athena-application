@@ -21,6 +21,7 @@ from utils.supernote_pdf import (  # noqa: E402
 def _extract_pdf_text(pdf_bytes: bytes) -> str:
     assert pdf_bytes.startswith(b"%PDF-")
     assert b"Helvetica" not in pdf_bytes
+    assert b"Courier" not in pdf_bytes
     reader = PdfReader(io.BytesIO(pdf_bytes))
     return "\n".join((page.extract_text() or "") for page in reader.pages)
 
@@ -159,3 +160,120 @@ def test_render_courriel_pdf_valid_and_malformed_eml():
     )
     fallback_text = _extract_pdf_text(fallback_pdf)
     assert "Courriel vide" in fallback_text
+
+
+def test_render_note_pdf_full_markdown_tables_lists_links_and_glyph_normalization():
+    note = {
+        "title": "Théorie de la cause",
+        "content": (
+            "# Bloc A — Cadre procédural\n\n"
+            "*Dossier : 2026-014 | Partie représentée : ☐ Demandeur ☑ Défendeur → Stratégie*\n\n"
+            "## Parties et leur qualité\n\n"
+            "| Partie | Rôle | Qualité / intérêt (art. 85 C.p.c.) | Solide ? |\n"
+            "|--------|------|:-----------------------------------:|---------:|\n"
+            "| **Tremblay Inc.** | Demandeur | Propriétaire de l'immeuble | ☐ |\n"
+            "| Construction Nord | Défendeur | Entrepreneur général | ☑ |\n\n"
+            "### Verrous préliminaires\n\n"
+            "- ☐ **Prescription** — délai applicable *(3 ans : art. 2925 C.c.Q.)*\n"
+            "    - Sous-point niveau 2 avec `art. 2892`\n"
+            "        - Sous-point niveau 3 avec ***gras-italique*** et <del>ancien motif</del>\n"
+            "- ☐ Intérêt pour agir\n\n"
+            "#### Étapes ordonnées\n\n"
+            "1. Première étape\n\n"
+            "    Paragraphe de continuation dans l'élément 1.\n\n"
+            "2. Deuxième étape : voir [CanLII](https://www.canlii.org/fr/qc/) et "
+            "*[Voir l'original manuscrit (PDF)](/documents/12345678-abcd-ef01)*\n\n"
+            "> Citation doctrinale sur plusieurs lignes\n"
+            "> avec **emphase** et référence.\n\n"
+            "```text\n"
+            "def exemple():\n"
+            "    return '<tag> & valeur'\n"
+            "```\n"
+        ),
+        "dateless": True,
+        "updated_at": datetime(2026, 12, 28, 14, 0, tzinfo=timezone.utc),
+    }
+
+    pdf_bytes = render_note_pdf(note, file_number="2026-014", category_label="Analyse")
+    text = _extract_pdf_text(pdf_bytes)
+
+    # Headings, table cells, lists, inline text, and code all rendered cleanly
+    assert "Bloc A — Cadre procédural" in text
+    assert "Tremblay Inc." in text
+    assert "Entrepreneur général" in text
+    assert "Prescription" in text
+    assert "art. 2892" in text
+    assert "gras-italique" in text
+    assert "ancien motif" in text
+    assert "Première étape" in text
+    assert "Paragraphe de continuation dans l'élément 1." in text
+    assert "Citation doctrinale sur plusieurs lignes" in text
+    assert "<tag> & valeur" in text
+
+    # Missing NotoSerif symbols normalized cleanly (no raw tofu codepoints)
+    assert "☐" not in text
+    assert "☑" not in text
+    assert "→" not in text
+    assert "[ ] Demandeur [x] Défendeur -> Stratégie" in text
+
+    # Raw Markdown syntax is consumed, not printed literally
+    assert "**Prescription**" not in text
+    assert "**Tremblay Inc.**" not in text
+    assert "### " not in text
+    assert "|--------|" not in text
+    assert "`art. 2892`" not in text
+
+    # External URLs remain readable on e-ink; internal /documents/<uuid> paths are suppressed
+    assert "CanLII" in text
+    assert "https://www.canlii.org/fr/qc/" in text
+    assert "Voir l'original manuscrit (PDF)" in text
+    assert "/documents/12345678-abcd-ef01" not in text
+
+
+def test_render_note_pdf_deep_nesting_and_adversarial_xml_chars():
+    deep_quote = ("> " * 35) + "Citation profondément imbriquée avec **gras** & <angle> *isolé"
+    note = {
+        "title": "Test résilience < & >",
+        "content": (
+            f"{deep_quote}\n\n"
+            "Texte avec astérisque * non fermé, 3 < 5 & 7 > 2, et [lien vide]().\n\n"
+            "| A | B |\n"
+            "|---|---|\n"
+            "| 1 |\n"  # ragged row
+        ),
+        "dateless": True,
+    }
+    pdf_bytes = render_note_pdf(note)
+    text = _extract_pdf_text(pdf_bytes)
+    assert "Citation profondément imbriquée" in text
+    assert "3 < 5 & 7 > 2" in text
+
+
+def test_render_dossier_apercu_pdf_renders_markdown_in_sommaire_and_task_description():
+    dossier = {
+        "file_number": "2026-099",
+        "title": "Dossier Markdown",
+        "status": "actif",
+        "sommaire": "Recours en **vice caché** :\n\n- ☐ Expertise fondation\n- ☑ Mise en demeure",
+        "prescription_notes": "Interrompue par **demande introductive** (art. 2892 C.c.Q.).",
+    }
+    open_tasks = [
+        {
+            "title": "Préparer pièces",
+            "status": "à_faire",
+            "priority": "normale",
+            "description": "Vérifier **Pièce P-4** :\n\n- Photos du drain\n- Rapport d'ingénieur",
+        },
+    ]
+    pdf_bytes = render_dossier_apercu_pdf(dossier, open_tasks=open_tasks)
+    text = _extract_pdf_text(pdf_bytes)
+
+    assert "vice caché" in text
+    assert "[ ] Expertise fondation" in text
+    assert "[x] Mise en demeure" in text
+    assert "Pièce P-4" in text
+    assert "Photos du drain" in text
+    assert "**vice caché**" not in text
+    assert "**Pièce P-4**" not in text
+    assert "☐" not in text
+    assert "☑" not in text

@@ -1608,3 +1608,73 @@ def test_general_notes_pushed_to_document_general_and_ingested_from_note_general
     gen_pdfs_after = sn.list_vfs_names(["Document", "Athéna", "Général"])
     assert len(gen_pdfs_after) == 2
     assert not any("Plan hebdomadaire du cabinet" in f for f in gen_pdfs_after)
+
+
+def test_briefcase_render_version_bump_rerenders_notes_and_apercu_without_reuploading_emails(
+    fake_db, fake_bucket
+):
+    sn = FakeSupernoteClient()
+    d = _create_dossier("2026-070", client_name="Lavoie Ltée", status="actif")
+    n_dos, _ = note_model.create_note({
+        "dossier_id": d["id"],
+        "dossier_file_number": "2026-070",
+        "title": "Note stratégique",
+        "content": "**Point clé** : voir [CanLII](https://www.canlii.org).",
+    })
+    n_gen, _ = note_model.create_note({
+        "dossier_id": "",
+        "title": "Plan cabinet",
+        "content": "- ☐ Priorité 1",
+    })
+    eml_bytes = b"From: client@example.ca\r\nSubject: Suivi\r\n\r\nBonjour.\r\n"
+    doc_eml, errs = document_model.upload_document(
+        dossier_id=d["id"],
+        dossier_file_number="2026-070",
+        file_stream=io.BytesIO(eml_bytes),
+        filename="suivi.eml",
+        file_size=len(eml_bytes),
+        metadata={
+            "display_name": "Suivi",
+            "category": "correspondance",
+            "document_date": "2026-12-15",
+        },
+        user_id="test-owner-uid",
+    )
+    assert not errs and doc_eml is not None
+
+    # Initial sync establishes current remote files and bookkeeping docs.
+    res1 = miroir_supernote.executer_synchro(client=sn)
+    assert res1["errors"] == 0
+    assert res1["briefcase_uploaded"] == 4  # 1 Aperçu + 1 dossier note + 1 email + 1 general note
+
+    # Downgrade stored hashes in Firestore to simulate legacy v1 state (unchanged email hash).
+    brief_dos_ref = fake_db.collection(miroir_supernote.COLLECTION).document(
+        f"{miroir_supernote_fichiers.BRIEF_KEY_PREFIX}{d['id']}"
+    )
+    brief_dos = brief_dos_ref.get().to_dict()
+    dos_note_fname = brief_dos["notes"][n_dos["id"]]["file_name"]
+    brief_dos["apercu_hash"] = "legacy-v1-apercu-hash"
+    brief_dos["notes"][n_dos["id"]]["hash"] = miroir_supernote_fichiers._sha256_text(
+        f"{n_dos['etag']}|{dos_note_fname}"
+    )
+    brief_dos_ref.set(brief_dos)
+
+    brief_gen_ref = fake_db.collection(miroir_supernote.COLLECTION).document(
+        f"{miroir_supernote_fichiers.BRIEF_KEY_PREFIX}{miroir_supernote_fichiers.GENERAL_BRIEF_KEY}"
+    )
+    brief_gen = brief_gen_ref.get().to_dict()
+    gen_note_fname = brief_gen["notes"][n_gen["id"]]["file_name"]
+    brief_gen["notes"][n_gen["id"]]["hash"] = miroir_supernote_fichiers._sha256_text(
+        f"{n_gen['etag']}|{gen_note_fname}"
+    )
+    brief_gen_ref.set(brief_gen)
+
+    # Next sync re-uploads Aperçu + dossier Note + Général Note (3), leaving unchanged email alone!
+    res2 = miroir_supernote.executer_synchro(client=sn)
+    assert res2["errors"] == 0
+    assert res2["briefcase_uploaded"] == 3
+
+    # Following sync idles with zero uploads.
+    res3 = miroir_supernote.executer_synchro(client=sn)
+    assert res3["errors"] == 0
+    assert res3["briefcase_uploaded"] == 0

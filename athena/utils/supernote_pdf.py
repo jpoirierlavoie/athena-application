@@ -13,12 +13,15 @@ PDFs for ``/Document/Athéna/{file_number}/``:
 from __future__ import annotations
 
 import io
+import re
 from datetime import date, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Optional
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
@@ -37,6 +40,7 @@ from reportlab.platypus import (
 
 from tz import to_mtl
 from utils import email_text
+from utils.markdown_docx import MAX_MARKDOWN_CHARS, markdown_to_safe_html
 from utils.pdf_text import DocumentTextError
 
 __all__ = [
@@ -58,9 +62,47 @@ if FONT_BOLD not in pdfmetrics.getRegisteredFontNames():
 registerFontFamily(FONT, normal=FONT, bold=FONT_BOLD, italic=FONT, boldItalic=FONT_BOLD)
 
 _INK = colors.HexColor("#111827")
+_EM_INK = colors.HexColor("#374151")
 _MUTED = colors.HexColor("#4B5563")
 _RULE = colors.HexColor("#D1D5DB")
 _BAND = colors.HexColor("#F3F4F6")
+
+# Glyphs verified present in vendored NotoSerif-Regular.ttf (latin-greek-cyrillic).
+_BULLET_GLYPHS = ("•", "–", "·")
+_HEADING_STYLES = {
+    "h1": "h1",
+    "h2": "h2",
+    "h3": "h3",
+    "h4": "h4",
+    "h5": "h4",
+    "h6": "h4",
+}
+_WS_RE = re.compile(r"[ \t\r\n]+")
+_CODE_BLOCK_MAX_LINES = 35
+_PDF_GLYPH_FALLBACKS = str.maketrans({
+    "☐": "[ ]",
+    "☑": "[x]",
+    "☒": "[x]",
+    "✓": "[x]",
+    "✔": "[x]",
+    "✗": "[ ]",
+    "✘": "[ ]",
+    "▪": "•",
+    "◦": "–",
+    "→": "->",
+    "←": "<-",
+    "↔": "<->",
+    "⇒": "=>",
+})
+
+
+def _normalize_pdf_glyphs(text: str) -> str:
+    """Map symbols absent from vendored NotoSerif onto crisp Latin equivalents."""
+    return str(text or "").translate(_PDF_GLYPH_FALLBACKS)
+
+
+def _esc(text: Any) -> str:
+    return escape(_normalize_pdf_glyphs(str(text or "")), {'"': "&quot;"})
 
 _DOSSIER_STATUS_LABELS = {
     "actif": "Actif",
@@ -142,25 +184,49 @@ def _styles() -> dict[str, ParagraphStyle]:
             textColor=_MUTED,
             spaceAfter=8,
         ),
+        "h1": ParagraphStyle(
+            "SNH1",
+            parent=base["Heading1"],
+            fontName=FONT_BOLD,
+            fontSize=13.5,
+            leading=17,
+            textColor=_INK,
+            spaceBefore=11,
+            spaceAfter=4,
+            keepWithNext=True,
+        ),
         "h2": ParagraphStyle(
             "SNH2",
             parent=base["Heading1"],
             fontName=FONT_BOLD,
             fontSize=12,
-            leading=15,
+            leading=15.5,
             textColor=_INK,
-            spaceBefore=11,
-            spaceAfter=4,
+            spaceBefore=10,
+            spaceAfter=3.5,
+            keepWithNext=True,
         ),
         "h3": ParagraphStyle(
             "SNH3",
             parent=base["Heading1"],
             fontName=FONT_BOLD,
-            fontSize=10.5,
+            fontSize=10.8,
             leading=14,
             textColor=_INK,
-            spaceBefore=7,
-            spaceAfter=3,
+            spaceBefore=7.5,
+            spaceAfter=2.5,
+            keepWithNext=True,
+        ),
+        "h4": ParagraphStyle(
+            "SNH4",
+            parent=base["Heading1"],
+            fontName=FONT_BOLD,
+            fontSize=10,
+            leading=13.5,
+            textColor=_INK,
+            spaceBefore=6,
+            spaceAfter=2,
+            keepWithNext=True,
         ),
         "body": ParagraphStyle(
             "SNBody",
@@ -169,6 +235,16 @@ def _styles() -> dict[str, ParagraphStyle]:
             fontSize=10,
             leading=14,
             textColor=_INK,
+            spaceAfter=4,
+        ),
+        "quote": ParagraphStyle(
+            "SNQuote",
+            parent=base["Normal"],
+            fontName=FONT,
+            fontSize=9.8,
+            leading=13.8,
+            leftIndent=14,
+            textColor=_EM_INK,
             spaceAfter=4,
         ),
         "muted": ParagraphStyle(
@@ -209,6 +285,25 @@ def _styles() -> dict[str, ParagraphStyle]:
             fontSize=8.5,
             leading=11.5,
             textColor=_INK,
+            alignment=TA_LEFT,
+        ),
+        "cell_center": ParagraphStyle(
+            "SNCellCenter",
+            parent=base["Normal"],
+            fontName=FONT,
+            fontSize=8.5,
+            leading=11.5,
+            textColor=_INK,
+            alignment=TA_CENTER,
+        ),
+        "cell_right": ParagraphStyle(
+            "SNCellRight",
+            parent=base["Normal"],
+            fontName=FONT,
+            fontSize=8.5,
+            leading=11.5,
+            textColor=_INK,
+            alignment=TA_RIGHT,
         ),
         "cell_bold": ParagraphStyle(
             "SNCellBold",
@@ -217,6 +312,25 @@ def _styles() -> dict[str, ParagraphStyle]:
             fontSize=8.5,
             leading=11.5,
             textColor=_INK,
+            alignment=TA_LEFT,
+        ),
+        "cell_bold_center": ParagraphStyle(
+            "SNCellBoldCenter",
+            parent=base["Normal"],
+            fontName=FONT_BOLD,
+            fontSize=8.5,
+            leading=11.5,
+            textColor=_INK,
+            alignment=TA_CENTER,
+        ),
+        "cell_bold_right": ParagraphStyle(
+            "SNCellBoldRight",
+            parent=base["Normal"],
+            fontName=FONT_BOLD,
+            fontSize=8.5,
+            leading=11.5,
+            textColor=_INK,
+            alignment=TA_RIGHT,
         ),
     }
 
@@ -241,8 +355,8 @@ def _fmt_instant_mtl(val: Any) -> str:
 
 
 def _esc_multiline(text: str) -> str:
-    cleaned = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
-    return escape(cleaned).replace("\n", "<br/>")
+    cleaned = _normalize_pdf_glyphs(str(text or "")).replace("\r\n", "\n").replace("\r", "\n")
+    return escape(cleaned, {'"': "&quot;"}).replace("\n", "<br/>")
 
 
 def _build_pdf(
@@ -313,7 +427,7 @@ def render_dossier_apercu_pdf(
     title = str(dossier.get("title") or "").strip()
     header_text = f"{fn} — {title}" if (fn and title) else (fn or title or "Dossier")
 
-    elements: list[Any] = [Paragraph(escape(header_text), st["title"])]
+    elements: list[Any] = [Paragraph(_esc(header_text), st["title"])]
 
     meta_bits: list[str] = []
     status_lbl = _DOSSIER_STATUS_LABELS.get(str(dossier.get("status") or ""), "")
@@ -334,7 +448,7 @@ def render_dossier_apercu_pdf(
     if generated_at is not None:
         meta_bits.append(f"Mis à jour : {_fmt_instant_mtl(generated_at)}")
     if meta_bits:
-        elements.append(Paragraph(escape(" | ".join(meta_bits)), st["subtitle"]))
+        elements.append(Paragraph(_esc(" | ".join(meta_bits)), st["subtitle"]))
     elements.append(HRFlowable(width="100%", thickness=0.6, color=_RULE))
     elements.append(Spacer(1, 4))
 
@@ -369,15 +483,15 @@ def render_dossier_apercu_pdf(
         p_line += f" — Point de départ : {p_start}"
     if p_prise:
         p_line += f" — Prise d'action : {p_prise}"
-    elements.append(Paragraph(escape(p_line), st["body"]))
+    elements.append(Paragraph(_esc(p_line), st["body"]))
     if p_notes:
-        elements.append(Paragraph(_esc_multiline(p_notes), st["muted"]))
+        elements.extend(_markdown_to_flowables(p_notes, st))
 
     # Sommaire
     sommaire = str(dossier.get("sommaire") or "").strip()
     if sommaire:
         elements.append(Paragraph("Sommaire du dossier", st["h2"]))
-        elements.append(Paragraph(_esc_multiline(sommaire), st["body"]))
+        elements.extend(_markdown_to_flowables(sommaire, st))
 
     # Upcoming hearings
     hearings = list(upcoming_hearings or [])
@@ -463,13 +577,16 @@ def render_dossier_apercu_pdf(
             t_prio = _TASK_PRIORITY_LABELS.get(str(t.get("priority") or ""), "")
             t_stat = _TASK_STATUS_LABELS.get(str(t.get("status") or ""), "")
             badges = [b for b in (t_stat, f"Priorité {t_prio.lower()}" if t.get("priority") == "haute" else "", f"Échéance : {t_due}" if t_due else "") if b]
-            block = [Paragraph(f"• <b>{escape(ttitle)}</b>", st["bullet"])]
+            block = [Paragraph(f"• <b>{_esc(ttitle)}</b>", st["bullet"])]
             if badges:
-                block.append(Paragraph(escape(" · ".join(badges)), st["muted"]))
+                block.append(Paragraph(_esc(" · ".join(badges)), st["muted"]))
             desc = str(t.get("description") or "").strip()
             if desc:
-                block.append(Paragraph(_esc_multiline(desc), st["body"]))
-            elements.append(KeepTogether(block))
+                block.extend(_markdown_to_flowables(desc, st, base_left_indent=12))
+            if len(desc) < 600:
+                elements.append(KeepTogether(block))
+            else:
+                elements.extend(block)
 
     return _build_pdf(
         elements,
@@ -478,72 +595,404 @@ def render_dossier_apercu_pdf(
     )
 
 
-def _markdown_to_flowables(text: str, st: dict[str, ParagraphStyle]) -> list[Any]:
-    """Linear, XML-safe Markdown-to-Platypus conversion for e-ink reading."""
-    flowables: list[Any] = []
-    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    in_code = False
-    code_buf: list[str] = []
-    para_buf: list[str] = []
+class _PdfCell:
+    __slots__ = ("header", "align", "runs", "plain")
 
-    def _flush_para() -> None:
-        if not para_buf:
-            return
-        body = "<br/>".join(escape(line) for line in para_buf)
-        flowables.append(Paragraph(body, st["body"]))
-        para_buf.clear()
+    def __init__(self, header: bool, align: Optional[str]) -> None:
+        self.header = header
+        self.align = align if align in ("left", "center", "right") else None
+        self.runs: list[str] = []
+        self.plain: list[str] = []
 
-    def _flush_code() -> None:
-        if not code_buf:
-            return
-        body = "<br/>".join(escape(line) for line in code_buf)
-        flowables.append(Paragraph(body, st["code"]))
-        code_buf.clear()
 
-    for raw in lines:
-        stripped = raw.strip()
-        if stripped.startswith("```"):
-            _flush_para()
-            if in_code:
-                _flush_code()
-                in_code = False
+class _HtmlToPlatypus(HTMLParser):
+    """Linear, balanced-XML HTML-to-Platypus walker over bleach-sanitized Markdown."""
+
+    def __init__(
+        self,
+        st: dict[str, ParagraphStyle],
+        *,
+        base_left_indent: float = 0.0,
+    ) -> None:
+        super().__init__(convert_charrefs=True)
+        self.st = st
+        self.base_left_indent = base_left_indent
+        self._derived_styles: dict[tuple[str, float, float], ParagraphStyle] = {}
+
+        self.flowables: list[Any] = []
+        self.runs: list[str] = []
+        self.para_open = False
+        self.heading: Optional[str] = None
+
+        self.bold = 0
+        self.italic = 0
+        self.strike = 0
+        self.code = 0
+        self.link_stack: list[tuple[str, list[str]]] = []
+
+        self.list_stack: list[dict[str, Any]] = []
+        self.li_pending_glyph = False
+        self.quote_depth = 0
+
+        self.in_pre = False
+        self.pre_chunks: list[str] = []
+
+        self.table_rows: Optional[list[list[_PdfCell]]] = None
+        self.current_row: Optional[list[_PdfCell]] = None
+        self.current_cell: Optional[_PdfCell] = None
+
+    def _get_style(
+        self,
+        base_key: str,
+        *,
+        left_indent: float,
+        first_line_indent: float = 0.0,
+    ) -> ParagraphStyle:
+        base = self.st[base_key]
+        if (
+            left_indent == base.leftIndent
+            and first_line_indent == base.firstLineIndent
+        ):
+            return base
+        cache_key = (base_key, left_indent, first_line_indent)
+        cached = self._derived_styles.get(cache_key)
+        if cached is None:
+            cached = ParagraphStyle(
+                f"{base.name}_{int(left_indent)}_{int(first_line_indent)}",
+                parent=base,
+                leftIndent=left_indent,
+                firstLineIndent=first_line_indent,
+            )
+            self._derived_styles[cache_key] = cached
+        return cached
+
+    def _cell_style(self, cell: _PdfCell) -> ParagraphStyle:
+        prefix = "cell_bold" if cell.header else "cell"
+        if cell.align == "center":
+            return self.st[f"{prefix}_center"]
+        if cell.align == "right":
+            return self.st[f"{prefix}_right"]
+        return self.st[prefix]
+
+    def _wrap_inline(self, text: str) -> str:
+        """Wrap one escaped fragment in balanced ReportLab tags (never unbalanced)."""
+        frag = escape(text, {'"': "&quot;"})
+        if self.code > 0 and not self.in_pre:
+            frag = f'<font backColor="#F3F4F6" size="9.2">{frag}</font>'
+        if self.strike > 0:
+            frag = f"<strike>{frag}</strike>"
+        if self.link_stack:
+            frag = f"<u>{frag}</u>"
+        if self.italic > 0:
+            if self.bold == 0 and self.heading is None:
+                frag = f'<i><font color="#374151">{frag}</font></i>'
             else:
-                in_code = True
-            continue
-        if in_code:
-            code_buf.append(raw)
-            continue
-        if not stripped:
-            _flush_para()
-            continue
-        if stripped in ("---", "***", "___"):
-            _flush_para()
-            flowables.append(Spacer(1, 3))
-            flowables.append(HRFlowable(width="100%", thickness=0.5, color=_RULE))
-            flowables.append(Spacer(1, 5))
-            continue
-        if stripped.startswith("#"):
-            hashes = len(stripped) - len(stripped.lstrip("#"))
-            rest = stripped[hashes:].strip()
-            if 1 <= hashes <= 6 and rest:
-                _flush_para()
-                style_key = "h2" if hashes <= 2 else "h3"
-                flowables.append(Paragraph(escape(rest), st[style_key]))
-                continue
-        if stripped.startswith(("- ", "* ", "• ")):
-            _flush_para()
-            item_text = stripped[2:].strip()
-            flowables.append(Paragraph(f"• {escape(item_text)}", st["bullet"]))
-            continue
-        if stripped.startswith("> "):
-            _flush_para()
-            flowables.append(Paragraph(escape(stripped[2:].strip()), st["muted"]))
-            continue
-        para_buf.append(raw.rstrip())
+                frag = f"<i>{frag}</i>"
+        if self.bold > 0:
+            frag = f"<b>{frag}</b>"
+        return frag
 
-    _flush_para()
-    _flush_code()
-    return flowables
+    def _append_raw_run(self, xml_fragment: str, *, plain: str = "") -> None:
+        if self.current_cell is not None:
+            self.current_cell.runs.append(xml_fragment)
+            if plain:
+                self.current_cell.plain.append(plain)
+        else:
+            self.para_open = True
+            self.runs.append(xml_fragment)
+
+    def _emit_text(self, text: str) -> None:
+        if not text:
+            return
+        if self.link_stack:
+            self.link_stack[-1][1].append(text)
+        self._append_raw_run(self._wrap_inline(text), plain=text)
+
+    def _emit_break(self) -> None:
+        if self.current_cell is not None:
+            self.current_cell.runs.append("<br/>")
+            self.current_cell.plain.append("\n")
+        elif self.para_open or self.runs:
+            self.runs.append("<br/>")
+
+    def _flush_para(self) -> None:
+        if self.current_cell is not None:
+            return
+        if not self.runs:
+            self.para_open = False
+            return
+
+        q_level = min(self.quote_depth, 4)
+        runs = self.runs
+        if self.heading is not None:
+            style_key = _HEADING_STYLES.get(self.heading, "h4")
+            left = self.base_left_indent + 12 * q_level
+            style = self._get_style(style_key, left_indent=left, first_line_indent=0.0)
+        elif self.list_stack:
+            list_level = min(len(self.list_stack), 6)
+            left = self.base_left_indent + 14 * list_level + 12 * q_level
+            base_key = "quote" if q_level > 0 else "bullet"
+            if self.li_pending_glyph:
+                frame = self.list_stack[-1]
+                if frame["type"] == "ol":
+                    frame["counter"] += 1
+                    prefix = f"<b>{frame['counter']}.</b> "
+                else:
+                    glyph = _BULLET_GLYPHS[(list_level - 1) % len(_BULLET_GLYPHS)]
+                    prefix = f"{glyph} "
+                runs = [prefix] + runs
+                first_line = -10.0
+                self.li_pending_glyph = False
+            else:
+                first_line = 0.0
+            style = self._get_style(base_key, left_indent=left, first_line_indent=first_line)
+        else:
+            left = self.base_left_indent + 14 * q_level
+            base_key = "quote" if q_level > 0 else "body"
+            style = self._get_style(base_key, left_indent=left, first_line_indent=0.0)
+
+        self.flowables.append(Paragraph("".join(runs), style))
+        self.runs = []
+        self.para_open = False
+
+    def _flush_pre(self) -> None:
+        raw = "".join(self.pre_chunks)
+        self.pre_chunks = []
+        self.in_pre = False
+        lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
+            return
+        escaped_lines: list[str] = []
+        for line in lines:
+            expanded = line.expandtabs(4)
+            n_lead = len(expanded) - len(expanded.lstrip(" "))
+            rest = escape(expanded[n_lead:], {'"': "&quot;"}).replace("  ", " &nbsp;")
+            escaped_lines.append(("&nbsp;" * n_lead) + rest if (n_lead or rest) else "&nbsp;")
+        code_style = self._get_style(
+            "code",
+            left_indent=self.base_left_indent + 10.0,
+            first_line_indent=0.0,
+        )
+        for i in range(0, len(escaped_lines), _CODE_BLOCK_MAX_LINES):
+            chunk = escaped_lines[i : i + _CODE_BLOCK_MAX_LINES]
+            self.flowables.append(Paragraph("<br/>".join(chunk), code_style))
+
+    def _flush_table(self) -> None:
+        rows = [r for r in (self.table_rows or []) if r]
+        self.table_rows = None
+        if not rows:
+            return
+        ncols = max(len(r) for r in rows)
+        for r in rows:
+            while len(r) < ncols:
+                r.append(_PdfCell(header=False, align=None))
+
+        avail_w = max((LETTER[0] - 32 * mm) - self.base_left_indent, 120.0)
+        weights: list[float] = []
+        for col_idx in range(ncols):
+            max_line = 0
+            for r in rows:
+                plain_txt = "".join(r[col_idx].plain)
+                for line in plain_txt.split("\n"):
+                    max_line = max(max_line, len(line.strip()))
+            weights.append(float(min(max(max_line, 8), 45)))
+        total_w = sum(weights) or float(ncols)
+        min_col = avail_w / max(ncols * 2.2, 2.0)
+        raw_widths = [max(avail_w * (w / total_w), min_col) for w in weights]
+        scale = avail_w / sum(raw_widths)
+        col_widths = [w * scale for w in raw_widths]
+
+        has_header = any(c.header for c in rows[0])
+        platypus_rows = [
+            [Paragraph("".join(c.runs) or "&nbsp;", self._cell_style(c)) for c in r]
+            for r in rows
+        ]
+        # FONTNAME is mandatory on every TableStyle so ReportLab never injects Helvetica.
+        style_cmds: list[tuple[Any, ...]] = [
+            ("FONTNAME", (0, 0), (-1, -1), FONT),
+            ("GRID", (0, 0), (-1, -1), 0.35, _RULE),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ]
+        if has_header:
+            style_cmds.extend([
+                ("BACKGROUND", (0, 0), (-1, 0), _BAND),
+                ("LINEBELOW", (0, 0), (-1, 0), 0.7, _INK),
+            ])
+        tbl = Table(
+            platypus_rows,
+            colWidths=col_widths,
+            repeatRows=1 if has_header else 0,
+            hAlign="LEFT",
+        )
+        tbl.setStyle(TableStyle(style_cmds))
+        self.flowables.append(Spacer(1, 3))
+        self.flowables.append(tbl)
+        self.flowables.append(Spacer(1, 5))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        attrs_d = dict(attrs)
+        if tag in _HEADING_STYLES:
+            self._flush_para()
+            self.heading = tag
+        elif tag == "p":
+            if self.current_cell is not None:
+                if self.current_cell.runs and self.current_cell.runs[-1] != "<br/>":
+                    self._emit_break()
+            else:
+                self._flush_para()
+                self.para_open = True
+        elif tag == "br":
+            self._emit_break()
+        elif tag == "hr":
+            self._flush_para()
+            self.flowables.append(Spacer(1, 3))
+            self.flowables.append(HRFlowable(width="100%", thickness=0.5, color=_RULE))
+            self.flowables.append(Spacer(1, 5))
+        elif tag == "strong":
+            self.bold += 1
+        elif tag == "em":
+            self.italic += 1
+        elif tag == "del":
+            self.strike += 1
+        elif tag == "code":
+            if not self.in_pre:
+                self.code += 1
+        elif tag == "pre":
+            self._flush_para()
+            self.in_pre = True
+            self.pre_chunks = []
+        elif tag in ("ul", "ol"):
+            self._flush_para()
+            self.list_stack.append({"type": tag, "counter": 0})
+        elif tag == "li":
+            self._flush_para()
+            self.li_pending_glyph = True
+            if self.current_cell is None:
+                self.para_open = True
+        elif tag == "blockquote":
+            self._flush_para()
+            self.quote_depth += 1
+        elif tag == "a":
+            href = str(attrs_d.get("href") or "").strip()
+            self.link_stack.append((href, []))
+        elif tag == "table":
+            self._flush_para()
+            if self.table_rows is None:
+                self.table_rows = []
+        elif tag == "tr":
+            self.current_row = []
+        elif tag in ("th", "td"):
+            align = str(attrs_d.get("align") or "").strip().lower() or None
+            self.current_cell = _PdfCell(header=(tag == "th"), align=align)
+
+    def handle_startendtag(
+        self, tag: str, attrs: list[tuple[str, Optional[str]]]
+    ) -> None:
+        if tag in ("br", "hr"):
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _HEADING_STYLES:
+            self._flush_para()
+            self.heading = None
+        elif tag == "p":
+            self._flush_para()
+        elif tag == "strong":
+            self.bold = max(self.bold - 1, 0)
+        elif tag == "em":
+            self.italic = max(self.italic - 1, 0)
+        elif tag == "del":
+            self.strike = max(self.strike - 1, 0)
+        elif tag == "code":
+            if not self.in_pre:
+                self.code = max(self.code - 1, 0)
+        elif tag == "pre":
+            self._flush_pre()
+        elif tag in ("ul", "ol"):
+            self._flush_para()
+            if self.list_stack:
+                self.list_stack.pop()
+        elif tag == "li":
+            self._flush_para()
+            self.li_pending_glyph = False
+        elif tag == "blockquote":
+            self._flush_para()
+            self.quote_depth = max(self.quote_depth - 1, 0)
+        elif tag == "a":
+            if self.link_stack:
+                href, parts = self.link_stack.pop()
+                label = "".join(parts).strip()
+                if (
+                    href.startswith(("http://", "https://"))
+                    and href.rstrip("/") != label.rstrip("/")
+                ):
+                    esc_href = escape(href, {'"': "&quot;"})
+                    self._append_raw_run(
+                        f'<font color="#4B5563" size="8.5"> ({esc_href})</font>',
+                        plain=f" ({href})",
+                    )
+                elif href.startswith("mailto:"):
+                    addr = href[7:].strip()
+                    if addr and addr != label:
+                        esc_addr = escape(addr, {'"': "&quot;"})
+                        self._append_raw_run(
+                            f'<font color="#4B5563" size="8.5"> ({esc_addr})</font>',
+                            plain=f" ({addr})",
+                        )
+        elif tag in ("th", "td"):
+            if self.current_row is not None and self.current_cell is not None:
+                self.current_row.append(self.current_cell)
+            self.current_cell = None
+        elif tag == "tr":
+            if self.table_rows is not None and self.current_row is not None:
+                self.table_rows.append(self.current_row)
+            self.current_row = None
+        elif tag == "table":
+            self._flush_table()
+
+    def handle_data(self, data: str) -> None:
+        if self.in_pre:
+            self.pre_chunks.append(data)
+            return
+        collapsed = _WS_RE.sub(" ", data)
+        if collapsed == " ":
+            if self.current_cell is not None:
+                if not self.current_cell.runs:
+                    return
+            elif not self.runs:
+                return
+        self._emit_text(collapsed)
+
+    def finish(self) -> list[Any]:
+        if self.in_pre:
+            self._flush_pre()
+        self._flush_para()
+        if self.table_rows is not None:
+            self._flush_table()
+        return self.flowables
+
+
+def _markdown_to_flowables(
+    text: str,
+    st: dict[str, ParagraphStyle],
+    *,
+    base_left_indent: float = 0.0,
+) -> list[Any]:
+    """Convert Markdown via Athena's single safe-HTML pipeline to Platypus flowables."""
+    cleaned = _normalize_pdf_glyphs(str(text or ""))[:MAX_MARKDOWN_CHARS]
+    if not cleaned.strip():
+        return []
+    safe_html = markdown_to_safe_html(cleaned)
+    walker = _HtmlToPlatypus(st, base_left_indent=base_left_indent)
+    walker.feed(safe_html)
+    walker.close()
+    return walker.finish()
 
 
 def render_note_pdf(
@@ -555,7 +1004,7 @@ def render_note_pdf(
     """Render an Athena Note (including *Théorie de la cause*) as a ``Noto Serif`` PDF."""
     st = _styles()
     title = str(note.get("title") or "").strip() or "Note"
-    elements: list[Any] = [Paragraph(escape(title), st["title"])]
+    elements: list[Any] = [Paragraph(_esc(title), st["title"])]
 
     meta: list[str] = []
     if file_number:
@@ -567,7 +1016,7 @@ def render_note_pdf(
     if note.get("updated_at"):
         meta.append(f"Modifiée : {_fmt_instant_mtl(note['updated_at'])}")
     if meta:
-        elements.append(Paragraph(escape(" | ".join(meta)), st["subtitle"]))
+        elements.append(Paragraph(_esc(" | ".join(meta)), st["subtitle"]))
     elements.append(HRFlowable(width="100%", thickness=0.6, color=_RULE))
     elements.append(Spacer(1, 6))
 
@@ -603,7 +1052,7 @@ def render_courriel_pdf(
         or str(display_name or "").strip()
         or "Courriel"
     )
-    elements: list[Any] = [Paragraph(escape(subject), st["title"])]
+    elements: list[Any] = [Paragraph(_esc(subject), st["title"])]
 
     header_lines: list[tuple[str, str]] = []
     if headers.get("from"):
@@ -623,7 +1072,7 @@ def render_courriel_pdf(
 
     for lbl, val in header_lines:
         elements.append(
-            Paragraph(f"<b>{escape(lbl)} :</b> {escape(val)}", st["muted"])
+            Paragraph(f"<b>{_esc(lbl)} :</b> {_esc(val)}", st["muted"])
         )
 
     elements.append(Spacer(1, 4))
