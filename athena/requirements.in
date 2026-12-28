@@ -39,8 +39,8 @@ requests==2.34.2
 # request-header cap could hold the GIL for 0.7-1 s. Since 1.45.1 the parse
 # is linear and a value over 8192 characters is dropped with one fixed-text
 # WARNING (the traceparent is still honoured); 1.45.2 also ignores a
-# `traceparent` over 512 characters, with a WARNING too, and its sdk is the
-# patch paired with contrib 0.66b2.
+# `traceparent` over 512 characters, with a WARNING too (1.45.2 was paired
+# with contrib 0.66b2; the active pair is 1.46.2 / 0.67b2).
 # Since 1.45.0, span attributes keep mappings and nested sequences, which
 # 1.44.0 dropped, bytes, which it decoded to str, and any other type as its
 # str(), which it dropped. utils/tracing_setup.py now scrubs inside all of
@@ -57,7 +57,8 @@ opentelemetry-sdk==1.46.2
 # retryable code: traces would stop while the app kept serving. grpcio is
 # already required by ten other packages (Firestore, Logging, Secret Manager,
 # Cloud Tasks…), so this adds no native weight.
-# 1.45.2 brings one new transitive, opentelemetry-exporter-otlp-common 0.66b2:
+# Since 1.45.2, the OTLP exporter pulls one transitive,
+# opentelemetry-exporter-otlp-common (0.67b2 with the active 1.46.2 pair):
 # the exporter's self-metrics module moved there from -proto-common. Pure
 # Python, Apache-2.0, requiring only opentelemetry-sdk; a no-op unless
 # OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED is "true" (any case, blanks
@@ -372,7 +373,7 @@ pyasn1==0.6.5
 # the dominant CPU cost on a crafted file. utils/pdf_text.py drops that one
 # message with a filter on the pypdf._cmap logger itself (one on the parent
 # "pypdf" logger would not apply: logger filters are not inherited). Checked
-# at 7.2.0: same logger, same prefix. Re-check its prefix at every pypdf
+# at 7.4.2: same logger, same prefix. Re-check its prefix at every pypdf
 # bump; tests/test_pdf_text.py fails if pypdf stops logging the notice under
 # that logger and prefix.
 pypdf==7.4.2
