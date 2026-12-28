@@ -40,12 +40,16 @@ from reportlab.platypus import (
 
 from tz import to_mtl
 from utils import email_text
+from utils.format_fr import format_cents_fr
 from utils.markdown_docx import MAX_MARKDOWN_CHARS, markdown_to_safe_html
 from utils.pdf_text import DocumentTextError
 
 __all__ = [
     "FONT",
     "FONT_BOLD",
+    "render_cabinet_repertoire_dossiers_pdf",
+    "render_cabinet_tableau_bord_pdf",
+    "render_cabinet_wip_ar_pdf",
     "render_courriel_pdf",
     "render_dossier_apercu_pdf",
     "render_note_pdf",
@@ -1109,4 +1113,361 @@ def render_courriel_pdf(
         elements,
         doc_title=subject,
         footer_left=f"Athéna · {file_number}" if file_number else "Athéna",
+    )
+
+
+def _report_table(
+    rows: list[list[Any]],
+    col_widths: list[float],
+) -> Table:
+    """Standard high-contrast e-ink report table (mandatory NotoSerif FONTNAME)."""
+    tbl = Table(rows, colWidths=col_widths, repeatRows=1, hAlign="LEFT")
+    tbl.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (-1, -1), FONT),
+        ("BACKGROUND", (0, 0), (-1, 0), _BAND),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.7, _INK),
+        ("LINEBELOW", (0, 1), (-1, -1), 0.3, _RULE),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    return tbl
+
+
+def _fmt_hours_fr(hours: Any) -> str:
+    try:
+        val = float(hours or 0.0)
+    except (TypeError, ValueError):
+        val = 0.0
+    return f"{val:.1f} h".replace(".", ",")
+
+
+def render_cabinet_tableau_bord_pdf(
+    *,
+    upcoming_hearings: list[dict[str, Any]],
+    urgent_tasks: list[dict[str, Any]],
+    urgent_steps: list[dict[str, Any]],
+    prescription_alerts: list[dict[str, Any]],
+    generated_at: Optional[datetime] = None,
+) -> bytes:
+    """Render ``01 - Tableau de bord et échéances.pdf`` for firm-wide review."""
+    st = _styles()
+    usable_w = LETTER[0] - 32 * mm
+    elements: list[Any] = [
+        Paragraph("Tableau de bord et échéances du cabinet", st["title"])
+    ]
+    sub_parts = [
+        f"{len(prescription_alerts)} alerte(s) prescription",
+        f"{len(upcoming_hearings)} audience(s) / rencontre(s)",
+        f"{len(urgent_steps)} étape(s) protocole",
+        f"{len(urgent_tasks)} tâche(s) urgente(s)",
+    ]
+    if generated_at is not None:
+        sub_parts.append(f"Mis à jour : {_fmt_instant_mtl(generated_at)}")
+    elements.append(Paragraph(_esc(" | ".join(sub_parts)), st["subtitle"]))
+    elements.append(HRFlowable(width="100%", thickness=0.6, color=_RULE))
+    elements.append(Spacer(1, 4))
+
+    # 1. Alertes de prescription
+    elements.append(Paragraph("Alertes de prescription", st["h2"]))
+    if not prescription_alerts:
+        elements.append(Paragraph("Aucune alerte de prescription dans les 90 prochains jours.", st["muted"]))
+    else:
+        rows = [[
+            Paragraph("<b>Dossier</b>", st["cell_bold"]),
+            Paragraph("<b>Intitulé</b>", st["cell_bold"]),
+            Paragraph("<b>Statut</b>", st["cell_bold"]),
+            Paragraph("<b>Échéance</b>", st["cell_bold"]),
+            Paragraph("<b>Jours</b>", st["cell_bold_right"]),
+        ]]
+        for p in prescription_alerts:
+            status_lbl = _PRESCRIPTION_STATUS_LABELS.get(
+                str(p.get("status") or ""), str(p.get("status") or "À vérifier")
+            )
+            days_val = p.get("days_remaining")
+            days_lbl = "—" if days_val is None else str(days_val)
+            rows.append([
+                Paragraph(_esc(p.get("file_number") or "—"), st["cell_bold"]),
+                Paragraph(_esc(p.get("title") or "—"), st["cell"]),
+                Paragraph(_esc(status_lbl), st["cell"]),
+                Paragraph(_esc(_fmt_date(p.get("date_effective")) or "—"), st["cell"]),
+                Paragraph(_esc(days_lbl), st["cell_right"]),
+            ])
+        elements.append(_report_table(
+            rows,
+            [usable_w * 0.14, usable_w * 0.42, usable_w * 0.20, usable_w * 0.15, usable_w * 0.09],
+        ))
+
+    # 2. Audiences et rencontres (60 jours)
+    elements.append(Paragraph("Audiences et rencontres à venir (60 jours)", st["h2"]))
+    if not upcoming_hearings:
+        elements.append(Paragraph("Aucune audience ni rencontre prévue au cours des 60 prochains jours.", st["muted"]))
+    else:
+        rows = [[
+            Paragraph("<b>Date et heure</b>", st["cell_bold"]),
+            Paragraph("<b>Dossier</b>", st["cell_bold"]),
+            Paragraph("<b>Événement</b>", st["cell_bold"]),
+            Paragraph("<b>Lieu / Modalité</b>", st["cell_bold"]),
+        ]]
+        for h in upcoming_hearings:
+            when = _fmt_instant_mtl(h.get("start_datetime"))
+            fn = str(h.get("dossier_file_number") or "").strip() or "Général"
+            htype = _HEARING_TYPE_LABELS.get(str(h.get("hearing_type") or ""), "")
+            htitle = str(h.get("title") or "").strip() or htype or "Événement"
+            loc_parts = [
+                str(h.get("modalite") or "").strip(),
+                str(h.get("location") or "").strip(),
+            ]
+            loc = " · ".join(p for p in loc_parts if p) or "—"
+            rows.append([
+                Paragraph(_esc(when), st["cell"]),
+                Paragraph(_esc(fn), st["cell_bold"]),
+                Paragraph(_esc(htitle), st["cell"]),
+                Paragraph(_esc(loc), st["cell"]),
+            ])
+        elements.append(_report_table(
+            rows,
+            [usable_w * 0.20, usable_w * 0.15, usable_w * 0.40, usable_w * 0.25],
+        ))
+
+    # 3. Échéances du protocole (21 jours et en retard)
+    elements.append(Paragraph("Échéances de protocole (21 jours et en retard)", st["h2"]))
+    if not urgent_steps:
+        elements.append(Paragraph("Aucune étape de protocole urgente.", st["muted"]))
+    else:
+        rows = [[
+            Paragraph("<b>Échéance</b>", st["cell_bold"]),
+            Paragraph("<b>Dossier</b>", st["cell_bold"]),
+            Paragraph("<b>Étape</b>", st["cell_bold"]),
+            Paragraph("<b>Statut</b>", st["cell_bold"]),
+        ]]
+        for s in urgent_steps:
+            due = _fmt_date(s.get("deadline_date")) or "—"
+            if s.get("overdue"):
+                due = f"{due} (retard)"
+            cpc = str(s.get("cpc_reference") or "").strip()
+            stitle = str(s.get("title") or "").strip()
+            label = f"{stitle} ({cpc})" if cpc else stitle
+            stat_lbl = _STEP_STATUS_LABELS.get(str(s.get("status") or ""), str(s.get("status") or ""))
+            rows.append([
+                Paragraph(_esc(due), st["cell"]),
+                Paragraph(_esc(s.get("dossier_file_number") or "—"), st["cell_bold"]),
+                Paragraph(_esc(label), st["cell"]),
+                Paragraph(_esc(stat_lbl), st["cell"]),
+            ])
+        elements.append(_report_table(
+            rows,
+            [usable_w * 0.20, usable_w * 0.14, usable_w * 0.50, usable_w * 0.16],
+        ))
+
+    # 4. Tâches urgentes ou en retard (14 jours)
+    elements.append(Paragraph("Tâches urgentes ou en retard (14 jours)", st["h2"]))
+    if not urgent_tasks:
+        elements.append(Paragraph("Aucune tâche urgente ni en retard.", st["muted"]))
+    else:
+        rows = [[
+            Paragraph("<b>Échéance</b>", st["cell_bold"]),
+            Paragraph("<b>Dossier</b>", st["cell_bold"]),
+            Paragraph("<b>Tâche</b>", st["cell_bold"]),
+            Paragraph("<b>Priorité</b>", st["cell_bold"]),
+        ]]
+        for t in urgent_tasks:
+            due = _fmt_date(t.get("due_date")) or "—"
+            if t.get("overdue"):
+                due = f"{due} (retard)"
+            fn = str(t.get("dossier_number") or "").strip() or "Général"
+            prio = _TASK_PRIORITY_LABELS.get(str(t.get("priority") or ""), "Normale")
+            rows.append([
+                Paragraph(_esc(due), st["cell"]),
+                Paragraph(_esc(fn), st["cell_bold"]),
+                Paragraph(_esc(t.get("title") or "Tâche"), st["cell"]),
+                Paragraph(_esc(prio), st["cell"]),
+            ])
+        elements.append(_report_table(
+            rows,
+            [usable_w * 0.20, usable_w * 0.15, usable_w * 0.52, usable_w * 0.13],
+        ))
+
+    return _build_pdf(
+        elements,
+        doc_title="Tableau de bord et échéances du cabinet",
+        footer_left="Athéna · Cabinet",
+    )
+
+
+def render_cabinet_repertoire_dossiers_pdf(
+    *,
+    dossier_rows: list[dict[str, Any]],
+    generated_at: Optional[datetime] = None,
+) -> bytes:
+    """Render ``02 - Répertoire des dossiers actifs.pdf``."""
+    st = _styles()
+    usable_w = LETTER[0] - 32 * mm
+    elements: list[Any] = [Paragraph("Répertoire des dossiers actifs", st["title"])]
+    sub_parts = [f"{len(dossier_rows)} dossier(s) actif(s) ou en attente"]
+    if generated_at is not None:
+        sub_parts.append(f"Mis à jour : {_fmt_instant_mtl(generated_at)}")
+    elements.append(Paragraph(_esc(" | ".join(sub_parts)), st["subtitle"]))
+    elements.append(HRFlowable(width="100%", thickness=0.6, color=_RULE))
+    elements.append(Spacer(1, 6))
+
+    if not dossier_rows:
+        elements.append(Paragraph("Aucun dossier actif ou en attente.", st["muted"]))
+    else:
+        rows = [[
+            Paragraph("<b>Dossier</b>", st["cell_bold"]),
+            Paragraph("<b>Client / Intitulé</b>", st["cell_bold"]),
+            Paragraph("<b>Adverse / Procureur</b>", st["cell_bold"]),
+            Paragraph("<b>Statut &amp; Étape</b>", st["cell_bold"]),
+            Paragraph("<b>Prochaine échéance</b>", st["cell_bold"]),
+            Paragraph("<b>Prescription</b>", st["cell_bold"]),
+        ]]
+        for d in dossier_rows:
+            fn = str(d.get("file_number") or "—")
+            client = str(d.get("client") or "").strip()
+            title = str(d.get("title") or "").strip()
+            client_cell = f"<b>{_esc(client)}</b><br/>{_esc(title)}" if (client and title) else _esc(client or title or "—")
+            adv = str(d.get("opposing") or "").strip() or "—"
+            stat = _DOSSIER_STATUS_LABELS.get(str(d.get("status") or ""), str(d.get("status") or ""))
+            stage = str(d.get("stage") or "").strip()
+            stat_cell = f"{_esc(stat)}<br/>{_esc(stage)}" if stage else _esc(stat or "—")
+            next_due = str(d.get("next_deadline") or "").strip() or "—"
+            presc_stat = _PRESCRIPTION_STATUS_LABELS.get(
+                str(d.get("prescription_status") or ""),
+                str(d.get("prescription_status") or "À vérifier"),
+            )
+            presc_date = _fmt_date(d.get("prescription_date"))
+            presc_cell = f"{_esc(presc_stat)}<br/>{_esc(presc_date)}" if presc_date else _esc(presc_stat)
+            rows.append([
+                Paragraph(_esc(fn), st["cell_bold"]),
+                Paragraph(client_cell, st["cell"]),
+                Paragraph(_esc(adv), st["cell"]),
+                Paragraph(stat_cell, st["cell"]),
+                Paragraph(_esc(next_due), st["cell"]),
+                Paragraph(presc_cell, st["cell"]),
+            ])
+        elements.append(_report_table(
+            rows,
+            [
+                usable_w * 0.12,
+                usable_w * 0.24,
+                usable_w * 0.18,
+                usable_w * 0.16,
+                usable_w * 0.16,
+                usable_w * 0.14,
+            ],
+        ))
+
+    return _build_pdf(
+        elements,
+        doc_title="Répertoire des dossiers actifs",
+        footer_left="Athéna · Cabinet",
+    )
+
+
+def render_cabinet_wip_ar_pdf(
+    *,
+    wip_rows: list[dict[str, Any]],
+    invoice_rows: list[dict[str, Any]],
+    total_wip_cents: int,
+    total_ar_cents: int,
+    generated_at: Optional[datetime] = None,
+) -> bytes:
+    """Render ``03 - Travaux en cours et comptes à recevoir.pdf``."""
+    st = _styles()
+    usable_w = LETTER[0] - 32 * mm
+    elements: list[Any] = [
+        Paragraph("Travaux en cours et comptes à recevoir", st["title"])
+    ]
+    sub_parts = [
+        f"Non facturé : {format_cents_fr(int(total_wip_cents))}",
+        f"À recevoir : {format_cents_fr(int(total_ar_cents))}",
+    ]
+    if generated_at is not None:
+        sub_parts.append(f"Mis à jour : {_fmt_instant_mtl(generated_at)}")
+    elements.append(Paragraph(_esc(" | ".join(sub_parts)), st["subtitle"]))
+    elements.append(HRFlowable(width="100%", thickness=0.6, color=_RULE))
+    elements.append(Spacer(1, 4))
+
+    # 1. Travaux et déboursés non facturés par dossier
+    elements.append(Paragraph("Travaux et déboursés non facturés", st["h2"]))
+    if not wip_rows:
+        elements.append(Paragraph("Aucun travail ni déboursé non facturé.", st["muted"]))
+    else:
+        rows = [[
+            Paragraph("<b>Dossier</b>", st["cell_bold"]),
+            Paragraph("<b>Client / Intitulé</b>", st["cell_bold"]),
+            Paragraph("<b>Heures</b>", st["cell_bold_right"]),
+            Paragraph("<b>Temps</b>", st["cell_bold_right"]),
+            Paragraph("<b>Déboursés</b>", st["cell_bold_right"]),
+            Paragraph("<b>Total</b>", st["cell_bold_right"]),
+        ]]
+        for r in wip_rows:
+            rows.append([
+                Paragraph(_esc(r.get("file_number") or "—"), st["cell_bold"]),
+                Paragraph(_esc(r.get("label") or "—"), st["cell"]),
+                Paragraph(_esc(_fmt_hours_fr(r.get("hours"))), st["cell_right"]),
+                Paragraph(_esc(format_cents_fr(int(r.get("time_cents") or 0))), st["cell_right"]),
+                Paragraph(_esc(format_cents_fr(int(r.get("expense_cents") or 0))), st["cell_right"]),
+                Paragraph(f"<b>{_esc(format_cents_fr(int(r.get('total_cents') or 0)))}</b>", st["cell_right"]),
+            ])
+        elements.append(_report_table(
+            rows,
+            [
+                usable_w * 0.13,
+                usable_w * 0.37,
+                usable_w * 0.10,
+                usable_w * 0.13,
+                usable_w * 0.13,
+                usable_w * 0.14,
+            ],
+        ))
+
+    # 2. Comptes à recevoir (factures envoyées et en retard)
+    elements.append(Paragraph("Comptes à recevoir (factures envoyées et en retard)", st["h2"]))
+    if not invoice_rows:
+        elements.append(Paragraph("Aucune facture envoyée ou en retard.", st["muted"]))
+    else:
+        rows = [[
+            Paragraph("<b>Facture</b>", st["cell_bold"]),
+            Paragraph("<b>Dossier / Client</b>", st["cell_bold"]),
+            Paragraph("<b>Émise / Échéance</b>", st["cell_bold"]),
+            Paragraph("<b>Statut</b>", st["cell_bold"]),
+            Paragraph("<b>Solde dû</b>", st["cell_bold_right"]),
+        ]]
+        for inv in invoice_rows:
+            num = str(inv.get("invoice_number") or "—")
+            fn = str(inv.get("dossier_file_number") or "").strip()
+            client = str(inv.get("client_name") or "").strip()
+            who = f"{fn} — {client}" if (fn and client) else (fn or client or "—")
+            issued = _fmt_date(inv.get("date")) or "—"
+            due = _fmt_date(inv.get("due_date")) or "—"
+            days_late = int(inv.get("days_overdue") or 0)
+            stat = "En retard" if inv.get("overdue") else "Envoyée"
+            if days_late > 0:
+                stat = f"{stat} ({days_late} j)"
+            rows.append([
+                Paragraph(_esc(num), st["cell_bold"]),
+                Paragraph(_esc(who), st["cell"]),
+                Paragraph(_esc(f"{issued} / {due}"), st["cell"]),
+                Paragraph(_esc(stat), st["cell"]),
+                Paragraph(f"<b>{_esc(format_cents_fr(int(inv.get('balance_cents') or 0)))}</b>", st["cell_right"]),
+            ])
+        elements.append(_report_table(
+            rows,
+            [
+                usable_w * 0.15,
+                usable_w * 0.35,
+                usable_w * 0.21,
+                usable_w * 0.15,
+                usable_w * 0.14,
+            ],
+        ))
+
+    return _build_pdf(
+        elements,
+        doc_title="Travaux en cours et comptes à recevoir",
+        footer_left="Athéna · Cabinet",
     )

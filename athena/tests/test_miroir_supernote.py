@@ -67,6 +67,9 @@ class _FakeBlob:
             raise FileNotFoundError(self.name)
         return self._store[self.name]
 
+    def exists(self) -> bool:
+        return self.name in self._store
+
     def delete(self) -> None:
         self._store.pop(self.name, None)
 
@@ -1550,7 +1553,7 @@ def test_fail_closed_vfs_read_error_protects_briefcase_and_archives(fake_db):
     assert sn.move_items_calls == moves_before
 
 
-def test_general_notes_pushed_to_document_general_and_ingested_from_note_general(fake_db):
+def test_general_notes_pushed_to_document_general_and_ingested_from_note_general(fake_db, fake_bucket):
     sn = FakeSupernoteClient()
     old_ms = int((datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1000)
 
@@ -1586,18 +1589,28 @@ def test_general_notes_pushed_to_document_general_and_ingested_from_note_general
     assert res["notes_imported"] == 2
     # All 3 General notes (1 PC + 2 imported) pushed as PDFs into /Document/Athéna/Général/
     assert res["briefcase_uploaded"] == 3
+    assert res["rapports_uploaded"] == 4
     assert "Général" in sn.list_vfs_names(["Note", "Athéna"])
     assert "Général" in sn.list_vfs_names(["Document", "Athéna"])
-    gen_pdfs = sn.list_vfs_names(["Document", "Athéna", "Général"])
+    gen_items = sn.list_vfs_names(["Document", "Athéna", "Général"])
+    assert "Rapports" in gen_items
+    gen_pdfs = [f for f in gen_items if f.endswith(".pdf")]
     assert len(gen_pdfs) == 3
     assert any("Plan hebdomadaire du cabinet" in f for f in gen_pdfs)
     assert any("Feuille quotidienne — lundi" in f for f in gen_pdfs)
     assert any("Semaine 52" in f for f in gen_pdfs)
 
+    # Général handwritten .note also stored its visual PDF at /notes/{id}/manuscrit!
+    gen_notes = note_model.list_notes_without_dossier_strict(include_analyse=False)
+    hw_gen = next(n for n in gen_notes if "Feuille quotidienne" in n["title"])
+    assert f"/notes/{hw_gen['id']}/manuscrit" in hw_gen["content"]
+    assert f"users/test-owner-uid/notes_manuscrites/{hw_gen['id']}.pdf" in fake_bucket.blobs
+
     # Idle second pass -> 0 uploads
     uploads_before = sn.upload_bytes_calls
     res_idle = miroir_supernote.executer_synchro(client=sn)
     assert res_idle["briefcase_uploaded"] == 0
+    assert res_idle["rapports_uploaded"] == 0
     assert sn.upload_bytes_calls == uploads_before
 
     # Deleting the PC General note prunes its PDF from /Document/Athéna/Général/
@@ -1605,7 +1618,7 @@ def test_general_notes_pushed_to_document_general_and_ingested_from_note_general
     assert ok and not del_err
     res_del = miroir_supernote.executer_synchro(client=sn)
     assert res_del["briefcase_deleted"] == 1
-    gen_pdfs_after = sn.list_vfs_names(["Document", "Athéna", "Général"])
+    gen_pdfs_after = [f for f in sn.list_vfs_names(["Document", "Athéna", "Général"]) if f.endswith(".pdf")]
     assert len(gen_pdfs_after) == 2
     assert not any("Plan hebdomadaire du cabinet" in f for f in gen_pdfs_after)
 
@@ -1678,3 +1691,173 @@ def test_briefcase_render_version_bump_rerenders_notes_and_apercu_without_reuplo
     res3 = miroir_supernote.executer_synchro(client=sn)
     assert res3["errors"] == 0
     assert res3["briefcase_uploaded"] == 0
+
+
+# ── 10. Firm Reports, .pdf.mark ingestion, 24h hold & /notes/<id>/manuscrit
+
+
+def test_firm_reports_mark_ingestion_incremental_reocr_and_24h_hold(fake_db, fake_bucket):
+    from tests.test_supernote_mark import build_synthetic_mark
+
+    sn = FakeSupernoteClient()
+    d = _create_dossier("2026-088", client_name="Bouchard Inc.", status="actif")
+    note_model.ensure_analyse_note(d["id"])
+    task_model.create_task({
+        "title": "Préparer mémoire d'appel",
+        "dossier_id": d["id"],
+        "dossier_number": "2026-088",
+        "due_date": datetime.now(timezone.utc) + timedelta(days=5),
+    })
+
+    # Pass 1: populates dossier briefcase AND all 4 Firm Reports under Général/Rapports/
+    res1 = miroir_supernote.executer_synchro(client=sn)
+    assert res1["errors"] == 0
+    assert res1["rapports_uploaded"] == 4
+    rapport_names = sn.list_vfs_names(["Document", "Athéna", "Général", "Rapports"])
+    assert rapport_names == sorted([
+        miroir_supernote_fichiers.RAPPORT_TABLEAU_BORD_FILENAME,
+        miroir_supernote_fichiers.RAPPORT_REPERTOIRE_FILENAME,
+        miroir_supernote_fichiers.RAPPORT_WIP_AR_FILENAME,
+        miroir_supernote_fichiers.RAPPORT_ETATS_FINANCIERS_FILENAME,
+    ])
+
+    # Idle pass uploads 0 reports and 0 briefcase items.
+    res_idle = miroir_supernote.executer_synchro(client=sn)
+    assert res_idle["rapports_uploaded"] == 0
+    assert res_idle["briefcase_uploaded"] == 0
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    total_px = 1920 * 2560
+    p1_ink = [(0x62, 10_000), (0x61, 400), (0x62, total_px - 10_400)]
+
+    # 1) Annotate 00 - Théorie de la cause.pdf (dossier) — first inside 10-min quiet window!
+    mark_dossier_v1 = build_synthetic_mark({1: p1_ink})
+    dos_mark_fid = sn.add_vfs_file(
+        ["Document", "Athéna", "2026-088", "Notes"],
+        "00 - Théorie de la cause.pdf.mark",
+        data=mark_dossier_v1,
+        update_time_ms=now_ms - 2 * 60 * 1000,
+    )
+    # 2) Annotate 03 - Travaux en cours et comptes à recevoir.pdf (Général/Rapports) — quiet (30 min ago)
+    mark_report_v1 = build_synthetic_mark({1: p1_ink})
+    sn.add_vfs_file(
+        ["Document", "Athéna", "Général", "Rapports"],
+        f"{miroir_supernote_fichiers.RAPPORT_WIP_AR_FILENAME}.mark",
+        data=mark_report_v1,
+        update_time_ms=now_ms - 30 * 60 * 1000,
+    )
+
+    ocr_calls: list[tuple[int, str]] = []
+
+    def fake_ocr(page_pdf: bytes, *, page_number: int, document_label: str = "") -> str:
+        assert page_pdf.startswith(b"%PDF-")
+        ocr_calls.append((page_number, document_label))
+        return f"- **Élément visé :** {document_label} p.{page_number}\n  - **Annotation manuscrite :** Facturer / vérifier"
+
+    res2 = miroir_supernote.executer_synchro(client=sn, transcribe_page_fn=fake_ocr)
+    assert res2["errors"] == 0
+    assert res2["notes_deferred"] == 1  # dossier mark still in quiet window
+    assert res2["marks_imported"] == 1  # report mark ingested!
+    assert len(ocr_calls) == 1
+
+    # Verify Général Annotation Note + visual flattened PDF at /notes/{id}/manuscrit
+    gen_notes = note_model.list_notes_without_dossier_strict(include_analyse=False)
+    rep_ann = next(n for n in gen_notes if n["title"].startswith("Annotations — "))
+    assert "Travaux en cours et comptes à recevoir" in rep_ann["title"]
+    assert f"/notes/{rep_ann['id']}/manuscrit" in rep_ann["content"]
+    assert "### Page 1" in rep_ann["content"]
+    assert f"users/test-owner-uid/notes_manuscrites/{rep_ann['id']}.pdf" in fake_bucket.blobs
+    # Annotation Note is NOT re-exported back into /Document/Athéna/Général/!
+    assert not any("Annotations" in f for f in sn.list_vfs_names(["Document", "Athéna", "Général"]))
+
+    # Now dossier mark becomes quiet (30 min old) -> ingested into dossier with flattened PDF in Travaux/Notes manuscrites
+    sn.vfs[dos_mark_fid]["updateTime"] = now_ms - 30 * 60 * 1000
+    res3 = miroir_supernote.executer_synchro(client=sn, transcribe_page_fn=fake_ocr)
+    assert res3["errors"] == 0
+    assert res3["marks_imported"] == 1
+    dos_notes = note_model.list_notes_strict(d["id"], include_analyse=False)
+    dos_ann = next(n for n in dos_notes if n["title"].startswith("Annotations — "))
+    assert "/documents/" in dos_ann["content"]
+    docs = document_model.list_documents(dossier_id=d["id"])
+    assert len(docs) == 1
+    assert docs[0]["category_source"] == "mcp"
+    # Annotation Note is NOT re-exported back into /Document/Athéna/2026-088/Notes/!
+    assert not any("Annotations" in f for f in sn.list_vfs_names(["Document", "Athéna", "2026-088", "Notes"]))
+
+    # Add strokes on Page 2 of Théorie de la cause (Page 1 unchanged) -> ONLY Page 2 calls OCR!
+    p2_ink = [(0x62, 20_000), (0x61, 500), (0x62, total_px - 20_500)]
+    mark_dossier_v2 = build_synthetic_mark({1: p1_ink, 2: p2_ink})
+    sn.vfs[dos_mark_fid]["md5"] = hashlib.md5(mark_dossier_v2, usedforsecurity=False).hexdigest()
+    sn.vfs_bytes[dos_mark_fid] = mark_dossier_v2
+    ocr_calls.clear()
+
+    res4 = miroir_supernote.executer_synchro(client=sn, transcribe_page_fn=fake_ocr)
+    assert res4["errors"] == 0
+    assert res4["marks_updated"] == 1
+    # Page 1 reused from cache; only Page 2 transcribed!
+    assert [p for p, _ in ocr_calls] == [2]
+    reloaded_dos_ann = note_model.get_note_strict(dos_ann["id"])
+    assert "### Page 1" in reloaded_dos_ann["content"]
+    assert "### Page 2" in reloaded_dos_ann["content"]
+
+    # 24-hour protection: editing Théorie de la cause while .mark is < 24h old must NOT overwrite PDF or delete .mark!
+    analyse_note = note_model.find_analyse_note_strict(d["id"])
+    note_model.update_note(
+        analyse_note["id"],
+        {"content": analyse_note["content"] + "\n\nNouveau fait ajouté sur PC."},
+        expected_etag=analyse_note["etag"],
+    )
+    res5 = miroir_supernote.executer_synchro(client=sn, transcribe_page_fn=fake_ocr)
+    assert res5["errors"] == 0
+    assert res5["briefcase_uploaded"] == 0
+    assert dos_mark_fid in sn.vfs
+
+    # Advance .mark updateTime beyond 24h -> Athena clears superseded .mark and uploads refreshed PDF, keeping Annotation Note intact!
+    sn.vfs[dos_mark_fid]["updateTime"] = now_ms - 25 * 60 * 60 * 1000
+    res6 = miroir_supernote.executer_synchro(client=sn, transcribe_page_fn=fake_ocr)
+    assert res6["errors"] == 0
+    assert res6["briefcase_uploaded"] == 1
+    assert dos_mark_fid not in sn.vfs
+    assert note_model.get_note_strict(dos_ann["id"]) is not None
+
+
+def test_note_manuscrit_route_serves_signed_url_and_cleans_up_on_delete(fake_db, fake_bucket, monkeypatch):
+    from routes.notes import notes_bp
+
+    monkeypatch.setattr("auth.is_session_active", lambda: True)
+    monkeypatch.setattr(storage_identity, "request_uid", lambda: "test-owner-uid")
+    n, errs = note_model.create_note({
+        "title": "Annotations — Travaux en cours",
+        "content": "### Page 1\n\nFacturer 2026-088.",
+        "dossier_id": "",
+    })
+    assert not errs and n is not None
+
+    app = Flask(__name__, template_folder=os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates"))
+    app.secret_key = "test-secret"
+    app.config["WTF_CSRF_ENABLED"] = False
+    app.register_blueprint(notes_bp)
+
+    with app.test_client() as client:
+        with client.session_transaction() as sess:
+            sess["email"] = "test@example.com"
+            sess["authenticated"] = True
+            sess["uid"] = "test-owner-uid"
+            sess["mfa_verified"] = True
+
+        # Missing blob -> closed French error code redirect
+        r_missing = client.get(f"/notes/{n['id']}/manuscrit")
+        assert r_missing.status_code == 302
+        assert "manuscrit_erreur=introuvable" in r_missing.headers["Location"]
+
+        # Upload attached PDF -> 302 redirect to 15-min signed inline URL
+        note_model.upload_note_manuscrit_pdf(n["id"], _MINIMAL_PDF, user_id="test-owner-uid")
+        with mock.patch("models.document.sign_blob_url", return_value="https://storage.googleapis.com/signed-pdf"):
+            r_ok = client.get(f"/notes/{n['id']}/manuscrit")
+        assert r_ok.status_code == 302
+        assert r_ok.headers["Location"] == "https://storage.googleapis.com/signed-pdf"
+
+        # Deleting the note cleans up its attached manuscript PDF blob post-commit!
+        r_del = client.post(f"/notes/{n['id']}/delete", data={"expected_etag": n["etag"]})
+        assert r_del.status_code == 302
+        assert f"users/test-owner-uid/notes_manuscrites/{n['id']}.pdf" not in fake_bucket.blobs

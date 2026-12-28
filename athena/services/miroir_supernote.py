@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from google.cloud.firestore_v1.base_query import FieldFilter
 
@@ -379,7 +379,9 @@ def executer_synchro(
     client: Optional[SupernoteClient] = None,
     *,
     quiet_window_ms: int = miroir_supernote_fichiers.DEFAULT_QUIET_WINDOW_MS,
+    mark_hold_ms: int = miroir_supernote_fichiers.DEFAULT_MARK_HOLD_MS,
     budget_seconds: float = SYNC_TIME_BUDGET_SECONDS,
+    transcribe_page_fn: Optional[Callable[..., str]] = None,
 ) -> dict[str, Any]:
     """Run one full Athena <-> Supernote sync pass (To-Do, handwritten notes, briefcase).
 
@@ -474,8 +476,11 @@ def executer_synchro(
         "notes_imported": 0,
         "notes_updated": 0,
         "notes_deferred": 0,
+        "marks_imported": 0,
+        "marks_updated": 0,
         "briefcase_uploaded": 0,
         "briefcase_deleted": 0,
+        "rapports_uploaded": 0,
         "folders_archived": 0,
         "errors": 0,
         "remaining": 0,
@@ -1050,7 +1055,7 @@ def executer_synchro(
                 now=now,
             )
 
-    # ── Passes 3 & 4: Handwritten notes & read-only dossier briefcase ───
+    # ── Passes 3 & 4: Handwritten notes, .pdf.mark annotations, briefcase & reports
     if hasattr(sn_client, "list_directory"):
         file_counts = miroir_supernote_fichiers.executer_synchro_fichiers(
             sn_client,
@@ -1061,13 +1066,18 @@ def executer_synchro(
             now=now,
             deadline_mono=deadline_mono,
             quiet_window_ms=quiet_window_ms,
+            mark_hold_ms=mark_hold_ms,
+            transcribe_page_fn=transcribe_page_fn,
         )
         for key in (
             "notes_imported",
             "notes_updated",
             "notes_deferred",
+            "marks_imported",
+            "marks_updated",
             "briefcase_uploaded",
             "briefcase_deleted",
+            "rapports_uploaded",
             "folders_archived",
             "errors",
             "remaining",
