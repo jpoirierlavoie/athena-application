@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 MIROIR_COLLECTION = "onedrive_miroir"
 CURSOR_DOC_ID = "_curseur_sync"
+CURSOR_TOPOLOGY_VERSION = 2
 
 LIB_DOSSIERS = "dossiers"
 LIB_BIBLIOTHEQUE = "bibliotheque"
@@ -532,6 +533,9 @@ class _MirrorSession:
             stored = str(record.get("drive_id") or "").strip()
             if stored in self._known_drive_ids:
                 return stored
+            # Pre-split mirror mappings without drive_id live in the legacy drive (Dossiers).
+            if str(record.get("onedrive_item_id") or "").strip():
+                return self.dossiers_drive_id
         if entity_type in ("dossier", "folder", "document"):
             return self.dossiers_drive_id
         if entity_type == "template":
@@ -2226,16 +2230,20 @@ def _sync_template_stream(
     target_name = _fit_relative_path(dir_segments, raw_name)
     sha256 = str(tpl.get(sha_key) or "")
 
+    prev_item_id = (
+        str(record.get("onedrive_item_id") or "").strip() if record else ""
+    )
+    prev_drive_id = (
+        session.drive_id_for("template", record) if (record and prev_item_id) else ""
+    )
     existing_item: Optional[dict[str, Any]] = None
     if (
         record
-        and record.get("onedrive_item_id")
+        and prev_item_id
         and not record.get("pending_delete")
-        and (not record.get("drive_id") or record.get("drive_id") == drive_id)
+        and prev_drive_id == drive_id
     ):
-        existing_item = session._get_item_by_id(
-            str(record["onedrive_item_id"]), drive_id=drive_id
-        )
+        existing_item = session._get_item_by_id(prev_item_id, drive_id=drive_id)
 
     if (
         existing_item is not None
@@ -2312,6 +2320,11 @@ def _sync_template_stream(
     )
     if outcome in ("partial", "deferred") or item is None:
         return outcome
+
+    if prev_item_id and prev_drive_id and prev_drive_id != drive_id:
+        graph_courrier.courrier_supprimer_element_onedrive(
+            prev_item_id, drive_id=prev_drive_id
+        )
 
     _save_mirror_record(
         mirror_key,
@@ -2428,16 +2441,20 @@ def _sync_receipt_internal(
     )
     target_name = _fit_relative_path(dir_segments, f"{prefix}_{clean_receipt}")
 
+    prev_item_id = (
+        str(record.get("onedrive_item_id") or "").strip() if record else ""
+    )
+    prev_drive_id = (
+        session.drive_id_for("receipt", record) if (record and prev_item_id) else ""
+    )
     existing_item: Optional[dict[str, Any]] = None
     if (
         record
-        and record.get("onedrive_item_id")
+        and prev_item_id
         and not record.get("pending_delete")
-        and (not record.get("drive_id") or record.get("drive_id") == drive_id)
+        and prev_drive_id == drive_id
     ):
-        existing_item = session._get_item_by_id(
-            str(record["onedrive_item_id"]), drive_id=drive_id
-        )
+        existing_item = session._get_item_by_id(prev_item_id, drive_id=drive_id)
 
     record_meta = {
         "entity_type": "receipt",
@@ -2465,6 +2482,11 @@ def _sync_receipt_internal(
     )
     if outcome in ("partial", "deferred") or item is None:
         return outcome
+
+    if prev_item_id and prev_drive_id and prev_drive_id != drive_id:
+        graph_courrier.courrier_supprimer_element_onedrive(
+            prev_item_id, drive_id=prev_drive_id
+        )
 
     _save_mirror_record(
         mirror_key,
@@ -2568,16 +2590,22 @@ def _sync_reconciliation_internal(
     mirror_key = _item_key("statement", register, rec_id)
     record = _get_mirror_record(mirror_key)
     statement_id = str(rec.get("statement_id") or "")
+    prev_item_id = (
+        str(record.get("onedrive_item_id") or "").strip() if record else ""
+    )
+    prev_drive_id = (
+        session.drive_id_for("reconciliation", record)
+        if (record and prev_item_id)
+        else ""
+    )
     existing_item: Optional[dict[str, Any]] = None
     if (
         record
-        and record.get("onedrive_item_id")
+        and prev_item_id
         and not record.get("pending_delete")
-        and (not record.get("drive_id") or record.get("drive_id") == drive_id)
+        and prev_drive_id == drive_id
     ):
-        existing_item = session._get_item_by_id(
-            str(record["onedrive_item_id"]), drive_id=drive_id
-        )
+        existing_item = session._get_item_by_id(prev_item_id, drive_id=drive_id)
 
     record_meta = {
         "entity_type": "reconciliation",
@@ -2606,6 +2634,11 @@ def _sync_reconciliation_internal(
     )
     if outcome in ("partial", "deferred") or item is None:
         return outcome
+
+    if prev_item_id and prev_drive_id and prev_drive_id != drive_id:
+        graph_courrier.courrier_supprimer_element_onedrive(
+            prev_item_id, drive_id=prev_drive_id
+        )
 
     _save_mirror_record(
         mirror_key,
@@ -2797,6 +2830,15 @@ def handle_event(payload: dict[str, Any]) -> dict[str, Any]:
 def _load_sync_cursor() -> dict[str, Any]:
     snap = db.collection(MIROIR_COLLECTION).document(CURSOR_DOC_ID).get()
     data = (snap.to_dict() or {}) if snap.exists else {}
+    # Reset incremental watermarks on topology version change so unchanged items
+    # bootstrap cleanly into the new library layout.
+    if snap.exists and data.get("topology_version") != CURSOR_TOPOLOGY_VERSION:
+        return {
+            "watermarks": {},
+            "bootstrap_cursors": {},
+            "bootstrap_started": {},
+            "orphan_cursor": str(data.get("orphan_cursor") or ""),
+        }
     return {
         "watermarks": dict(data.get("watermarks") or {}),
         "bootstrap_cursors": dict(data.get("bootstrap_cursors") or {}),
@@ -2814,6 +2856,7 @@ def _save_sync_cursor(
     db.collection(MIROIR_COLLECTION).document(CURSOR_DOC_ID).set(
         {
             "key": CURSOR_DOC_ID,
+            "topology_version": CURSOR_TOPOLOGY_VERSION,
             "watermarks": watermarks,
             "bootstrap_cursors": dict(bootstrap_cursors or {}),
             "bootstrap_started": dict(bootstrap_started or {}),

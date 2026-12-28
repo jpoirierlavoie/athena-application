@@ -1061,3 +1061,126 @@ def test_list_courriels_classes_pagination_and_missing_dossiers_folder(monkeypat
     assert res_missing["filtre_total"] == 0
     assert res_missing["prochain"] == 0
     assert any("Archive" in w for w in res_missing["avertissements"])
+
+
+def test_list_courriels_classes_excludes_dossiers_root_clamps_max_premier_and_bounds_tree(monkeypatch):
+    from services import courrier as courrier_service
+
+    install(monkeypatch, courrier_model)
+    monkeypatch.setattr(deadlines, "today_mtl", lambda: date(2026, 12, 2))
+
+    nested_calls: list[str] = []
+
+    def fake_get(path, *, params=None, immutable_id=True, prefer=(), follow_next=True):
+        del immutable_id, prefer, follow_next
+        if path.endswith("/mailFolders/Inbox"):
+            return {"id": "inbox-id", "totalItemCount": 1}
+        if path.endswith("/mailFolders/Inbox/messages"):
+            return {"value": []}
+        if path.endswith("/messages") and params and "$orderby" in params:
+            skip = int(params.get("$skip", 0))
+            if skip == 0:
+                return {
+                    "value": [
+                        {
+                            "id": "m-root-dossiers",
+                            "internetMessageId": "<root-dossiers@cabinet.example>",
+                            "parentFolderId": "doss-id",
+                            "isDraft": False,
+                            "receivedDateTime": "2026-11-25T14:00:00Z",
+                            "from": {"emailAddress": {"name": "Client", "address": "c@ex.com"}},
+                            "hasAttachments": False,
+                        },
+                        {
+                            "id": "m-under-actifs",
+                            "internetMessageId": "<under-actifs@cabinet.example>",
+                            "parentFolderId": "fold-2026-001",
+                            "isDraft": False,
+                            "receivedDateTime": "2026-11-25T15:00:00Z",
+                            "from": {"emailAddress": {"name": "Client", "address": "c@ex.com"}},
+                            "uniqueBody": {"contentType": "text", "content": "OK"},
+                            "hasAttachments": False,
+                        },
+                    ]
+                }
+            # Full page at premier=10000 with more messages remaining
+            return {
+                "value": [
+                    {
+                        "id": f"m-cap-{i}",
+                        "internetMessageId": f"<cap-{i}@cabinet.example>",
+                        "parentFolderId": "fold-2026-001",
+                        "isDraft": False,
+                        "receivedDateTime": "2026-11-25T16:00:00Z",
+                        "from": {"emailAddress": {"name": "Client", "address": "c@ex.com"}},
+                        "uniqueBody": {"contentType": "text", "content": "Cap"},
+                        "hasAttachments": False,
+                    }
+                    for i in range(50)
+                ]
+            }
+        if path.endswith("/messages") and params and "$filter" in params:
+            return {"value": []}
+        if path.endswith("/mailFolders"):
+            return {"value": [{"id": "arch-id", "displayName": "Archive"}]}
+        if "/mailFolders/arch-id/childFolders" in path:
+            return {"value": [{"id": "doss-id", "displayName": "Dossiers"}]}
+        if "/mailFolders/doss-id/childFolders" in path:
+            return {"value": [{"id": "st-actifs", "displayName": "Actifs"}]}
+        if "/mailFolders/st-actifs/childFolders" in path:
+            return {
+                "value": [
+                    {
+                        "id": "fold-2026-001",
+                        "displayName": "2026-001",
+                        "childFolderCount": 2,
+                    }
+                ]
+            }
+        if "/mailFolders/fold-2026-001/childFolders" in path:
+            nested_calls.append(path)
+            return {"value": []}
+        if "/childFolders" in path:
+            return {"value": []}
+        raise AssertionError(f"unexpected {path}")
+
+    monkeypatch.setattr(graph_courrier, "courrier_get", fake_get)
+
+    # 1) Ordinary Inbox inventory skips nested subfolder traversal.
+    nested_calls.clear()
+    inbox_res = courrier_service.inventorier_courriels(premier=0, nombre=5, provenance="recus")
+    assert inbox_res["messages"] == []
+    assert nested_calls == []
+
+    # 2) provenance="classes" excludes messages directly in Archive > Dossiers root.
+    res_classes = courrier_service.inventorier_courriels(
+        premier=0, nombre=10, provenance="classes", filtre="tous"
+    )
+    assert [m["id"] for m in res_classes["messages"]] == ["m-under-actifs"]
+    assert len(nested_calls) == 1
+
+    # 3) At premier=MAX_PREMIER with more items remaining, never advertise prochain > MAX_PREMIER with suite=True.
+    res_cap = courrier_service.inventorier_courriels(
+        premier=courrier_service.MAX_PREMIER,
+        nombre=1,
+        provenance="classes",
+        filtre="tous",
+    )
+    assert res_cap["prochain"] <= courrier_service.MAX_PREMIER
+    assert res_cap["suite"] is False
+    assert any("Plafond de pagination" in w for w in res_cap["avertissements"])
+
+    # 4) Budget exhaustion during nested traversal returns incomplete budget_atteint without scanning.
+    ticks = iter([0.0, 30.0, 30.0])
+    res_budget = courrier_service.inventorier_courriels(
+        premier=0,
+        nombre=10,
+        provenance="classes",
+        filtre="tous",
+        budget_secondes=5.0,
+        clock=lambda: next(ticks, 30.0),
+    )
+    assert res_budget["budget_atteint"] is True
+    assert res_budget["suite"] is True
+    assert res_budget["messages"] == []
+    assert res_budget["prochain"] == 0

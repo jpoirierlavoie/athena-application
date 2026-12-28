@@ -210,13 +210,18 @@ def _parcourir_sous_dossiers_enfants(
     statut: str,
     folder_map: dict[str, str],
     descendant_by_id: dict[str, dict[str, str]],
-) -> None:
+    *,
+    deadline: Optional[float] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
     queue: deque[tuple[str, int]] = deque([(root_dossier_id, 1)])
     seen: set[str] = {root_dossier_id}
     while queue:
         parent_id, depth = queue.popleft()
         if depth > _MAX_NESTED_SUBFOLDER_DEPTH:
             continue
+        if deadline is not None and clock() >= deadline:
+            return True
         res = graph_courrier.courrier_get(
             f"/users/{encoded_upn}/mailFolders/{quote(parent_id, safe='')}/childFolders",
             params={"$select": "id,displayName,childFolderCount", "$top": 100},
@@ -246,10 +251,16 @@ def _parcourir_sous_dossiers_enfants(
                 and raw_count > 0
             ):
                 queue.append((cid, depth + 1))
+    return False
 
 
 def _lire_carte_outlook(
     encoded_upn: str,
+    *,
+    include_descendants: bool = True,
+    deadline: Optional[float] = None,
+    clock: Callable[[], float] = time.monotonic,
+    budget_state: Optional[dict[str, bool]] = None,
 ) -> tuple[dict[str, Any], dict[str, str], dict[str, dict[str, str]], list[str]]:
     """Read ``Archive > Dossiers > {Actifs, Suspendu, Services-conseils}``."""
     statuts_payload: dict[str, dict[str, Any]] = {
@@ -258,6 +269,8 @@ def _lire_carte_outlook(
     folder_map: dict[str, str] = {}
     descendant_by_id: dict[str, dict[str, str]] = {}
     warnings: list[str] = []
+    if budget_state is not None:
+        budget_state["truncated"] = False
 
     top_res = graph_courrier.courrier_get(
         f"/users/{encoded_upn}/mailFolders",
@@ -326,18 +339,35 @@ def _lire_carte_outlook(
             entries.append({"numero": numero, "nom": sub_name, "id": sub_id})
             raw_child_count = sub.get("childFolderCount")
             if (
-                isinstance(raw_child_count, int)
+                include_descendants
+                and isinstance(raw_child_count, int)
                 and not isinstance(raw_child_count, bool)
                 and raw_child_count > 0
             ):
-                _parcourir_sous_dossiers_enfants(
+                if _parcourir_sous_dossiers_enfants(
                     encoded_upn,
                     sub_id,
                     numero,
                     statut,
                     folder_map,
                     descendant_by_id,
-                )
+                    deadline=deadline,
+                    clock=clock,
+                ):
+                    if budget_state is not None:
+                        budget_state["truncated"] = True
+                    entries.sort(key=lambda item: (item["numero"], item["nom"]))
+                    statuts_payload[statut] = {"id": statut_id, "dossiers": entries}
+                    return (
+                        {
+                            "archive_id": archive_id,
+                            "dossiers_id": dossiers_id,
+                            "statuts": statuts_payload,
+                        },
+                        folder_map,
+                        descendant_by_id,
+                        warnings,
+                    )
         entries.sort(key=lambda item: (item["numero"], item["nom"]))
         statuts_payload[statut] = {"id": statut_id, "dossiers": entries}
 
@@ -501,12 +531,15 @@ def inventorier_courriels(
         raise ValueError("`provenance` doit être `recus`, `envoyes` ou `classes`.")
     if filtre not in VALID_FILTRES:
         raise ValueError("`filtre` doit être `tous`, `nouveaux` ou `a_classer`.")
+    if isinstance(premier, bool) or not isinstance(premier, int) or premier < 0 or premier > MAX_PREMIER:
+        raise ValueError(f"`premier` doit être compris entre 0 et {MAX_PREMIER}.")
     filter_expr = _parse_depuis_filter(depuis)
     if provenance == "classes" and filter_expr is None:
         cutoff = deadlines.today_mtl() - timedelta(days=CLASSES_DEFAULT_LOOKBACK_DAYS)
         filter_expr = _parse_depuis_filter(cutoff.isoformat())
 
     started = clock()
+    deadline = started + budget_secondes
     encoded_upn = quote(Config.COURRIER_UPN, safe="")
     upn_cf = str(Config.COURRIER_UPN or "").strip().casefold()
 
@@ -517,16 +550,48 @@ def inventorier_courriels(
     classes_folder_ids: set[str] = set()
 
     if provenance == "classes":
+        map_budget: dict[str, bool] = {"truncated": False}
         outlook_map, folder_map, _descendant_by_id, outlook_warnings = _lire_carte_outlook(
-            encoded_upn
+            encoded_upn,
+            include_descendants=True,
+            deadline=deadline,
+            clock=clock,
+            budget_state=map_budget,
         )
         warnings.extend(outlook_warnings)
-        dossiers_id = str(outlook_map.get("dossiers_id") or "")
-        classes_folder_ids = (
-            ({dossiers_id} if dossiers_id else set()) | set(folder_map)
-        )
         if premier == 0:
             outlook_payload = outlook_map
+        if map_budget["truncated"]:
+            warnings.append(
+                "Budget temps atteint pendant la lecture de l'arborescence Outlook."
+            )
+            log_courrier_event(
+                "courrier_inventaire",
+                "success",
+                provenance=provenance,
+                filtre=filtre,
+                premier=premier,
+                nombre_retourne=0,
+                boite_total=premier,
+                suite=True,
+                budget_atteint=True,
+            )
+            return {
+                "provenance": provenance,
+                "filtre": filtre,
+                "filtre_total": None,
+                "messages": [],
+                "nombre_retourne": 0,
+                "boite_total": premier,
+                "premier": premier,
+                "prochain": premier,
+                "suite": True,
+                "budget_atteint": True,
+                "outlook": outlook_payload,
+                "onedrive": onedrive_payload,
+                "avertissements": warnings,
+            }
+        classes_folder_ids = set(folder_map)
         if not classes_folder_ids:
             filtre_total_empty: Optional[int] = 0 if premier == 0 else None
             log_courrier_event(
@@ -579,7 +644,8 @@ def inventorier_courriels(
 
         if premier == 0:
             outlook_map, folder_map, _descendant_by_id, outlook_warnings = _lire_carte_outlook(
-                encoded_upn
+                encoded_upn,
+                include_descendants=False,
             )
             warnings.extend(outlook_warnings)
             outlook_payload = outlook_map
@@ -593,6 +659,7 @@ def inventorier_courriels(
     messages: list[dict[str, Any]] = []
     raw_skip = premier
     budget_atteint = False
+    plafond_pagination_atteint = False
     exhausted = False
     loop_iter = 0
 
@@ -651,6 +718,13 @@ def inventorier_courriels(
                 budget_atteint = True
                 stopped_mid_page = True
                 break
+            if raw_skip >= MAX_PREMIER and premier < MAX_PREMIER:
+                stopped_mid_page = True
+                break
+            if raw_skip > MAX_PREMIER:
+                plafond_pagination_atteint = True
+                stopped_mid_page = True
+                break
 
             raw_skip += 1
             if cle is None:
@@ -681,7 +755,7 @@ def inventorier_courriels(
 
             if folder_map is None:
                 _outlook_map, folder_map, _descendant_by_id, outlook_warnings = (
-                    _lire_carte_outlook(encoded_upn)
+                    _lire_carte_outlook(encoded_upn, include_descendants=False)
                 )
                 warnings.extend(outlook_warnings)
 
@@ -749,14 +823,25 @@ def inventorier_courriels(
                 "est_envoi": est_envoi,
             })
 
-        if budget_atteint:
+        if budget_atteint or plafond_pagination_atteint:
+            break
+        if raw_skip >= MAX_PREMIER and premier < MAX_PREMIER and stopped_mid_page:
             break
         if len(raw_page) < page_top and not stopped_mid_page:
             exhausted = True
             break
 
-    prochain = raw_skip
-    if provenance == "classes":
+    if raw_skip > MAX_PREMIER and not exhausted:
+        plafond_pagination_atteint = True
+
+    prochain = min(raw_skip, MAX_PREMIER) if plafond_pagination_atteint else raw_skip
+    if plafond_pagination_atteint:
+        boite_total = raw_skip if provenance == "classes" else max(folder_total, raw_skip)
+        suite = False
+        warnings.append(
+            "Plafond de pagination atteint (10 000 messages parcourus) : avancez `depuis` (AAAA-MM-JJ) à la dernière date reçue pour poursuivre."
+        )
+    elif provenance == "classes":
         boite_total = prochain
         suite = not exhausted
     elif exhausted:
@@ -1775,18 +1860,31 @@ def deplacer_courriels(
         "sent_items_id": None,
         "outlook_loaded": False,
     }
+    deadline = started + budget_secondes
+
+    class _MapBudgetExceeded(RuntimeError):
+        """Raised when nested Outlook folder discovery exhausts the call budget."""
 
     def ensure_outlook_map() -> None:
         if batch_state["outlook_loaded"]:
             return
-        batch_state["outlook_loaded"] = True
+        map_budget: dict[str, bool] = {"truncated": False}
         outlook_map, _folder_map, loaded_descendants, outlook_warnings = (
-            _lire_carte_outlook(encoded_upn)
+            _lire_carte_outlook(
+                encoded_upn,
+                include_descendants=True,
+                deadline=deadline,
+                clock=clock,
+                budget_state=map_budget,
+            )
         )
+        if map_budget["truncated"]:
+            avertissements.extend(outlook_warnings)
+            avertissements.append(
+                "Budget temps atteint pendant la lecture de l'arborescence Outlook."
+            )
+            raise _MapBudgetExceeded()
         avertissements.extend(outlook_warnings)
-        dossiers_id = str(outlook_map.get("dossiers_id") or "")
-        if dossiers_id:
-            archive_dossiers_scope_ids.add(dossiers_id)
         for statut, info in (outlook_map.get("statuts") or {}).items():
             sid = str(info.get("id") or "")
             statut_folder_ids[statut] = sid
@@ -1808,9 +1906,7 @@ def deplacer_courriels(
                     archive_dossiers_scope_ids.add(fid)
         descendant_by_id.update(loaded_descendants)
         archive_dossiers_scope_ids.update(loaded_descendants.keys())
-
-    if needs_map:
-        ensure_outlook_map()
+        batch_state["outlook_loaded"] = True
 
     results: list[dict[str, Any]] = []
     classes = 0
@@ -1819,28 +1915,40 @@ def deplacer_courriels(
     echecs = 0
     differes = 0
 
-    for idx, item in enumerate(messages):
+    def _defer_remaining(start_index: int) -> None:
+        nonlocal differes
+        for rem in messages[start_index:]:
+            rem_cle = str(rem.get("cle") or "").strip() if isinstance(rem, dict) else ""
+            rem_action = str(rem.get("action") or "").strip() if isinstance(rem, dict) else ""
+            rem_dos = (
+                str(rem.get("dossier") or "").strip()
+                if isinstance(rem, dict)
+                else ""
+            )
+            results.append({
+                "cle": rem_cle,
+                "action": rem_action,
+                "statut": "differe",
+                "dossier": rem_dos or None,
+                "statut_outlook_cible": None,
+                "outlook_folder_id": None,
+                "dossier_outlook_cree": False,
+                "id_immuable_verifie": False,
+                "erreur": "Budget temps d'appel atteint : reprendre cet envoi.",
+            })
+            differes += 1
+
+    map_exhausted_at_start = False
+    if needs_map:
+        try:
+            ensure_outlook_map()
+        except _MapBudgetExceeded:
+            _defer_remaining(0)
+            map_exhausted_at_start = True
+
+    for idx, item in enumerate(() if map_exhausted_at_start else messages):
         if idx > 0 and (clock() - started) >= budget_secondes:
-            for rem in messages[idx:]:
-                rem_cle = str(rem.get("cle") or "").strip() if isinstance(rem, dict) else ""
-                rem_action = str(rem.get("action") or "").strip() if isinstance(rem, dict) else ""
-                rem_dos = (
-                    str(rem.get("dossier") or "").strip()
-                    if isinstance(rem, dict)
-                    else ""
-                )
-                results.append({
-                    "cle": rem_cle,
-                    "action": rem_action,
-                    "statut": "differe",
-                    "dossier": rem_dos or None,
-                    "statut_outlook_cible": None,
-                    "outlook_folder_id": None,
-                    "dossier_outlook_cree": False,
-                    "id_immuable_verifie": False,
-                    "erreur": "Budget temps d'appel atteint : reprendre cet envoi.",
-                })
-                differes += 1
+            _defer_remaining(idx)
             break
 
         if not isinstance(item, dict):
@@ -1882,6 +1990,9 @@ def deplacer_courriels(
                 classes += 1
             else:
                 laisses += 1
+        except _MapBudgetExceeded:
+            _defer_remaining(idx)
+            break
         except _MoveMessageError as exc:
             results.append({
                 "cle": msg_cle,

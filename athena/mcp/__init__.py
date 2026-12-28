@@ -71,3 +71,22 @@ def register_mcp(app) -> None:
 
     app.register_blueprint(oauth_bp)
     app.register_blueprint(mcp_bp)
+
+
+__all__ = [
+    "ACCESS_TOKEN_TTL",
+    "ALLOWED_BROWSER_ORIGINS",
+    "ALLOWED_REDIRECT_URIS",
+    "AUTH_CODE_TTL",
+    "DEFAULT_PROTOCOL_VERSION",
+    "FIRST_MODERN_PROTOCOL_VERSION",
+    "MCP_RESOURCE",
+    "REFRESH_TOKEN_TTL",
+    "SCOPES_SUPPORTED",
+    "SCOPE_READ",
+    "SCOPE_WRITE",
+    "SUPPORTED_PROTOCOL_VERSIONS",
+    "mcp_bp",
+    "oauth_bp",
+    "register_mcp",
+]
